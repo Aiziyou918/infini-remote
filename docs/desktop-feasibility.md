@@ -1,0 +1,35 @@
+# 桌面控制可行性评估
+
+Infini Remote 将被控机的桌面操作提供为 AI 工具。第一条链路是 Linux 上的 AI 获取 Windows 的截图和控件信息，选择目标，请 Windows 端执行一次动作，再根据回传结果决定下一步。调用方只需要能调用工具、读取图像。这个流程使用目标机现有的授权图形会话，无需打开远程操作窗口、传输实时视频或创建虚拟屏。
+
+## 参照 Windows-MCP
+
+CursorTouch 的 Windows-MCP 提供快速截屏 `Screenshot` 和含交互元素的 `Snapshot`。`Click` 可以接收控件标签或屏幕坐标，`Type` 可向指定目标输入文本，`WaitFor` 可等待窗口或控件出现。值得借鉴的是 AI 每次如何看到状态、指明动作和核实效果。Infini Remote 的设计将这些请求通过既有远程协议送到目标机，让 Linux、Windows 或 macOS 上的调用方使用同一套工具。[Windows-MCP 工具定义](https://github.com/CursorTouch/Windows-MCP/blob/main/manifest.json)
+
+## 一个动作如何完成
+
+| 步骤 | 调用方与被控端的分工 |
+| --- | --- |
+| 1. 观察 | AI 调用 `gui.observe`。Windows 用户会话内的 worker 截取桌面或指定窗口，返回截图、快照标识及图像尺寸。需要控件信息时，还返回当前可交互元素的临时编号、名称、角色和在截图中的边界。有些自绘界面只返回截图。 |
+| 2. 选择 | AI 从本次结果中选一个控件编号，或在这张截图上选一个像素位置。例如，它可请求点击“确定”按钮，也可点击图中没有控件信息的画布。 |
+| 3. 执行 | AI 调用 `gui.act`，带上动作、快照标识和目标。worker 在 Windows 本地解析控件或映射截图坐标，核对目标后执行点击、输入、滚动等动作。需要真实键鼠时，worker 先取得共享桌面租约。坐标以回传图像左上角为原点，裁剪偏移、图像缩放、显示器位置和 DPI 换算由被控端负责。 |
+| 4. 核实 | worker 返回动作投递情况，并可按请求附新截图或控件状态。若动作会弹出异步对话框，AI 可调用 `gui.wait` 等它出现，再取图。只有观察到预期变化，调用方才判定这一步成功。 |
+
+Linux 调用方通过 `rw` 的 CLI 或 MCP 入口发起请求，`rwd serve` 把请求交给目标用户会话中的 GUI worker。截图通过已有协议的独立数据流返回，MCP 入口将图像内容交给 AI。客户端拿到的截图、坐标和控件编号均关联同一快照。上述接口为设计草案。[P0 进程与能力契约](p0.md)
+
+## 可行性与输入边界
+
+**Linux → Windows 的工具调用流程可行，值得做原型。** Windows-MCP 提供了 Windows 端观察和动作的公开实现。项目归档 `8054198` 的 `docs/desktop-validation.md` 另有 Linux 收到 Windows 窗口截图、专用记事本写入中文并回读的实测。当前 Go 仓库尚待验证控件编号、截图坐标、远程动作和结果回传能在一次工作流里配合。
+
+控件编号只说明 AI 选中了哪个元素。被控端可以调用控件公开的 UI Automation 动作，也可以将其位置用于屏幕点击。后者和直接传坐标一样使用当前交互桌面的鼠标、键盘和前台焦点。在 Windows 正用 noVNC 操作 Linux 时，若另一个窗口盖住了截图中的点击目标，worker 应返回目标被遮挡或需要交回前台。窗口移动、显示缩放变化或目标消失使旧引用失效时，调用方重新观察。请求可能已执行却未收到回执时，先查询或回读，避免重复点击。[Microsoft 控件模式](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-controlpatternsoverview) · [Windows 输入机制](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput)
+
+**有人在场时不抢输入。** 被控端优先调用控件接口，不动键鼠。必须使用真实键鼠时，worker 先取得共享桌面租约，在屏幕上提示 AI 正在操作、预计时长和停止热键，并用底层输入钩子区分注入输入与真人输入。检测到真人输入即暂停并让出控制，旧引用随之失效。无人值守要求会话保持活动、不锁屏。完整原则见[需求与价值](requirements.md#桌面操作原则)。[低级鼠标钩子数据](https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-msllhookstruct)
+
+## 首个验证与后续平台
+
+1. **控件路径。** 在已登录的 Windows 会话准备一份记事本临时文档。Linux AI 从快照取得编辑区编号，请 Windows 写入一个唯一的中文标记，再从返回的截图或控件值确认内容只出现一次。整个过程从 Linux 工具调用完成。
+2. **坐标路径。** 在 Windows 画图的空白画布上，AI 从缩小后的截图选择一个像素，请求落笔。核对返回的新截图在预期位置出现笔迹。再将画图窗口移动，重发基于旧位置的点击，核对被控端拒绝且桌面没有额外笔迹。
+3. **回控与恢复。** 将 noVNC 置于待点击位置上方，验证请求没有把点击送入 noVNC。另在动作投递后中断连接，核对重连后可以观察结果，相同请求不会再次执行。
+4. **租约与让出。** AI 持有租约输入期间，在 Windows 上移动真实鼠标，核对 AI 立即暂停、屏幕提示随之更新，基于旧快照的后续动作被拒绝，直到重新取得租约。
+
+通过这四项即可判断 Linux → Windows 第一版是否值得推进。Linux 目标端可评估 AT-SPI 控件信息及 Wayland 的截屏、输入授权，macOS 可评估 ScreenCaptureKit 和 Accessibility。三平台共用观察、动作和结果的契约，分别验证平台权限和应用覆盖范围。独立键鼠可以作为今后单独评估的能力。[Linux AT-SPI](https://gnome.pages.gitlab.gnome.org/at-spi2-core/libatspi/) · [Wayland 桌面授权接口](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.RemoteDesktop.html) · [Apple 窗口截图示例](https://developer.apple.com/documentation/screencapturekit/capturing-screen-content-in-macos) · [macOS 辅助功能授权](https://support.apple.com/guide/mac-help/allow-accessibility-apps-to-access-your-mac-mh43185/mac)
