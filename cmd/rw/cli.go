@@ -166,6 +166,7 @@ func cmdRead(cfg globalConfig, args []string) error {
 	offset := fs.Int("offset", 1, "start line (1-based)")
 	limit := fs.Int("limit", 200, "max lines")
 	maxBytes := fs.Int("max-bytes", 65536, "max bytes")
+	encoding := fs.String("encoding", "", "text encoding override, e.g. iso-8859-1")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -188,6 +189,7 @@ func cmdRead(cfg globalConfig, args []string) error {
 		Offset:    *offset,
 		Limit:     *limit,
 		MaxBytes:  *maxBytes,
+		Encoding:  *encoding,
 	}, &out)
 	if err != nil {
 		return err
@@ -203,6 +205,7 @@ func cmdEdit(cfg globalConfig, args []string) error {
 	oldText := fs.String("old", "", "exact text to match")
 	newText := fs.String("new", "", "replacement text")
 	replaceAll := fs.Bool("replace-all", false, "replace all occurrences")
+	encoding := fs.String("encoding", "", "text encoding override, e.g. iso-8859-1")
 	reqID := fs.String("request-id", "", "idempotency request_id")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -228,6 +231,7 @@ func cmdEdit(cfg globalConfig, args []string) error {
 		Workspace:    pos[1],
 		Path:         pos[2],
 		ExpectedHash: *expectedHash,
+		Encoding:     *encoding,
 		OldText:      *oldText,
 		NewText:      *newText,
 		ReplaceAll:   *replaceAll,
@@ -691,19 +695,21 @@ func cmdGUI(cfg globalConfig, args []string) error {
 		y := fs.Int("y", -1, "image y")
 		text := fs.String("text", "", "text to type/set")
 		keys := fs.String("keys", "", "key name")
+		leaseMs := fs.Int64("lease-ms", 0, "keep the action lease for a follow-up step, up to 3000 ms")
 		reqID := fs.String("request-id", "", "idempotency request_id")
 		_ = fs.Parse(rest)
 		if *reqID == "" {
 			*reqID = "req-" + uuid.NewString()
 		}
 		p := protocol.GUIActParams{
-			RequestID:    *reqID,
-			SnapshotID:   *snap,
-			SessionEpoch: *epoch,
-			Action:       *act,
-			ControlRef:   *ctrl,
-			Text:         *text,
-			Keys:         *keys,
+			RequestID:       *reqID,
+			SnapshotID:      *snap,
+			SessionEpoch:    *epoch,
+			Action:          *act,
+			ControlRef:      *ctrl,
+			Text:            *text,
+			Keys:            *keys,
+			LeaseDurationMs: *leaseMs,
 		}
 		if *x >= 0 && *y >= 0 {
 			xv, yv := *x, *y
@@ -717,7 +723,7 @@ func cmdGUI(cfg globalConfig, args []string) error {
 		return outputData(cfg, out, fmt.Sprintf("[OK] delivered=%v mechanism=%s real_input=%v", out.Delivered, out.Mechanism, out.UsedRealInput))
 	case "lease-acquire":
 		var out protocol.GUILeaseStatus
-		if err := sess.Call(ctx, "gui.lease_acquire", protocol.GUILeaseParams{DurationMs: 30000}, &out); err != nil {
+		if err := sess.Call(ctx, "gui.lease_acquire", protocol.GUILeaseParams{}, &out); err != nil {
 			return err
 		}
 		return outputData(cfg, out, fmt.Sprintf("[OK] lease active=%v epoch=%s", out.Active, out.SessionEpoch))

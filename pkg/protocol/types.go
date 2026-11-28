@@ -74,6 +74,7 @@ type WorkspaceEnvReloadParams struct {
 type FSReadParams struct {
 	Workspace string `json:"workspace"`
 	Path      string `json:"path"`
+	Encoding  string `json:"encoding,omitempty"`
 	Offset    int    `json:"offset,omitempty"`    // 1-based start line
 	Limit     int    `json:"limit,omitempty"`     // max lines
 	MaxBytes  int    `json:"max_bytes,omitempty"` // byte ceiling
@@ -86,8 +87,8 @@ type FSReadResult struct {
 	TotalLines int    `json:"total_lines"`
 	StartLine  int    `json:"start_line"`
 	EndLine    int    `json:"end_line"`
-	Encoding   string `json:"encoding"` // utf-8, utf-8-bom, utf-16le-bom, binary
-	EOL        string `json:"eol"`      // lf, crlf, cr, mixed, none
+	Encoding   string `json:"encoding"`
+	EOL        string `json:"eol"` // lf, crlf, cr, mixed, none
 	Content    string `json:"content"`
 	Truncated  bool   `json:"truncated"`
 	IsBinary   bool   `json:"is_binary,omitempty"`
@@ -97,6 +98,7 @@ type FSEditParams struct {
 	RequestID    string `json:"request_id,omitempty"`
 	Workspace    string `json:"workspace"`
 	Path         string `json:"path"`
+	Encoding     string `json:"encoding,omitempty"`
 	ExpectedHash string `json:"expected_hash"`
 	OldText      string `json:"old_text"`
 	NewText      string `json:"new_text"`
@@ -386,7 +388,7 @@ type GUIActParams struct {
 	RequestID       string `json:"request_id"`
 	SnapshotID      string `json:"snapshot_id"`
 	SessionEpoch    string `json:"session_epoch"`
-	Action          string `json:"action"` // click, double_click, right_click, type, set_text, invoke, key, scroll, move
+	Action          string `json:"action"` // click, double_click, right_click, type, set_text, invoke, key, scroll, move, focus
 	ControlRef      string `json:"control_ref,omitempty"`
 	X               *int   `json:"x,omitempty"`
 	Y               *int   `json:"y,omitempty"`
@@ -399,11 +401,12 @@ type GUIActParams struct {
 }
 
 type GUIActResult struct {
-	Delivered     bool              `json:"delivered"`
-	Mechanism     string            `json:"mechanism"` // control_api, send_input
-	UsedRealInput bool              `json:"used_real_input"`
-	HumanYielded  bool              `json:"human_yielded,omitempty"`
-	ObservedAfter *GUIObserveResult `json:"observed_after,omitempty"`
+	Delivered                bool              `json:"delivered"`
+	Mechanism                string            `json:"mechanism"` // control_api, ui_automation, send_input, window_api
+	UsedRealInput            bool              `json:"used_real_input"`
+	HumanYielded             bool              `json:"human_yielded,omitempty"`
+	SaveVerificationRequired bool              `json:"save_verification_required,omitempty"`
+	ObservedAfter            *GUIObserveResult `json:"observed_after,omitempty"`
 }
 
 type GUIWaitParams struct {

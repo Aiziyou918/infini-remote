@@ -2,10 +2,7 @@ package core
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"runtime"
@@ -18,24 +15,15 @@ import (
 
 // SelfBinaryHash returns the SHA-256 hex digest of the running rwd executable.
 func SelfBinaryHash() string {
-	exe, err := os.Executable()
-	if err != nil {
-		return protocol.BuildHash
-	}
-	f, err := os.Open(exe)
-	if err != nil {
-		return protocol.BuildHash
-	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return protocol.BuildHash
-	}
-	return hex.EncodeToString(h.Sum(nil))
+	return platform.SelfBinaryHash()
 }
 
 // BuildDoctorReport probes local IPC, file commit, process survival, PTY, ripgrep, and GUI worker availability.
 func BuildDoctorReport(ctx context.Context, stateDir string, startedAt time.Time) *protocol.DoctorReport {
+	return buildDoctorReport(ctx, stateDir, startedAt, true)
+}
+
+func buildDoctorReport(ctx context.Context, stateDir string, startedAt time.Time, includeGUITask bool) *protocol.DoctorReport {
 	id, _ := platform.CurrentUserIdentity()
 	ep, _ := platform.ServeEndpoint(stateDir)
 	hostSvc := platform.ProbeHostService()
@@ -85,6 +73,9 @@ func BuildDoctorReport(ctx context.Context, stateDir string, startedAt time.Time
 		Status:  guiStatus,
 		Message: fmt.Sprintf("[%s] %s", guiObs.State, guiObs.Reason),
 	})
+	if includeGUITask && runtime.GOOS == "windows" {
+		checks = append(checks, protocol.DoctorCheck{Name: "gui_worker_task", Status: "INFO", Message: guiMgr.LaunchStatus(ctx)})
+	}
 
 	caps := protocol.Capabilities{
 		FileCommit:       protocol.CapabilityStatus{State: protocol.CapAvailable, Reason: "os.Root bounded atomic FileCommitter"},

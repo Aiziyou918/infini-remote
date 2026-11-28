@@ -219,13 +219,18 @@ func TestMultiHostMCPSession(t *testing.T) {
 	reader := bufio.NewScanner(stdout)
 	reader.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	nextID := 0
-	callMCP := func(method string, params any) map[string]any {
+	sendMCP := func(method string, params any) int {
 		nextID++
 		req := map[string]any{"jsonrpc": "2.0", "id": nextID, "method": method, "params": params}
 		b, _ := json.Marshal(req)
-		_, _ = stdin.Write(append(b, '\n'))
+		if _, err := stdin.Write(append(b, '\n')); err != nil {
+			t.Fatalf("send MCP %s: %v", method, err)
+		}
+		return nextID
+	}
+	readMCP := func() map[string]any {
 		if !reader.Scan() {
-			t.Fatalf("mcp-serve EOF on %s (stderr: %s)", method, stderrBuf.String())
+			t.Fatalf("mcp-serve EOF (stderr: %s)", stderrBuf.String())
 		}
 		var resp map[string]any
 		if err := json.Unmarshal(reader.Bytes(), &resp); err != nil {
@@ -233,8 +238,11 @@ func TestMultiHostMCPSession(t *testing.T) {
 		}
 		return resp
 	}
-	callTool := func(name string, args map[string]any) map[string]any {
-		resp := callMCP("tools/call", map[string]any{"name": name, "arguments": args})
+	callMCP := func(method string, params any) map[string]any {
+		sendMCP(method, params)
+		return readMCP()
+	}
+	toolResult := func(name string, resp map[string]any) map[string]any {
 		res := resp["result"].(map[string]any)
 		if isErr, _ := res["isError"].(bool); isErr {
 			t.Fatalf("tool %s returned error: %+v", name, res)
@@ -245,6 +253,9 @@ func TestMultiHostMCPSession(t *testing.T) {
 			t.Fatalf("decode tool %s JSON: %v (%s)", name, err, txt)
 		}
 		return out
+	}
+	callTool := func(name string, args map[string]any) map[string]any {
+		return toolResult(name, callMCP("tools/call", map[string]any{"name": name, "arguments": args}))
 	}
 
 	// Initialize + list tools.
@@ -261,6 +272,28 @@ func TestMultiHostMCPSession(t *testing.T) {
 	// Register workspaces on BOTH host-a and host-b within the SAME MCP session!
 	callTool("remote_workspace", map[string]any{"host": "host-a", "action": "register", "name": "wa", "root_path": wsA})
 	callTool("remote_workspace", map[string]any{"host": "host-b", "action": "register", "name": "wb", "root_path": wsB})
+
+	// The run can finish only after a second request on the same MCP and target connection writes its marker.
+	waitForMarker := `for i in 1 2 3 4 5 6; do if test -f r4-ready.txt; then echo R4_PARALLEL_OK; exit 0; fi; sleep 1; done; exit 1`
+	if runtime.GOOS == "windows" {
+		waitForMarker = `for /L %i in (1,1,6) do @if exist r4-ready.txt (echo R4_PARALLEL_OK & exit /b 0) else ping -n 2 127.0.0.1 >nul`
+	}
+	runID := sendMCP("tools/call", map[string]any{"name": "remote_run", "arguments": map[string]any{
+		"host": "host-a", "workspace": "wa", "command": waitForMarker, "wait_timeout_ms": 5000,
+	}})
+	writeID := sendMCP("tools/call", map[string]any{"name": "remote_write", "arguments": map[string]any{
+		"host": "host-a", "workspace": "wa", "path": "r4-ready.txt", "expect_absent": true, "content": "ready",
+	}})
+	responses := make(map[int]map[string]any, 2)
+	for range 2 {
+		response := readMCP()
+		responses[int(response["id"].(float64))] = response
+	}
+	toolResult("remote_write", responses[writeID])
+	parallelRun := toolResult("remote_run", responses[runID])
+	if output, _ := parallelRun["stdout_tail"].(string); !strings.Contains(output, "R4_PARALLEL_OK") {
+		t.Fatalf("parallel tool call did not unblock the run: %+v", parallelRun)
+	}
 
 	// Read & edit on host-a.
 	rdA := callTool("remote_read", map[string]any{"host": "host-a", "workspace": "wa", "path": "hello.txt"})

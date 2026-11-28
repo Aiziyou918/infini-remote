@@ -18,10 +18,12 @@ type mockGUIBackend struct {
 	lastClickY   int
 	onHumanYield func(string)
 	leaseStopped bool
+	leaseStarts  int
+	recentInput  bool
 }
 
-func (m *mockGUIBackend) Name() string               { return "mock_gui" }
-func (m *mockGUIBackend) Available() (bool, string)  { return true, "mock desktop active" }
+func (m *mockGUIBackend) Name() string              { return "mock_gui" }
+func (m *mockGUIBackend) Available() (bool, string) { return true, "mock desktop active" }
 func (m *mockGUIBackend) Observe(params protocol.GUIObserveParams) (*CapturedSnapshot, error) {
 	wb := &protocol.Rect{X: 100, Y: 200, W: 800, H: 600}
 	return &CapturedSnapshot{
@@ -58,31 +60,49 @@ func (m *mockGUIBackend) ValidateSnapshotStillValid(snap *StoredSnapshot) error 
 	return nil
 }
 
-func (m *mockGUIBackend) ActControl(snap *StoredSnapshot, ctrl *StoredControl, params protocol.GUIActParams) (string, bool, error) {
+func (m *mockGUIBackend) ActControl(snap *StoredSnapshot, ctrl *StoredControl, params protocol.GUIActParams) (string, error) {
 	if params.Action == "set_text" {
 		m.controlText = params.Text
-		return "control_api", false, nil
+		return "control_api", nil
 	}
-	return "control_api", false, nil
+	return "control_api", nil
 }
 
-func (m *mockGUIBackend) ActCoordinate(snap *StoredSnapshot, screenX, screenY int, params protocol.GUIActParams) error {
+func (m *mockGUIBackend) ValidateInput(snap *StoredSnapshot, screenX, screenY int, params protocol.GUIActParams) error {
 	if m.occluded {
 		return protocol.StaleGUIRefError("target coordinate is occluded by noVNC", nil)
+	}
+	return nil
+}
+
+func (m *mockGUIBackend) ActCoordinate(snap *StoredSnapshot, screenX, screenY int, params protocol.GUIActParams, checkLease func() error) error {
+	if err := checkLease(); err != nil {
+		return err
 	}
 	m.lastClickX = screenX
 	m.lastClickY = screenY
 	return nil
 }
 
-func (m *mockGUIBackend) StartLeaseMonitor(onHumanYield func(reason string), bannerText string) error {
+func (m *mockGUIBackend) WaitForIdle() error {
+	if m.recentInput {
+		return protocol.NewError(protocol.ErrCapabilityUnavailable, true, protocol.SideEffectNone, "desktop busy", "", nil)
+	}
+	return nil
+}
+
+func (m *mockGUIBackend) Close() {}
+
+func (m *mockGUIBackend) StartLeaseMonitor(onHumanYield func(reason string), expiresAt time.Time) error {
+	m.leaseStarts++
 	m.onHumanYield = onHumanYield
 	m.leaseStopped = false
 	return nil
 }
 
-func (m *mockGUIBackend) StopLeaseMonitor() {
+func (m *mockGUIBackend) StopLeaseMonitor() string {
 	m.leaseStopped = true
+	return ""
 }
 
 func TestGUIWorkerObserveActStaleOcclusionAndHumanYield(t *testing.T) {
@@ -96,7 +116,7 @@ func TestGUIWorkerObserveActStaleOcclusionAndHumanYield(t *testing.T) {
 	worker := NewWorker(mock, platform.NewLocalIPC())
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go func() { _ = worker.Serve(ctx, ep) }()
+	go func() { _ = worker.Serve(ctx, ep, false) }()
 	time.Sleep(50 * time.Millisecond)
 
 	mgr := NewManager(stateDir, platform.NewLocalIPC())
@@ -118,7 +138,7 @@ func TestGUIWorkerObserveActStaleOcclusionAndHumanYield(t *testing.T) {
 		ControlRef:   "c1",
 		Text:         "中文测试标记",
 	})
-	if err != nil || actRes.UsedRealInput || actRes.Mechanism != "control_api" {
+	if err != nil || actRes.UsedRealInput || actRes.Mechanism != "control_api" || !actRes.SaveVerificationRequired {
 		t.Fatalf("control_api action failed: res=%+v err=%v", actRes, err)
 	}
 	if mock.controlText != "中文测试标记" {
@@ -128,12 +148,13 @@ func TestGUIWorkerObserveActStaleOcclusionAndHumanYield(t *testing.T) {
 	// 2. Coordinate path with 2x downscale mapping: img(50, 75) on 400x300 -> window(100,200,800x600) => screen(200, 350).
 	x, y := 50, 75
 	actRes2, err := mgr.Act(ctx, protocol.GUIActParams{
-		RequestID:    "gui-2",
-		SnapshotID:   obs.SnapshotID,
-		SessionEpoch: obs.SessionEpoch,
-		Action:       "click",
-		X:            &x,
-		Y:            &y,
+		RequestID:       "gui-2",
+		SnapshotID:      obs.SnapshotID,
+		SessionEpoch:    obs.SessionEpoch,
+		Action:          "click",
+		X:               &x,
+		Y:               &y,
+		LeaseDurationMs: 2500,
 	})
 	if err != nil || !actRes2.UsedRealInput {
 		t.Fatalf("coordinate click failed: res=%+v err=%v", actRes2, err)
@@ -189,5 +210,77 @@ func TestGUIWorkerObserveActStaleOcclusionAndHumanYield(t *testing.T) {
 	})
 	if !errors.As(err, &re) || re.Code != protocol.ErrStaleGUIRef {
 		t.Fatalf("expected E_STALE_GUI_REF after human yield, got %v", err)
+	}
+}
+
+func TestGUILeasePreflightExpiryAndRecovery(t *testing.T) {
+	backend := &mockGUIBackend{occluded: true}
+	worker := NewWorker(backend, nil)
+	t.Cleanup(func() { worker.ReleaseLease() })
+	snapshot, _, err := worker.Observe(protocol.GUIObserveParams{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	x, y := 20, 20
+	click := protocol.GUIActParams{SnapshotID: snapshot.SnapshotID, Action: "click", X: &x, Y: &y}
+	if _, _, err = worker.Act(click); err == nil || backend.leaseStarts != 0 {
+		t.Fatalf("occluded action started a lease: %v, starts=%d", err, backend.leaseStarts)
+	}
+	backend.occluded = false
+	if _, err := worker.AcquireLease(protocol.GUILeaseParams{DurationMs: 30}); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(time.Second); ; {
+		worker.leaseMu.Lock()
+		stopped := backend.leaseStopped
+		worker.leaseMu.Unlock()
+		if stopped {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("lease did not expire without another GUI call")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if worker.Status().OverlayVisible {
+		t.Fatal("overlay reported visible after expiry")
+	}
+	if _, _, err = worker.Act(click); err != nil {
+		t.Fatal(err)
+	}
+	if worker.Status().Active {
+		t.Fatal("automatic lease survived the completed action")
+	}
+	click.LeaseDurationMs = 2500
+	if _, _, err = worker.Act(click); err != nil {
+		t.Fatal(err)
+	}
+	backend.onHumanYield("physical_keyboard_input")
+	backend.recentInput = true
+	if _, err := worker.AcquireLease(protocol.GUILeaseParams{}); err == nil {
+		t.Fatal("lease acquired during human-input cooldown")
+	}
+	current, _, err := worker.Observe(protocol.GUIObserveParams{IncludeControls: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := worker.Act(protocol.GUIActParams{SnapshotID: current.SnapshotID, Action: "set_text", ControlRef: "c1", Text: "updated"}); err != nil || backend.controlText != "updated" {
+		t.Fatalf("fresh non-input control action after yield: %q, %v", backend.controlText, err)
+	}
+	click.SnapshotID = current.SnapshotID
+	click.LeaseDurationMs = 0
+	starts := backend.leaseStarts
+	if _, _, err := worker.Act(click); err == nil {
+		t.Fatal("physical action acquired the lease while the human was still active")
+	}
+	if backend.leaseStarts != starts {
+		t.Fatal("an overlay appeared before the desktop became idle")
+	}
+	backend.recentInput = false
+	if _, _, err := worker.Act(click); err != nil {
+		t.Fatalf("fresh click after the desktop became quiet: %v", err)
+	}
+	if status := worker.Status(); status.Active || status.HumanYielded {
+		t.Fatalf("automatic lease was not released after the recovered action: %+v", status)
 	}
 }

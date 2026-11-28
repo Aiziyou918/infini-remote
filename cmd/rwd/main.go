@@ -2,11 +2,15 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -80,14 +84,30 @@ func cmdConnect(args []string) error {
 	fs := flag.NewFlagSet("connect", flag.ExitOnError)
 	stdio := fs.Bool("stdio", false, "bridge stdin/stdout to local rwd serve IPC")
 	stateDir := fs.String("state-dir", "", "state directory")
+	encodedStateDir := fs.String("state-dir-base64", "", "state directory encoded as URL-safe base64")
 	_ = fs.Parse(args)
 
 	if !*stdio {
 		return fmt.Errorf("--stdio flag is required")
 	}
+	sd, err := decodeStateDir(*stateDir, *encodedStateDir)
+	if err != nil {
+		return err
+	}
 	ctx, cancel := signalContext()
 	defer cancel()
-	return core.ConnectStdio(ctx, *stateDir, os.Stdin, os.Stdout, os.Stderr)
+	return core.ConnectStdio(ctx, sd, os.Stdin, os.Stdout, os.Stderr)
+}
+
+func decodeStateDir(stateDir, encoded string) (string, error) {
+	if encoded == "" {
+		return stateDir, nil
+	}
+	decoded, err := base64.RawURLEncoding.DecodeString(encoded)
+	if err != nil || strings.ContainsRune(string(decoded), 0) || stateDir != "" {
+		return "", fmt.Errorf("invalid --state-dir-base64 (cannot be combined with --state-dir)")
+	}
+	return string(decoded), nil
 }
 
 func cmdJobShim(args []string) error {
@@ -103,14 +123,20 @@ func cmdJobShim(args []string) error {
 func cmdGUIWorker(args []string) error {
 	fs := flag.NewFlagSet("gui-worker", flag.ExitOnError)
 	stateDir := fs.String("state-dir", "", "state directory")
+	encodedStateDir := fs.String("state-dir-base64", "", "state directory encoded as URL-safe base64")
 	install := fs.Bool("install", false, "register on-demand launch for the current Windows desktop user")
 	uninstall := fs.Bool("uninstall", false, "remove on-demand launch for the current Windows desktop user")
+	background := fs.Bool("background", false, "write worker logs to the state directory")
 	_ = fs.Parse(args)
 
 	if *install && *uninstall {
 		return fmt.Errorf("choose one of --install or --uninstall")
 	}
-	sd, err := platform.ResolveStateDir(*stateDir)
+	dir, err := decodeStateDir(*stateDir, *encodedStateDir)
+	if err != nil {
+		return err
+	}
+	sd, err := platform.ResolveStateDir(dir)
 	if err != nil {
 		return err
 	}
@@ -124,8 +150,21 @@ func cmdGUIWorker(args []string) error {
 		return err
 	}
 	worker := gui.NewWorker(gui.NewPlatformBackend(), platform.NewLocalIPC())
-	fmt.Fprintf(os.Stderr, "[OK] rwd gui-worker listening on %s (epoch=%s)\n", ep, worker.SessionEpoch())
-	return worker.Serve(ctx, ep)
+	var log io.Writer = os.Stderr
+	if *background {
+		f, err := os.OpenFile(filepath.Join(sd, "gui-worker.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		log = f
+	}
+	fmt.Fprintf(log, "%s rwd %s gui-worker starting on %s (epoch=%s)\n", time.Now().Format(time.RFC3339), protocol.BuildVersion, ep, worker.SessionEpoch())
+	err = worker.Serve(ctx, ep, *background)
+	if err != nil && *background {
+		fmt.Fprintln(log, err)
+	}
+	return err
 }
 
 func cmdDoctor(args []string) error {

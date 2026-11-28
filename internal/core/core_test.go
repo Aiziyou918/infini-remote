@@ -305,6 +305,53 @@ func TestJobSurvivesDisconnectAndServeRestartPlusTimeoutsAndEnvCache(t *testing.
 		}
 	}
 
+	// Re-registering replaces the workspace setup. Reload executes the saved setup again.
+	envFile := filepath.Join(wsDir, "env.txt")
+	writeEnv := func(value string) {
+		t.Helper()
+		if err := os.WriteFile(envFile, []byte(value+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeEnv("REGISTERED")
+	newSetup := `export MY_PRELOADED_VAR="$(cat env.txt)"`
+	if runtime.GOOS == "windows" {
+		newSetup = `set /p MY_PRELOADED_VAR=<env.txt`
+	}
+	if err := sess1.Call(ctx, "workspace.register", protocol.WorkspaceRegisterParams{
+		Name: "envproj", RootPath: wsDir, EnvConfig: &protocol.WorkspaceEnvConfig{SetupScript: newSetup},
+	}, &wsInfo); err != nil {
+		t.Fatalf("replace workspace environment: %v", err)
+	}
+	var list protocol.WorkspaceListResult
+	if err := sess1.Call(ctx, "workspace.list", nil, &list); err != nil || len(list.Workspaces) != 1 ||
+		list.Workspaces[0].EnvConfig == nil || list.Workspaces[0].EnvConfig.SetupScript != newSetup {
+		t.Fatalf("query updated workspace environment: %+v, %v", list, err)
+	}
+	assertJobEnv := func(id, expected string) protocol.JobStartResult {
+		t.Helper()
+		var job protocol.JobStartResult
+		if err := sess1.Call(ctx, "job.start", protocol.JobStartParams{
+			RequestID: id, Workspace: "envproj", Command: envCmd, WaitTimeoutMs: 5000,
+		}, &job); err != nil || job.Job.State != protocol.JobStateSucceeded || strings.TrimSpace(job.StdoutTail) != expected {
+			t.Fatalf("%s: output %q, state %s, error %v, want %q", id, job.StdoutTail, job.Job.State, err, expected)
+		}
+		return job
+	}
+	original := assertJobEnv("workspace-config-updated", "REGISTERED")
+	writeEnv("RELOADED")
+	assertJobEnv("workspace-before-reload", "REGISTERED")
+	if err := sess1.Call(ctx, "workspace.env_reload", protocol.WorkspaceEnvReloadParams{Name: "envproj"}, &wsInfo); err != nil {
+		t.Fatalf("reload workspace environment: %v", err)
+	}
+	assertJobEnv("workspace-env-reloaded", "RELOADED")
+	var replay protocol.JobStartResult
+	if err := sess1.Call(ctx, "job.start", protocol.JobStartParams{
+		RequestID: "workspace-config-updated", Workspace: "envproj", Command: envCmd, WaitTimeoutMs: 5000,
+	}, &replay); err != nil || !replay.Deduplicated || replay.Job.JobID != original.Job.JobID {
+		t.Fatalf("replaying a job after reloading the workspace environment: %+v, %v", replay, err)
+	}
+
 	// 2. Start a job that outputs incrementally over ~1.5s, hit E_WAIT_TIMEOUT, disconnect client, AND restart rwd serve!
 	var streamCmd string
 	if runtime.GOOS == "windows" {
@@ -497,5 +544,34 @@ func TestTransferBackpressureAndCorruptedArtifactRejection(t *testing.T) {
 	}
 	if cancelled.State != protocol.JobStateCancelled {
 		t.Fatalf("expected cancelled state, got %s", cancelled.State)
+	}
+}
+
+func TestWorkspaceReloadRejectsStaleConfiguration(t *testing.T) {
+	ledger, err := OpenLedger(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ledger.Close()
+	root := t.TempDir()
+	previous, err := ledger.SaveWorkspace("proj", root, &protocol.WorkspaceEnvConfig{SetupScript: "original"}, map[string]string{"SETTING": "old"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err := ledger.SaveWorkspace("proj", root, &protocol.WorkspaceEnvConfig{SetupScript: "updated"}, map[string]string{"SETTING": "new"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated, err := ledger.ReloadWorkspaceEnv(context.Background(), previous, map[string]string{"SETTING": "stale"}); err != nil || updated != nil {
+		t.Fatalf("stale reload wrote a snapshot: %+v, %v", updated, err)
+	}
+	if stored, err := ledger.GetWorkspace("proj"); err != nil || stored == nil || stored.Info.EnvConfig.SetupScript != "updated" || stored.EnvSnapshot["SETTING"] != "new" {
+		t.Fatalf("latest workspace configuration was not preserved: %+v, %v", stored, err)
+	}
+	if err := ledger.RemoveWorkspace("proj"); err != nil {
+		t.Fatal(err)
+	}
+	if updated, err := ledger.ReloadWorkspaceEnv(context.Background(), current, map[string]string{"SETTING": "removed"}); err != nil || updated != nil {
+		t.Fatalf("stale reload restored a removed workspace: %+v, %v", updated, err)
 	}
 }

@@ -18,6 +18,6 @@ func workerLaunchStatus(context.Context, string) string {
 	return "on-demand GUI worker launch is available on Windows"
 }
 
-func launchAndDialWorker(_ context.Context, _ platform.LocalIPC, _ string, dialErr error) (net.Conn, error) {
-	return nil, dialErr
+func launchAndDialWorker(_ context.Context, _ platform.LocalIPC, _, _ string, _ bool) (net.Conn, error) {
+	return nil, fmt.Errorf("on-demand GUI worker launch is available on Windows")
 }

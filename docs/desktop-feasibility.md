@@ -12,7 +12,7 @@ CursorTouch 的 Windows-MCP 提供快速截屏 `Screenshot` 和含交互元素�
 | --- | --- |
 | 1. 观察 | AI 调用 `gui.observe`。Windows 用户会话内的 worker 截取桌面或指定窗口，返回截图、快照标识及图像尺寸。需要控件信息时，还返回当前可交互元素的临时编号、名称、角色和在截图中的边界。有些自绘界面只返回截图。 |
 | 2. 选择 | AI 从本次结果中选一个控件编号，或在这张截图上选一个像素位置。例如，它可请求点击“确定”按钮，也可点击图中没有控件信息的画布。 |
-| 3. 执行 | AI 调用 `gui.act`，带上动作、快照标识和目标。worker 在 Windows 本地解析控件或映射截图坐标，核对目标后执行点击、输入、滚动等动作。需要真实键鼠时，worker 先取得共享桌面租约。坐标以回传图像左上角为原点，裁剪偏移、图像缩放、显示器位置和 DPI 换算由被控端负责。 |
+| 3. 执行 | AI 调用 `gui.act`，带上动作、快照标识和目标。worker 在 Windows 本地解析控件或映射截图坐标，核对目标后执行点击、输入、滚动等动作。需要真实键鼠时，worker 先核对画面、等桌面空闲，再在短暂的租约内激活目标窗口、执行动作，并恢复原来的前台窗口。坐标以回传图像左上角为原点，裁剪偏移、图像缩放、显示器位置和 DPI 换算由被控端负责。 |
 | 4. 核实 | worker 返回动作投递情况，并可按请求附新截图或控件状态。若动作会弹出异步对话框，AI 可调用 `gui.wait` 等它出现，再取图。只有观察到预期变化，调用方才判定这一步成功。 |
 
 Linux 调用方通过 `rw` 的 CLI 或 MCP 入口发起请求，`rwd serve` 把请求交给目标用户会话中的 GUI worker。截图通过已有协议的独立数据流返回，MCP 入口将图像内容交给 AI。客户端拿到的截图、坐标和控件编号均关联同一快照。上述接口为设计草案。[P0 进程与能力契约](p0.md)
@@ -21,15 +21,21 @@ Linux 调用方通过 `rw` 的 CLI 或 MCP 入口发起请求，`rwd serve` 把�
 
 **Linux → Windows 的工具调用流程可行，值得做原型。** Windows-MCP 提供了 Windows 端观察和动作的公开实现。项目归档 `8054198` 的 `docs/desktop-validation.md` 另有 Linux 收到 Windows 窗口截图、专用记事本写入中文并回读的实测。当前 Go 仓库尚待验证控件编号、截图坐标、远程动作和结果回传能在一次工作流里配合。
 
-控件编号只说明 AI 选中了哪个元素。被控端可以调用控件公开的 UI Automation 动作，也可以将其位置用于屏幕点击。后者和直接传坐标一样使用当前交互桌面的鼠标、键盘和前台焦点。在 Windows 正用 noVNC 操作 Linux 时，若另一个窗口盖住了截图中的点击目标，worker 应返回目标被遮挡或需要交回前台。窗口移动、显示缩放变化或目标消失使旧引用失效时，调用方重新观察。请求可能已执行却未收到回执时，先查询或回读，避免重复点击。[Microsoft 控件模式](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-controlpatternsoverview) · [Windows 输入机制](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput)
+控件编号只说明 AI 选中了哪个元素。被控端可以调用控件公开的 UI Automation 动作，也可以将其位置用于屏幕点击。后者和直接传坐标一样使用当前交互桌面的鼠标、键盘和前台焦点。在 Windows 正用 noVNC 操作 Linux 时，若另一个窗口盖住了截图中的点击目标，worker 在桌面空闲时把目标窗口激活到前台，再重新核对；仍被遮挡时（例如被置顶窗口盖住），返回目标被遮挡。窗口移动、显示缩放变化或目标消失使旧引用失效时，调用方重新观察。请求可能已执行却未收到回执时，先查询或回读，避免重复点击。[Microsoft 控件模式](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-controlpatternsoverview) · [Windows 输入机制](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput)
 
-**有人在场时不抢输入。** 被控端优先调用控件接口，不动键鼠。必须使用真实键鼠时，worker 先取得共享桌面租约，在屏幕上提示 AI 正在操作、预计时长和停止热键，并用底层输入钩子区分注入输入与真人输入。检测到真人输入即暂停并让出控制，旧引用随之失效。无人值守要求会话保持活动、不锁屏。完整原则见[需求与价值](requirements.md#桌面操作原则)。[低级鼠标钩子数据](https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-msllhookstruct)
+**有人在场时不抢输入。** 被控端优先调用控件接口，不动键鼠。必须使用真实键鼠时，租约只覆盖执行动作的短暂时间，AI 观察和思考期间不占用桌面。worker 先在不抢焦点的情况下重新截取目标窗口、核对画面，等最近一两秒没有真人输入，再取得租约：在屏幕上提示 AI 正在操作及如何停止，记下当前的前台窗口和鼠标位置，激活目标窗口并执行动作，完成后恢复原样。底层输入钩子区分注入输入与真人输入，检测到真人输入即停止并让出控制，旧引用随之失效。无人值守要求会话保持活动、不锁屏。完整原则见[需求与价值](requirements.md#桌面操作原则)。[低级鼠标钩子数据](https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-msllhookstruct)
+
+共享桌面租约生效时，每块显示器边缘会出现青色至淡紫色的渐变光晕，屏幕上方中央的提示卡显示“AI 正在使用桌面”、剩余时间和停止方式。提示可点击穿透，也不抢占焦点。整桌面截图可包含提示图层，窗口专用截图优先捕获目标窗口本身。截图结果包含租约状态。
+
+真人输入让出后，先重新观察。新的控件动作可直接使用不动键鼠的接口。真实键鼠动作会等待桌面空闲，并在执行前激活窗口快照指定的目标。默认在单次动作后交还桌面。需要连贯执行时，可用 `lease_duration_ms` 保留最多三秒。整桌面快照上的无坐标键盘动作要求观察时的前台窗口仍有焦点。
+
+控件写入会回读活跃值，并返回 `save_verification_required`。应用的未保存标记和关闭提示取决于应用自身，涉及持久化时还应验证文件已保存。
 
 ## 首个验证与后续平台
 
 1. **控件路径。** 在已登录的 Windows 会话准备一份记事本临时文档。Linux AI 从快照取得编辑区编号，请 Windows 写入一个唯一的中文标记，再从返回的截图或控件值确认内容只出现一次。整个过程从 Linux 工具调用完成。
 2. **坐标路径。** 在 Windows 画图的空白画布上，AI 从缩小后的截图选择一个像素，请求落笔。核对返回的新截图在预期位置出现笔迹。再将画图窗口移动，重发基于旧位置的点击，核对被控端拒绝且桌面没有额外笔迹。
 3. **回控与恢复。** 将 noVNC 置于待点击位置上方，验证请求没有把点击送入 noVNC。另在动作投递后中断连接，核对重连后可以观察结果，相同请求不会再次执行。
-4. **租约与让出。** AI 持有租约输入期间，在 Windows 上移动真实鼠标，核对 AI 立即暂停、屏幕提示随之更新，基于旧快照的后续动作被拒绝，直到重新取得租约。
+4. **租约与让出。** AI 执行真实键鼠动作期间，在 Windows 上移动真实鼠标，核对 AI 立即停止、屏幕提示消失、基于旧快照的后续动作被拒绝。另在有人持续操作时发起动作，核对 worker 等到桌面空闲才激活目标窗口，动作完成后前台窗口和鼠标位置恢复原样。
 
 通过这四项即可判断 Linux → Windows 第一版是否值得推进。Linux 目标端可评估 AT-SPI 控件信息及 Wayland 的截屏、输入授权，macOS 可评估 ScreenCaptureKit 和 Accessibility。三平台共用观察、动作和结果的契约，分别验证平台权限和应用覆盖范围。独立键鼠可以作为今后单独评估的能力。[Linux AT-SPI](https://gnome.pages.gitlab.gnome.org/at-spi2-core/libatspi/) · [Wayland 桌面授权接口](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.RemoteDesktop.html) · [Apple 窗口截图示例](https://developer.apple.com/documentation/screencapturekit/capturing-screen-content-in-macos) · [macOS 辅助功能授权](https://support.apple.com/guide/mac-help/allow-accessibility-apps-to-access-your-mac-mh43185/mac)

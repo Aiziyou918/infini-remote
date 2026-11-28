@@ -177,7 +177,7 @@ func (s *Server) serveConnection(ctx context.Context, conn net.Conn) {
 }
 
 func (s *Server) handshakeMeta(ctx context.Context) protocol.HandshakeMeta {
-	doc := BuildDoctorReport(ctx, s.StateDir, s.StartedAt)
+	doc := buildDoctorReport(ctx, s.StateDir, s.StartedAt, false)
 	_, _, _, epoch := s.guiMgr.ProbeCapabilities(ctx)
 	return protocol.HandshakeMeta{
 		ProtocolVersion: protocol.ProtocolVersion,
@@ -201,9 +201,9 @@ func (s *Server) handleRPC(ctx context.Context, method string, raw json.RawMessa
 	case "system.ping":
 		return map[string]any{"pong": true, "time": time.Now().UTC()}, nil
 	case "system.info":
-		return BuildDoctorReport(ctx, s.StateDir, s.StartedAt).Info, nil
+		return buildDoctorReport(ctx, s.StateDir, s.StartedAt, false).Info, nil
 	case "system.capabilities":
-		return BuildDoctorReport(ctx, s.StateDir, s.StartedAt).Info.Capabilities, nil
+		return buildDoctorReport(ctx, s.StateDir, s.StartedAt, false).Info.Capabilities, nil
 	case "system.doctor":
 		return BuildDoctorReport(ctx, s.StateDir, s.StartedAt), nil
 	case "system.shutdown":
@@ -464,9 +464,12 @@ func (s *Server) rpcWorkspaceEnvReload(ctx context.Context, name string) (*proto
 	if err != nil {
 		return nil, protocol.NewError(protocol.ErrInternal, false, protocol.SideEffectNone, err.Error(), "", nil)
 	}
-	updated, err := s.ledger.SaveWorkspace(sw.Info.Name, sw.Info.RootPath, sw.Info.EnvConfig, snap)
+	updated, err := s.ledger.ReloadWorkspaceEnv(ctx, sw, snap)
 	if err != nil {
 		return nil, err
+	}
+	if updated == nil {
+		return nil, protocol.NewError(protocol.ErrConflict, true, protocol.SideEffectNone, "workspace changed while its environment was being reloaded", "Read the current workspace configuration before retrying.", nil)
 	}
 	return &updated.Info, nil
 }
@@ -495,10 +498,14 @@ func (s *Server) rpcFSEdit(ctx context.Context, p protocol.FSEditParams) (*proto
 	if p.RequestID == "" {
 		return s.wsMgr.Edit(ws.Info.RootPath, p)
 	}
-	paramsHash, _ := CanonicalParamsHash("fs.edit", map[string]any{
+	logicalParams := map[string]any{
 		"workspace": p.Workspace, "path": p.Path, "expected_hash": p.ExpectedHash,
 		"old_text": p.OldText, "new_text": p.NewText, "replace_all": p.ReplaceAll,
-	})
+	}
+	if p.Encoding != "" {
+		logicalParams["encoding"] = p.Encoding
+	}
+	paramsHash, _ := CanonicalParamsHash("fs.edit", logicalParams)
 	entry, existing, replayed, err := s.ledger.AcquireRequest(ctx, p.RequestID, "fs.edit", paramsHash)
 	if err != nil {
 		return nil, err

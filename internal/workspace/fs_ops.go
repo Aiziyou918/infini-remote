@@ -31,7 +31,10 @@ func (m *Manager) Read(wsRoot string, params protocol.FSReadParams) (*protocol.F
 		return nil, err
 	}
 	hash := platform.SHA256Hex(raw)
-	text, format := DetectAndDecode(raw)
+	text, format, err := decodeFileText(raw, params.Encoding)
+	if err != nil {
+		return nil, err
+	}
 	if format.IsBinary || format.Encoding == "unknown" {
 		return &protocol.FSReadResult{
 			Path:     rel,
@@ -137,7 +140,10 @@ func (m *Manager) Edit(wsRoot string, params protocol.FSEditParams) (*protocol.F
 		return nil, err
 	}
 	curHash := platform.SHA256Hex(raw)
-	text, format := DetectAndDecode(raw)
+	text, format, err := decodeFileText(raw, params.Encoding)
+	if err != nil {
+		return nil, err
+	}
 	if format.IsBinary {
 		return nil, protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, "cannot apply text edit to binary file", "Use binary transfer or fs.write instead.", nil)
 	}
@@ -203,7 +209,7 @@ func (m *Manager) Edit(wsRoot string, params protocol.FSEditParams) (*protocol.F
 		var re *protocol.RPCError
 		if errors.As(err, &re) && re.Code == protocol.ErrConflict {
 			if freshRaw, _, rerr := readBoundedBytes(root, rel); rerr == nil {
-				freshText, freshFmt := DetectAndDecode(freshRaw)
+				freshText, freshFmt, _ := decodeFileText(freshRaw, params.Encoding)
 				if !freshFmt.IsBinary {
 					return nil, buildConflictWithContext(re.Message, rel, platform.SHA256Hex(freshRaw), params.ExpectedHash, freshText, params.OldText)
 				}

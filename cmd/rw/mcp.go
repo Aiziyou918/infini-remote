@@ -27,7 +27,14 @@ type MCPServer struct {
 
 	mu       sync.Mutex
 	sessions map[string]*transport.ClientSession
+	dials    map[string]*mcpDial
 	forwards map[string]*transport.PortForwarder
+}
+
+type mcpDial struct {
+	done chan struct{}
+	sess *transport.ClientSession
+	err  error
 }
 
 func NewMCPServer(cfg globalConfig, directHosts map[string][]string) *MCPServer {
@@ -35,6 +42,7 @@ func NewMCPServer(cfg globalConfig, directHosts map[string][]string) *MCPServer 
 		cfg:           cfg,
 		directHostMap: directHosts,
 		sessions:      make(map[string]*transport.ClientSession),
+		dials:         make(map[string]*mcpDial),
 		forwards:      make(map[string]*transport.PortForwarder),
 	}
 }
@@ -61,6 +69,17 @@ func (m *MCPServer) getSession(ctx context.Context, host string) (*transport.Cli
 		m.mu.Unlock()
 		return s, nil
 	}
+	if pending := m.dials[host]; pending != nil {
+		m.mu.Unlock()
+		select {
+		case <-pending.done:
+			return pending.sess, pending.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	pending := &mcpDial{done: make(chan struct{})}
+	m.dials[host] = pending
 	m.mu.Unlock()
 
 	opts := m.cfg.dialOptions(host)
@@ -68,19 +87,16 @@ func (m *MCPServer) getSession(ctx context.Context, host string) (*transport.Cli
 		opts.DirectCommand = direct
 	}
 	s, err := transport.Dial(ctx, opts)
-	if err != nil {
-		return nil, err
-	}
 
 	m.mu.Lock()
-	if old, ok := m.sessions[host]; ok && !old.IsClosed() {
-		m.mu.Unlock()
-		_ = s.Close()
-		return old, nil
+	if err == nil {
+		m.sessions[host] = s
 	}
-	m.sessions[host] = s
+	pending.sess, pending.err = s, err
+	delete(m.dials, host)
+	close(pending.done)
 	m.mu.Unlock()
-	return s, nil
+	return s, err
 }
 
 func cmdMCPServe(cfg globalConfig, args []string) error {
@@ -136,6 +152,9 @@ func (m *MCPServer) ServeStdio(ctx context.Context, in io.Reader, out io.Writer)
 	sc.Buffer(make([]byte, 64*1024), 16*1024*1024)
 	enc := json.NewEncoder(out)
 	var wmu sync.Mutex
+	var active sync.WaitGroup
+	defer active.Wait()
+	slots := make(chan struct{}, 16)
 
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
@@ -150,10 +169,18 @@ func (m *MCPServer) ServeStdio(ctx context.Context, in io.Reader, out io.Writer)
 		if len(req.ID) == 0 || string(req.ID) == "null" {
 			continue
 		}
-		resp := m.handleMCPRequest(ctx, req)
-		wmu.Lock()
-		_ = enc.Encode(resp)
-		wmu.Unlock()
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		active.Go(func() {
+			defer func() { <-slots }()
+			resp := m.handleMCPRequest(ctx, req)
+			wmu.Lock()
+			_ = enc.Encode(resp)
+			wmu.Unlock()
+		})
 	}
 	return sc.Err()
 }
@@ -242,7 +269,9 @@ func (m *MCPServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 		switch action {
 		case "register":
 			var p protocol.WorkspaceRegisterParams
-			_ = json.Unmarshal(rawArgs, &p)
+			if err := json.Unmarshal(rawArgs, &p); err != nil {
+				return mcpErr(protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, err.Error(), "", nil))
+			}
 			var out protocol.WorkspaceInfo
 			if err := sess.Call(cctx, "workspace.register", p, &out); err != nil {
 				return mcpErr(err)
@@ -276,7 +305,9 @@ func (m *MCPServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 			return mcpErr(err)
 		}
 		var p protocol.FSReadParams
-		_ = json.Unmarshal(rawArgs, &p)
+		if err := json.Unmarshal(rawArgs, &p); err != nil {
+			return mcpErr(protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, err.Error(), "", nil))
+		}
 		var out protocol.FSReadResult
 		if err := sess.Call(cctx, "fs.read", p, &out); err != nil {
 			return mcpErr(err)
@@ -289,7 +320,9 @@ func (m *MCPServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 			return mcpErr(err)
 		}
 		var p protocol.FSEditParams
-		_ = json.Unmarshal(rawArgs, &p)
+		if err := json.Unmarshal(rawArgs, &p); err != nil {
+			return mcpErr(protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, err.Error(), "", nil))
+		}
 		if p.RequestID == "" {
 			p.RequestID = "req-" + uuid.NewString()
 		}
@@ -526,7 +559,9 @@ func (m *MCPServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 			return mcpErr(err)
 		}
 		var p protocol.GUIActParams
-		_ = json.Unmarshal(rawArgs, &p)
+		if err := json.Unmarshal(rawArgs, &p); err != nil {
+			return mcpErr(protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, err.Error(), "", nil))
+		}
 		if p.RequestID == "" {
 			p.RequestID = "req-" + uuid.NewString()
 		}
@@ -546,6 +581,26 @@ func (m *MCPServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 			}
 		}
 		return mcpCallResult{Content: contents}
+
+	case "remote_gui_lease":
+		action := strArg(args, "action")
+		methods := map[string]string{"status": "gui.status", "acquire": "gui.lease_acquire", "release": "gui.lease_release"}
+		if methods[action] == "" {
+			return mcpErr(protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, "action must be status, acquire, or release", "", nil))
+		}
+		var p protocol.GUILeaseParams
+		if err := json.Unmarshal(rawArgs, &p); err != nil {
+			return mcpErr(protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, err.Error(), "", nil))
+		}
+		sess, err := m.getSession(cctx, strArg(args, "host"))
+		if err != nil {
+			return mcpErr(err)
+		}
+		var out protocol.GUILeaseStatus
+		if err := sess.Call(cctx, methods[action], p, &out); err != nil {
+			return mcpErr(err)
+		}
+		return mcpJSONOK(out)
 
 	case "remote_gui_wait":
 		sess, err := m.getSession(cctx, strArg(args, "host"))
@@ -606,14 +661,15 @@ func mcpToolDefinitions() []map[string]any {
 
 	return []map[string]any{
 		{"name": "remote_hosts", "description": "List SSH hosts and connected remote runtimes.", "inputSchema": obj(map[string]any{})},
-		{"name": "remote_workspace", "description": "Register, list, remove, or reload cached env for workspaces on a host.", "inputSchema": obj(map[string]any{
-			"host": str, "action": str, "name": str, "root_path": str, "env_config": map[string]any{"type": "object"},
+		{"name": "remote_workspace", "description": "List workspace configuration, register or replace it, reload its environment snapshot, or remove a workspace.", "inputSchema": obj(map[string]any{
+			"host": str, "action": map[string]any{"type": "string", "enum": []string{"register", "list", "reload_env", "remove"}}, "name": str, "root_path": str,
+			"env_config": obj(map[string]any{"setup_script": str, "shell": str, "vars": map[string]any{"type": "object", "additionalProperties": str}}),
 		}, "host", "action")},
 		{"name": "remote_read", "description": "Read paginated lines from a remote workspace file with sha256, encoding, and EOL.", "inputSchema": obj(map[string]any{
-			"host": str, "workspace": str, "path": str, "offset": num, "limit": num, "max_bytes": num,
+			"host": str, "workspace": str, "path": str, "offset": num, "limit": num, "max_bytes": num, "encoding": str,
 		}, "host", "workspace", "path")},
 		{"name": "remote_edit", "description": "Apply exact unique string replacement guarded by expected_hash; preserves EOL and BOM.", "inputSchema": obj(map[string]any{
-			"host": str, "workspace": str, "path": str, "expected_hash": str, "old_text": str, "new_text": str, "replace_all": bl, "request_id": str,
+			"host": str, "workspace": str, "path": str, "expected_hash": str, "old_text": str, "new_text": str, "replace_all": bl, "request_id": str, "encoding": str,
 		}, "host", "workspace", "path", "expected_hash", "old_text", "new_text")},
 		{"name": "remote_write", "description": "Atomically create or replace a remote workspace file guarded by expected_hash or expect_absent.", "inputSchema": obj(map[string]any{
 			"host": str, "workspace": str, "path": str, "content": str, "expected_hash": str, "expect_absent": bl, "create_parents": bl, "request_id": str,
@@ -641,8 +697,11 @@ func mcpToolDefinitions() []map[string]any {
 			"host": str, "window_title": str, "include_controls": bl, "max_width": num, "format": str,
 		}, "host")},
 		{"name": "remote_gui_act", "description": "Perform control or coordinate GUI action with shared-desktop lease and human-input yield.", "inputSchema": obj(map[string]any{
-			"host": str, "request_id": str, "snapshot_id": str, "session_epoch": str, "action": str, "control_ref": str, "x": num, "y": num, "text": str, "keys": str, "allow_real_input": bl, "observe_after": bl,
+			"host": str, "request_id": str, "snapshot_id": str, "session_epoch": str, "action": str, "control_ref": str, "x": num, "y": num, "text": str, "keys": str, "allow_real_input": bl, "observe_after": bl, "lease_duration_ms": num,
 		}, "host", "snapshot_id", "action")},
+		{"name": "remote_gui_lease", "description": "Query, release, or explicitly reserve up to three seconds of shared desktop use. An action can automatically acquire a lease when the desktop is quiet.", "inputSchema": obj(map[string]any{
+			"host": str, "action": map[string]any{"type": "string", "enum": []string{"status", "acquire", "release"}}, "duration_ms": num, "reason": str,
+		}, "host", "action")},
 		{"name": "remote_gui_wait", "description": "Wait for a window title or control name to appear on a target desktop.", "inputSchema": obj(map[string]any{
 			"host": str, "window_title": str, "control_name": str, "timeout_ms": num,
 		}, "host")},

@@ -20,22 +20,25 @@ import (
 
 // CapturedSnapshot holds backend observation data before coordinate normalization and caching.
 type CapturedSnapshot struct {
-	ImageBytes   []byte
-	ImageMime    string
-	ImageWidth   int
-	ImageHeight  int
-	ScreenBounds protocol.Rect
-	WindowHandle uintptr
-	WindowTitle  string
-	WindowBounds *protocol.Rect
-	DPIScale     float64
-	Controls     []StoredControl
+	ImageBytes       []byte
+	ImageMime        string
+	ImageWidth       int
+	ImageHeight      int
+	ScreenBounds     protocol.Rect
+	WindowHandle     uintptr
+	ForegroundWindow uintptr
+	OverlayRegions   []protocol.Rect
+	WindowTitle      string
+	WindowBounds     *protocol.Rect
+	DPIScale         float64
+	Controls         []StoredControl
 }
 
 // StoredControl pairs public GUIControl metadata with native OS handle info.
 type StoredControl struct {
 	Public protocol.GUIControl
 	Handle uintptr
+	uiaID  []int32
 }
 
 // Backend abstracts OS-specific desktop capture, control automation, input injection, and human-input monitoring.
@@ -44,10 +47,13 @@ type Backend interface {
 	Available() (bool, string)
 	Observe(params protocol.GUIObserveParams) (*CapturedSnapshot, error)
 	ValidateSnapshotStillValid(snap *StoredSnapshot) error
-	ActControl(snap *StoredSnapshot, ctrl *StoredControl, params protocol.GUIActParams) (mechanism string, usedRealInput bool, err error)
-	ActCoordinate(snap *StoredSnapshot, screenX, screenY int, params protocol.GUIActParams) error
-	StartLeaseMonitor(onHumanYield func(reason string), bannerText string) error
-	StopLeaseMonitor()
+	ActControl(snap *StoredSnapshot, ctrl *StoredControl, params protocol.GUIActParams) (string, error)
+	ValidateInput(snap *StoredSnapshot, screenX, screenY int, params protocol.GUIActParams) error
+	ActCoordinate(snap *StoredSnapshot, screenX, screenY int, params protocol.GUIActParams, checkLease func() error) error
+	WaitForIdle() error
+	StartLeaseMonitor(onHumanYield func(reason string), expiresAt time.Time) error
+	StopLeaseMonitor() string // Physical input observed before teardown, if any.
+	Close()
 }
 
 // StoredSnapshot is cached by the GUI worker until replaced, expired, or invalidated by human yield/session change.
@@ -65,15 +71,18 @@ type Worker struct {
 	backend Backend
 	ipc     platform.LocalIPC
 
-	mu             sync.Mutex
-	sessionEpoch   string
-	snapshots      map[string]*StoredSnapshot
-	leaseActive    bool
-	leaseExpiresAt time.Time
-	humanYielded   bool
-	yieldReason    string
-	overlayVisible bool
-	emergencyKey   string
+	mu              sync.Mutex
+	actMu           sync.Mutex
+	leaseMu         sync.Mutex
+	leaseGeneration uint64
+	leaseTimer      *time.Timer
+	sessionEpoch    string
+	snapshots       map[string]*StoredSnapshot
+	leaseActive     bool
+	leaseExpiresAt  time.Time
+	humanYielded    bool
+	yieldReason     string
+	overlayVisible  bool
 }
 
 func NewWorker(backend Backend, ipc platform.LocalIPC) *Worker {
@@ -88,7 +97,6 @@ func NewWorker(backend Backend, ipc platform.LocalIPC) *Worker {
 		ipc:          ipc,
 		sessionEpoch: uuid.NewString(),
 		snapshots:    make(map[string]*StoredSnapshot),
-		emergencyKey: "Ctrl+Alt+Pause (or any physical mouse/keyboard input)",
 	}
 }
 
@@ -98,32 +106,54 @@ func (w *Worker) SessionEpoch() string {
 	return w.sessionEpoch
 }
 
-// TriggerHumanYield immediately revokes the active lease, rotates session_epoch, and invalidates all cached snapshots.
-func (w *Worker) TriggerHumanYield(reason string) {
+const humanInputCooldown = 2 * time.Second
+
+const maxDesktopLeaseMs = 3000
+
+// endLease serializes monitor teardown with any new acquisition. Each hook and timer
+// is bound to the generation that created it.
+func (w *Worker) endLease(generation uint64, humanReason string) {
+	w.leaseMu.Lock()
+	defer w.leaseMu.Unlock()
+	w.stopLease(generation, humanReason)
+}
+
+func (w *Worker) stopLease(generation uint64, humanReason string) {
 	w.mu.Lock()
-	if !w.leaseActive && w.humanYielded {
+	if !w.leaseActive || (generation != 0 && w.leaseGeneration != generation) {
 		w.mu.Unlock()
 		return
 	}
 	w.leaseActive = false
 	w.overlayVisible = false
-	w.humanYielded = true
-	w.yieldReason = reason
-	w.sessionEpoch = uuid.NewString()
-	w.snapshots = make(map[string]*StoredSnapshot)
+	w.leaseExpiresAt = time.Time{}
+	w.leaseTimer.Stop()
 	w.mu.Unlock()
-
-	w.backend.StopLeaseMonitor()
+	observed := w.backend.StopLeaseMonitor()
+	if humanReason == "" {
+		humanReason = observed
+	}
+	if humanReason != "" {
+		w.mu.Lock()
+		w.humanYielded = true
+		w.yieldReason = humanReason
+		w.sessionEpoch = uuid.NewString()
+		clear(w.snapshots)
+		w.mu.Unlock()
+	}
 }
 
 // Serve listens on the user-private GUI worker IPC endpoint until ctx is cancelled.
-func (w *Worker) Serve(ctx context.Context, endpoint string) error {
+func (w *Worker) Serve(ctx context.Context, endpoint string, managed bool) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	ln, err := w.ipc.Listen(endpoint)
 	if err != nil {
 		return err
 	}
 	defer ln.Close()
-	defer w.backend.StopLeaseMonitor()
+	defer w.backend.Close()
+	defer w.endLease(0, "")
 
 	go func() {
 		<-ctx.Done()
@@ -138,17 +168,22 @@ func (w *Worker) Serve(ctx context.Context, endpoint string) error {
 			}
 			return err
 		}
-		go w.handleConn(ctx, conn)
+		go w.handleConn(ctx, conn, managed, cancel)
 	}
 }
 
-func (w *Worker) handleConn(ctx context.Context, conn net.Conn) {
+func (w *Worker) handleConn(ctx context.Context, conn net.Conn, managed bool, shutdown context.CancelFunc) {
 	defer conn.Close()
 	var req protocol.RPCRequest
 	if err := json.NewDecoder(bufio.NewReader(conn)).Decode(&req); err != nil {
 		return
 	}
-	res, err := w.dispatch(ctx, req.Method, req.Params)
+	if req.Method == "worker.shutdown" && managed {
+		_ = json.NewEncoder(conn).Encode(protocol.RPCResponse{JSONRPC: "2.0", ID: req.ID, Result: json.RawMessage(`{"ok":true}`)})
+		shutdown()
+		return
+	}
+	res, err := w.dispatch(ctx, req.Method, req.Params, managed)
 	resp := protocol.RPCResponse{JSONRPC: "2.0", ID: req.ID}
 	if err != nil {
 		var re *protocol.RPCError
@@ -165,15 +200,13 @@ func (w *Worker) handleConn(ctx context.Context, conn net.Conn) {
 	_ = json.NewEncoder(conn).Encode(resp)
 }
 
-func (w *Worker) dispatch(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+func (w *Worker) dispatch(ctx context.Context, method string, raw json.RawMessage, managed bool) (any, error) {
 	switch method {
 	case "worker.ping":
 		avail, reason := w.backend.Available()
-		return map[string]any{
-			"available":     avail,
-			"reason":        reason,
-			"backend":       w.backend.Name(),
-			"session_epoch": w.SessionEpoch(),
+		return workerStatus{
+			Available: avail, Reason: reason, Backend: w.backend.Name(), SessionEpoch: w.SessionEpoch(),
+			Version: protocol.BuildVersion, Hash: platform.SelfBinaryHash(), Managed: managed,
 		}, nil
 	case "gui.status":
 		return w.Status(), nil
@@ -218,18 +251,9 @@ func (w *Worker) dispatch(ctx context.Context, method string, raw json.RawMessag
 	}
 }
 
-func (w *Worker) checkLeaseExpiryLocked() {
-	if w.leaseActive && !w.leaseExpiresAt.IsZero() && time.Now().After(w.leaseExpiresAt) {
-		w.leaseActive = false
-		w.overlayVisible = false
-		go w.backend.StopLeaseMonitor()
-	}
-}
-
 func (w *Worker) Status() *protocol.GUILeaseStatus {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.checkLeaseExpiryLocked()
 	var exp *time.Time
 	if w.leaseActive && !w.leaseExpiresAt.IsZero() {
 		t := w.leaseExpiresAt
@@ -241,32 +265,61 @@ func (w *Worker) Status() *protocol.GUILeaseStatus {
 		ExpiresAt:      exp,
 		HumanYielded:   w.humanYielded,
 		YieldReason:    w.yieldReason,
-		EmergencyKey:   w.emergencyKey,
+		EmergencyKey:   "Move the physical mouse or press any physical key",
 		OverlayVisible: w.overlayVisible,
 	}
 }
 
 func (w *Worker) AcquireLease(params protocol.GUILeaseParams) (*protocol.GUILeaseStatus, error) {
+	_, _, err := w.acquireLease(params, nil)
+	if err != nil {
+		return nil, err
+	}
+	return w.Status(), nil
+}
+
+func (w *Worker) acquireLease(params protocol.GUILeaseParams, preflight func() error) (generation uint64, acquired bool, err error) {
+	w.leaseMu.Lock()
+	defer w.leaseMu.Unlock()
+	w.mu.Lock()
+	active, current := w.leaseActive, w.leaseGeneration
+	w.mu.Unlock()
+	if active {
+		return current, false, nil
+	}
 	if avail, reason := w.backend.Available(); !avail {
-		return nil, protocol.CapabilityUnavailableError("gui_input", protocol.CapabilityStatus{
+		return 0, false, protocol.CapabilityUnavailableError("gui_input", protocol.CapabilityStatus{
 			State:  protocol.CapSessionUnavailable,
 			Reason: reason,
 		})
 	}
-	dur := time.Duration(params.DurationMs) * time.Millisecond
-	if dur <= 0 {
-		dur = 30 * time.Second
+	if err := w.backend.WaitForIdle(); err != nil {
+		var rpcErr *protocol.RPCError
+		if errors.As(err, &rpcErr) {
+			return 0, false, err
+		}
+		return 0, false, protocol.CapabilityUnavailableError("gui_input", protocol.CapabilityStatus{
+			State: protocol.CapPermissionRequired, Reason: err.Error(),
+		})
 	}
-	if dur > 5*time.Minute {
-		dur = 5 * time.Minute
+	if preflight != nil {
+		if err := preflight(); err != nil {
+			return 0, false, err
+		}
 	}
-	banner := fmt.Sprintf("Infini Remote AI controlling desktop (%ds) - move mouse or press any key to pause", int(dur.Seconds()))
-	if params.Reason != "" {
-		banner = fmt.Sprintf("Infini Remote AI: %s (%ds) - move mouse/key to pause", params.Reason, int(dur.Seconds()))
+	durationMs := params.DurationMs
+	if durationMs <= 0 {
+		durationMs = maxDesktopLeaseMs
 	}
-
-	if err := w.backend.StartLeaseMonitor(w.TriggerHumanYield, banner); err != nil {
-		return nil, protocol.CapabilityUnavailableError("gui_input", protocol.CapabilityStatus{
+	expiresAt := time.Now().Add(time.Duration(min(durationMs, maxDesktopLeaseMs)) * time.Millisecond)
+	w.stopLease(current, "")
+	generation = current + 1
+	if err := w.backend.StartLeaseMonitor(func(reason string) { w.endLease(generation, reason) }, expiresAt); err != nil {
+		var rpcErr *protocol.RPCError
+		if errors.As(err, &rpcErr) {
+			return 0, false, err
+		}
+		return 0, false, protocol.CapabilityUnavailableError("gui_input", protocol.CapabilityStatus{
 			State:  protocol.CapPermissionRequired,
 			Reason: fmt.Sprintf("start lease monitor: %v", err),
 		})
@@ -274,21 +327,19 @@ func (w *Worker) AcquireLease(params protocol.GUILeaseParams) (*protocol.GUILeas
 
 	w.mu.Lock()
 	w.leaseActive = true
-	w.leaseExpiresAt = time.Now().Add(dur)
+	w.leaseGeneration = generation
+	w.leaseExpiresAt = expiresAt
+	w.leaseTimer = time.AfterFunc(time.Until(expiresAt), func() { w.endLease(generation, "") })
 	w.humanYielded = false
 	w.yieldReason = ""
 	w.overlayVisible = true
 	w.mu.Unlock()
 
-	return w.Status(), nil
+	return generation, true, nil
 }
 
 func (w *Worker) ReleaseLease() *protocol.GUILeaseStatus {
-	w.mu.Lock()
-	w.leaseActive = false
-	w.overlayVisible = false
-	w.mu.Unlock()
-	w.backend.StopLeaseMonitor()
+	w.endLease(0, "")
 	return w.Status()
 }
 
@@ -299,14 +350,18 @@ func (w *Worker) Observe(params protocol.GUIObserveParams) (*protocol.GUIObserve
 			Reason: reason,
 		})
 	}
+	captureEpoch := w.SessionEpoch()
 	capSnap, err := w.backend.Observe(params)
 	if err != nil {
 		return nil, nil, err
 	}
 
 	w.mu.Lock()
-	w.checkLeaseExpiryLocked()
 	epoch := w.sessionEpoch
+	if epoch != captureEpoch {
+		w.mu.Unlock()
+		return nil, nil, protocol.StaleGUIRefError("desktop session changed during capture", nil)
+	}
 	leaseActive := w.leaseActive
 	humanYielded := w.humanYielded
 
@@ -365,111 +420,117 @@ func (w *Worker) Observe(params protocol.GUIObserveParams) (*protocol.GUIObserve
 }
 
 func (w *Worker) Act(params protocol.GUIActParams) (*protocol.GUIActResult, []byte, error) {
+	w.actMu.Lock()
+	defer w.actMu.Unlock()
 	if avail, reason := w.backend.Available(); !avail {
 		return nil, nil, protocol.CapabilityUnavailableError("gui_input", protocol.CapabilityStatus{
-			State:  protocol.CapSessionUnavailable,
-			Reason: reason,
+			State: protocol.CapSessionUnavailable, Reason: reason,
 		})
 	}
 
 	w.mu.Lock()
-	w.checkLeaseExpiryLocked()
-	if w.humanYielded {
-		reason := w.yieldReason
-		w.mu.Unlock()
-		return nil, nil, protocol.StaleGUIRefError("desktop control yielded to human ("+reason+"); re-acquire lease and call gui.observe", map[string]any{
-			"human_yielded": true,
-			"yield_reason":  reason,
-		})
-	}
-	if params.SessionEpoch != "" && params.SessionEpoch != w.sessionEpoch {
-		cur := w.sessionEpoch
-		w.mu.Unlock()
-		return nil, nil, protocol.StaleGUIRefError("session_epoch mismatch", map[string]any{
-			"provided_epoch": params.SessionEpoch,
-			"current_epoch":  cur,
-		})
-	}
-	snap, ok := w.snapshots[params.SnapshotID]
-	if !ok {
-		w.mu.Unlock()
-		return nil, nil, protocol.StaleGUIRefError("snapshot_id expired or invalidated", map[string]any{
-			"snapshot_id": params.SnapshotID,
-		})
-	}
-	leaseActive := w.leaseActive
+	epoch := w.sessionEpoch
+	snap := w.snapshots[params.SnapshotID]
 	w.mu.Unlock()
-
+	if params.SessionEpoch != "" && params.SessionEpoch != epoch {
+		return nil, nil, protocol.StaleGUIRefError("session_epoch mismatch", map[string]any{
+			"provided_epoch": params.SessionEpoch, "current_epoch": epoch,
+		})
+	}
+	if snap == nil {
+		return nil, nil, protocol.StaleGUIRefError("snapshot_id expired or invalidated", map[string]any{"snapshot_id": params.SnapshotID})
+	}
 	if err := w.backend.ValidateSnapshotStillValid(snap); err != nil {
 		return nil, nil, err
 	}
 
-	// Path 1: Control-targeted action (prefers Layer 1 non-mouse/keyboard control API).
+	input := params
 	if params.ControlRef != "" {
-		var targetCtrl *StoredControl
+		var ctrl *StoredControl
 		for i := range snap.Captured.Controls {
 			if snap.Captured.Controls[i].Public.Ref == params.ControlRef {
-				targetCtrl = &snap.Captured.Controls[i]
+				ctrl = &snap.Captured.Controls[i]
 				break
 			}
 		}
-		if targetCtrl == nil {
+		if ctrl == nil {
 			return nil, nil, protocol.StaleGUIRefError("control_ref not found in snapshot", map[string]any{"control_ref": params.ControlRef})
 		}
-
-		// Ensure lease if control action may need real input.
-		if params.AllowRealInput && !leaseActive && params.Action != "set_text" && params.Action != "invoke" {
-			if _, err := w.AcquireLease(protocol.GUILeaseParams{DurationMs: params.LeaseDurationMs}); err != nil {
-				return nil, nil, err
-			}
+		if w.SessionEpoch() != epoch {
+			return nil, nil, protocol.StaleGUIRefError("desktop session changed before the control action", nil)
 		}
+		mechanism, err := w.backend.ActControl(snap, ctrl, params)
+		if err == nil {
+			return w.finishAct(params, mechanism, false)
+		}
+		var rpcErr *protocol.RPCError
+		if params.Action == "set_text" || !params.AllowRealInput || !errors.As(err, &rpcErr) ||
+			rpcErr.Code != protocol.ErrCapabilityUnavailable || rpcErr.SideEffectState != protocol.SideEffectNone {
+			return nil, nil, err
+		}
+		if input.Action == "invoke" {
+			input.Action = "click"
+		}
+		x := ctrl.Public.Bounds.X + ctrl.Public.Bounds.W/2
+		y := ctrl.Public.Bounds.Y + ctrl.Public.Bounds.H/2
+		input.X, input.Y = &x, &y
+	}
 
-		mech, usedReal, err := w.backend.ActControl(snap, targetCtrl, params)
+	var screenX, screenY int
+	switch {
+	case input.X != nil && input.Y != nil:
+		var err error
+		screenX, screenY, err = MapImageToScreen(snap.Captured, *input.X, *input.Y)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, err.Error(), "", nil)
 		}
-		return w.finishAct(params, mech, usedReal)
+	case input.X != nil || input.Y != nil, input.Action != "key" && input.Action != "type" && input.Action != "focus":
+		return nil, nil, protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, "either control_ref or both x and y coordinates must be provided", "", nil)
 	}
-
-	// Path 2: Coordinate-targeted action (maps screenshot pixel -> screen coordinate -> requires shared-desktop lease).
-	if params.X == nil || params.Y == nil {
-		if params.Action == "key" || params.Action == "type" {
-			if !leaseActive {
-				if _, err := w.AcquireLease(protocol.GUILeaseParams{DurationMs: params.LeaseDurationMs}); err != nil {
-					return nil, nil, err
-				}
-			}
-			if err := w.backend.ActCoordinate(snap, snap.Captured.ScreenBounds.X, snap.Captured.ScreenBounds.Y, params); err != nil {
-				return nil, nil, err
-			}
-			return w.finishAct(params, "send_input", true)
-		}
-		return nil, nil, protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, "either control_ref or (x, y) coordinates must be provided", "", nil)
-	}
-
-	screenX, screenY, err := MapImageToScreen(snap.Captured, *params.X, *params.Y)
-	if err != nil {
-		return nil, nil, protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, err.Error(), "", nil)
-	}
-
-	if !leaseActive {
-		if _, err := w.AcquireLease(protocol.GUILeaseParams{DurationMs: params.LeaseDurationMs}); err != nil {
-			return nil, nil, err
-		}
-	}
-
-	// Re-check human yield immediately before injecting input.
-	w.mu.Lock()
-	if w.humanYielded {
-		w.mu.Unlock()
-		return nil, nil, protocol.StaleGUIRefError("desktop control yielded to human before injection", map[string]any{"human_yielded": true})
-	}
-	w.mu.Unlock()
-
-	if err := w.backend.ActCoordinate(snap, screenX, screenY, params); err != nil {
+	if err := w.backend.ValidateInput(snap, screenX, screenY, input); err != nil {
 		return nil, nil, err
 	}
-	return w.finishAct(params, "send_input", true)
+
+	duration := params.LeaseDurationMs
+	if input.Action == "focus" && duration <= 0 {
+		duration = 2000 // Give the caller a short window for its follow-up action.
+	}
+	generation, acquired, err := w.acquireLease(protocol.GUILeaseParams{DurationMs: duration}, func() error {
+		if w.SessionEpoch() != snap.SessionEpoch {
+			return protocol.StaleGUIRefError("desktop session changed while waiting for the user", nil)
+		}
+		if err := w.backend.ValidateSnapshotStillValid(snap); err != nil {
+			return err
+		}
+		return w.backend.ValidateInput(snap, screenX, screenY, input)
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	checkLease := func() error {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if !w.leaseActive || w.leaseGeneration != generation || w.sessionEpoch != snap.SessionEpoch || !time.Now().Before(w.leaseExpiresAt) {
+			return protocol.StaleGUIRefError("desktop lease or snapshot is no longer active for this action", nil)
+		}
+		return nil
+	}
+	if err := w.backend.ActCoordinate(snap, screenX, screenY, input, checkLease); err != nil {
+		var rpcErr *protocol.RPCError
+		humanYield := errors.As(err, &rpcErr) && rpcErr.Details["human_yielded"] == true
+		if acquired && !humanYield {
+			w.endLease(generation, "")
+		}
+		return nil, nil, err
+	}
+	mechanism := "send_input"
+	if params.Action == "focus" {
+		mechanism = "window_api"
+	}
+	if acquired && duration <= 0 {
+		w.endLease(generation, "")
+	}
+	return w.finishAct(params, mechanism, true)
 }
 
 func (w *Worker) finishAct(params protocol.GUIActParams, mech string, usedReal bool) (*protocol.GUIActResult, []byte, error) {
@@ -478,10 +539,11 @@ func (w *Worker) finishAct(params protocol.GUIActParams, mech string, usedReal b
 	w.mu.Unlock()
 
 	res := &protocol.GUIActResult{
-		Delivered:     true,
-		Mechanism:     mech,
-		UsedRealInput: usedReal,
-		HumanYielded:  yielded,
+		Delivered:                true,
+		Mechanism:                mech,
+		UsedRealInput:            usedReal,
+		HumanYielded:             yielded,
+		SaveVerificationRequired: !usedReal && (params.Action == "set_text" || params.Action == "type"),
 	}
 	var rawImg []byte
 	if params.ObserveAfter && !yielded {

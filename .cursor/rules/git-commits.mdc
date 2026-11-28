@@ -1,0 +1,9 @@
+---
+description: 本项目每轮变更的 Git 提交约定
+alwaysApply: true
+---
+
+# Git 提交约定
+
+- 每轮代码或文档改动完成并验证后，在当前分支创建一次本地 Git 提交，只包含本轮相关改动。纯问答无需提交。
+- `docs/implementation-review.md` 是本地评审记录，始终保留在 Git 忽略列表中。

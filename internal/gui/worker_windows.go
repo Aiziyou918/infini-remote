@@ -4,17 +4,19 @@ package gui
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
 	"image/jpeg"
 	"image/png"
-	"math"
-	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf16"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -31,7 +33,13 @@ var (
 	procGetDC                      = user32DLL.NewProc("GetDC")
 	procReleaseDC                  = user32DLL.NewProc("ReleaseDC")
 	procGetDesktopWindow           = user32DLL.NewProc("GetDesktopWindow")
+	procChildWindowFromPointEx     = user32DLL.NewProc("ChildWindowFromPointEx")
+	procScreenToClient             = user32DLL.NewProc("ScreenToClient")
 	procGetForegroundWindow        = user32DLL.NewProc("GetForegroundWindow")
+	procSetForegroundWindow        = user32DLL.NewProc("SetForegroundWindow")
+	procGetLastInputInfo           = user32DLL.NewProc("GetLastInputInfo")
+	procGetCursorPos               = user32DLL.NewProc("GetCursorPos")
+	procGetTickCount               = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetTickCount")
 	procGetWindowRect              = user32DLL.NewProc("GetWindowRect")
 	procIsWindow                   = user32DLL.NewProc("IsWindow")
 	procIsWindowVisible            = user32DLL.NewProc("IsWindowVisible")
@@ -51,6 +59,12 @@ var (
 	procUnhookWindowsHookEx        = user32DLL.NewProc("UnhookWindowsHookEx")
 	procCallNextHookEx             = user32DLL.NewProc("CallNextHookEx")
 	procGetMessageW                = user32DLL.NewProc("GetMessageW")
+	procTranslateMessage           = user32DLL.NewProc("TranslateMessage")
+	procDispatchMessageW           = user32DLL.NewProc("DispatchMessageW")
+	procGetClientRect              = user32DLL.NewProc("GetClientRect")
+	procSetTimer                   = user32DLL.NewProc("SetTimer")
+	procInvalidateRect             = user32DLL.NewProc("InvalidateRect")
+	procUpdateWindow               = user32DLL.NewProc("UpdateWindow")
 	procPostThreadMessageW         = user32DLL.NewProc("PostThreadMessageW")
 	procGetDpiForSystem            = user32DLL.NewProc("GetDpiForSystem")
 	procOpenInputDesktop           = user32DLL.NewProc("OpenInputDesktop")
@@ -79,51 +93,53 @@ var (
 )
 
 const (
-	smXVirtualScreen = 76
-	smYVirtualScreen = 77
+	smXVirtualScreen  = 76
+	smYVirtualScreen  = 77
 	smCXVirtualScreen = 78
 	smCYVirtualScreen = 79
-	smCXScreen       = 0
-	srccopy          = 0x00CC0020
-	captureblt       = 0x40000000
-	biRGB            = 0
-	dibRGBColors     = 0
-	pwRenderFull     = 0x00000002
-	gaRoot           = 2
-	wmGetText        = 0x000D
-	wmGetTextLength  = 0x000E
-	wmSetText        = 0x000C
-	bmClick          = 0x00F5
-	wmQuit           = 0x0012
-	wmPaint          = 0x000F
-	smtoAbortIfHung  = 0x0002
-	whKeyboardLL     = 13
-	whMouseLL        = 14
-	llmhfInjected    = 0x00000001
-	llkhfInjected    = 0x00000010
-	inputMouse       = 0
-	inputKeyboard    = 1
-	mouseEventMove   = 0x0001
-	mouseEventLeftDn = 0x0002
-	mouseEventLeftUp = 0x0004
+	srccopy           = 0x00CC0020
+	captureblt        = 0x40000000
+	biRGB             = 0
+	dibRGBColors      = 0
+	pwRenderFull      = 0x00000002
+	gaRoot            = 2
+	wmGetText         = 0x000D
+	wmGetTextLength   = 0x000E
+	wmSetText         = 0x000C
+	bmClick           = 0x00F5
+	wmQuit            = 0x0012
+	wmPaint           = 0x000F
+	wmTimer           = 0x0113
+	wmNCHitTest       = 0x0084
+	wmNCDestroy       = 0x0082
+	smtoAbortIfHung   = 0x0002
+	whKeyboardLL      = 13
+	whMouseLL         = 14
+	llmhfInjected     = 0x00000001
+	llkhfInjected     = 0x00000010
+	inputMouse        = 0
+	inputKeyboard     = 1
+	mouseEventMove    = 0x0001
+	mouseEventLeftDn  = 0x0002
+	mouseEventLeftUp  = 0x0004
 	mouseEventRightDn = 0x0008
 	mouseEventRightUp = 0x0010
-	mouseEventWheel  = 0x0800
-	mouseEventAbs    = 0x8000
-	mouseEventVirt   = 0x4000
-	keyEventKeyUp    = 0x0002
-	keyEventUnicode  = 0x0004
-	wsPopup          = 0x80000000
-	wsExTopmost      = 0x00000008
-	wsExToolWindow   = 0x00000080
-	wsExLayered      = 0x00080000
-	wsExNoActivate   = 0x08000000
-	lwaAlpha         = 0x00000002
-	swShowNoActivate = 4
-	dtCenter         = 0x00000001
-	dtVCenter        = 0x00000004
-	dtSingleLine     = 0x00000020
-	transparentBk    = 1
+	mouseEventWheel   = 0x0800
+	mouseEventAbs     = 0x8000
+	mouseEventVirt    = 0x4000
+	keyEventKeyUp     = 0x0002
+	keyEventUnicode   = 0x0004
+	wsPopup           = 0x80000000
+	wsExTopmost       = 0x00000008
+	wsExTransparent   = 0x00000020
+	wsExToolWindow    = 0x00000080
+	wsExLayered       = 0x00080000
+	wsExNoActivate    = 0x08000000
+	lwaAlpha          = 0x00000002
+	swShowNoActivate  = 4
+	dtVCenter         = 0x00000004
+	dtSingleLine      = 0x00000020
+	transparentBk     = 1
 )
 
 type winRect struct {
@@ -226,13 +242,14 @@ type paintStruct struct {
 }
 
 type windowsBackend struct {
-	mu            sync.Mutex
-	hookThreadID  uint32
-	hookStopCh    chan struct{}
-	overlayHwnd   uintptr
-	overlayText   string
-	selfElevated  bool
-	dpiInitOnce   sync.Once
+	mu           sync.Mutex
+	monitorMu    sync.Mutex
+	monitor      *desktopInputMonitor
+	closed       bool
+	hookState    *desktopLease
+	overlay      *leaseOverlay
+	selfElevated bool
+	dpiInitOnce  sync.Once
 }
 
 func NewPlatformBackend() Backend {
@@ -293,6 +310,7 @@ func (b *windowsBackend) Observe(params protocol.GUIObserveParams) (*CapturedSna
 	}
 
 	var targetHwnd uintptr
+	foreground, _, _ := procGetForegroundWindow.Call()
 	var winTitle string
 	var winBounds *protocol.Rect
 	captureRect := protocol.Rect{X: vx, Y: vy, W: vw, H: vh}
@@ -306,13 +324,11 @@ func (b *windowsBackend) Observe(params protocol.GUIObserveParams) (*CapturedSna
 		winTitle = title
 		winBounds = &rect
 		captureRect = rect
-	} else {
-		fg, _, _ := procGetForegroundWindow.Call()
-		if fg != 0 {
-			winTitle = getWindowText(fg)
-		}
+	} else if foreground != 0 {
+		winTitle = getWindowText(foreground)
 	}
 
+	overlayRegions := b.overlayRegions()
 	img, err := captureScreenOrWindow(targetHwnd, captureRect)
 	if err != nil {
 		msg := err.Error()
@@ -358,24 +374,36 @@ func (b *windowsBackend) Observe(params protocol.GUIObserveParams) (*CapturedSna
 	if params.IncludeControls {
 		enumRoot := targetHwnd
 		if enumRoot == 0 {
-			enumRoot, _, _ = procGetForegroundWindow.Call()
+			enumRoot = foreground
 		}
 		if enumRoot != 0 {
-			controls = enumerateControls(enumRoot, captureRect, img.Bounds().Dx(), img.Bounds().Dy())
+			controls = automationControls(enumRoot, captureRect, img.Bounds().Dx(), img.Bounds().Dy())
+			native := enumerateControls(enumRoot, captureRect, img.Bounds().Dx(), img.Bounds().Dy())
+			seen := make(map[uintptr]bool, len(controls))
+			for _, ctrl := range controls {
+				seen[ctrl.Handle] = true
+			}
+			for _, ctrl := range native {
+				if !seen[ctrl.Handle] {
+					controls = append(controls, ctrl)
+				}
+			}
 		}
 	}
 
 	return &CapturedSnapshot{
-		ImageBytes:   buf.Bytes(),
-		ImageMime:    mime,
-		ImageWidth:   img.Bounds().Dx(),
-		ImageHeight:  img.Bounds().Dy(),
-		ScreenBounds: protocol.Rect{X: vx, Y: vy, W: vw, H: vh},
-		WindowHandle: targetHwnd,
-		WindowTitle:  winTitle,
-		WindowBounds: winBounds,
-		DPIScale:     dpi / 96.0,
-		Controls:     controls,
+		ImageBytes:       buf.Bytes(),
+		ImageMime:        mime,
+		ImageWidth:       img.Bounds().Dx(),
+		ImageHeight:      img.Bounds().Dy(),
+		ScreenBounds:     protocol.Rect{X: vx, Y: vy, W: vw, H: vh},
+		WindowHandle:     targetHwnd,
+		ForegroundWindow: foreground,
+		OverlayRegions:   overlayRegions,
+		WindowTitle:      winTitle,
+		WindowBounds:     winBounds,
+		DPIScale:         dpi / 96.0,
+		Controls:         controls,
 	}, nil
 }
 
@@ -401,135 +429,295 @@ func (b *windowsBackend) ValidateSnapshotStillValid(snap *StoredSnapshot) error 
 	return nil
 }
 
-func (b *windowsBackend) ActControl(snap *StoredSnapshot, ctrl *StoredControl, params protocol.GUIActParams) (string, bool, error) {
-	if ctrl.Handle == 0 {
-		return "", false, protocol.StaleGUIRefError("control handle unavailable", nil)
+func (b *windowsBackend) ActControl(snap *StoredSnapshot, ctrl *StoredControl, params protocol.GUIActParams) (string, error) {
+	if len(ctrl.uiaID) > 0 {
+		if err := b.checkUIPI(snapshotTarget(snap)); err != nil {
+			return "", err
+		}
+		mechanism, err := actAutomationControl(snap, ctrl, params)
+		var rpcErr *protocol.RPCError
+		if ctrl.Handle == 0 || !errors.As(err, &rpcErr) || rpcErr.Code != protocol.ErrCapabilityUnavailable {
+			return mechanism, err
+		}
 	}
 	ok, _, _ := procIsWindow.Call(ctrl.Handle)
-	if ok == 0 {
-		return "", false, protocol.StaleGUIRefError("control handle no longer valid", map[string]any{"control_ref": ctrl.Public.Ref})
+	if ok == 0 || rootWindow(ctrl.Handle) != rootWindow(snapshotTarget(snap)) || getClassName(ctrl.Handle) != ctrl.Public.Class {
+		return "", protocol.StaleGUIRefError("control no longer belongs to the observed window", map[string]any{"control_ref": ctrl.Public.Ref})
+	}
+	bounds, hasBounds := windowRect(ctrl.Handle)
+	if !hasBounds || controlImageBounds(snap.Captured, bounds) != ctrl.Public.Bounds || getControlTextSafe(ctrl.Handle) != ctrl.Public.Name {
+		return "", protocol.StaleGUIRefError("control name or position changed since observation", map[string]any{"control_ref": ctrl.Public.Ref})
+	}
+	if enabled, _, _ := procIsWindowEnabled.Call(ctrl.Handle); enabled == 0 {
+		return "", controlUnavailable("the control is disabled")
 	}
 	if err := b.checkUIPI(ctrl.Handle); err != nil {
-		return "", false, err
+		return "", err
 	}
 
-	// Layer 1: Non-mouse/keyboard Win32 control interfaces (WM_SETTEXT, BM_CLICK).
+	class := strings.ToLower(ctrl.Public.Class)
 	switch params.Action {
 	case "set_text", "type":
-		if !params.AllowRealInput || params.Action == "set_text" {
-			ptr, err := windows.UTF16PtrFromString(params.Text)
-			if err != nil {
-				return "", false, err
-			}
-			var res uintptr
-			r1, _, _ := procSendMessageTimeoutW.Call(ctrl.Handle, wmSetText, 0, uintptr(unsafe.Pointer(ptr)), smtoAbortIfHung, 2000, uintptr(unsafe.Pointer(&res)))
-			if r1 != 0 {
-				return "control_api", false, nil
-			}
-			if !params.AllowRealInput {
-				return "", false, protocol.NewError(protocol.ErrCapabilityUnavailable, false, protocol.SideEffectNone, "control did not accept WM_SETTEXT and allow_real_input=false", "Set allow_real_input=true to use shared-desktop keyboard input.", nil)
-			}
+		if class != "edit" && !strings.HasPrefix(class, "richedit") && !strings.HasPrefix(class, "windowsforms10.edit.") {
+			return "", controlUnavailable("the control has no supported text editing pattern")
 		}
+		u16, err := windows.UTF16FromString(params.Text)
+		if err != nil {
+			return "", protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, "text contains a NUL character", "", nil)
+		}
+		var result uintptr
+		r, _, _ := procSendMessageTimeoutW.Call(ctrl.Handle, wmSetText, 0, uintptr(unsafe.Pointer(&u16[0])), smtoAbortIfHung, 2000, uintptr(unsafe.Pointer(&result)))
+		if r == 0 {
+			return "", protocol.OutcomeUnknownError("timed out or failed delivering text to the control", nil)
+		}
+		if result == 0 {
+			return "", controlUnavailable("the control rejected the text")
+		}
+		// Rich Edit can normalize line endings during WM_SETTEXT. Verify the text separately.
+		buf := make([]uint16, 2*len(u16))
+		if r, _, _ := procSendMessageTimeoutW.Call(ctrl.Handle, wmGetText, uintptr(len(buf)), uintptr(unsafe.Pointer(&buf[0])), smtoAbortIfHung, 2000, uintptr(unsafe.Pointer(&result))); r == 0 ||
+			normalizeControlText(windows.UTF16ToString(buf)) != normalizeControlText(params.Text) {
+			return "", protocol.OutcomeUnknownError("the control accepted WM_SETTEXT, but the requested value could not be verified", nil)
+		}
+		return "control_api", nil
 	case "invoke", "click":
-		if !params.AllowRealInput || params.Action == "invoke" {
-			cls := strings.ToLower(ctrl.Public.Class)
-			if strings.Contains(cls, "button") {
-				var res uintptr
-				r1, _, _ := procSendMessageTimeoutW.Call(ctrl.Handle, bmClick, 0, 0, smtoAbortIfHung, 2000, uintptr(unsafe.Pointer(&res)))
-				if r1 != 0 {
-					return "control_api", false, nil
-				}
+		if class == "button" || strings.HasPrefix(class, "windowsforms10.button.") {
+			var result uintptr
+			if r, _, _ := procSendMessageTimeoutW.Call(ctrl.Handle, bmClick, 0, 0, smtoAbortIfHung, 2000, uintptr(unsafe.Pointer(&result))); r != 0 {
+				return "control_api", nil
 			}
-			if !params.AllowRealInput {
-				return "", false, protocol.NewError(protocol.ErrCapabilityUnavailable, false, protocol.SideEffectNone, "control does not support direct Win32 invoke without real input", "Set allow_real_input=true to click via shared-desktop lease.", nil)
-			}
+			return "", protocol.OutcomeUnknownError("timed out or failed invoking the Win32 button", nil)
 		}
+		return "", controlUnavailable("the control has no supported invoke pattern")
 	}
-
-	// Fallback to Layer 3 (real input at control center) only if explicitly allowed.
-	cx := ctrl.Public.Bounds.X + ctrl.Public.Bounds.W/2
-	cy := ctrl.Public.Bounds.Y + ctrl.Public.Bounds.H/2
-	sx, sy, err := MapImageToScreen(snap.Captured, cx, cy)
-	if err != nil {
-		return "", false, err
-	}
-	if err := b.ActCoordinate(snap, sx, sy, params); err != nil {
-		return "", false, err
-	}
-	return "send_input", true, nil
+	return "", controlUnavailable("unsupported control action")
 }
 
-func (b *windowsBackend) ActCoordinate(snap *StoredSnapshot, screenX, screenY int, params protocol.GUIActParams) error {
-	// Occlusion check: verify the pixel under (screenX, screenY) belongs to the expected target window (if window-scoped).
-	ptPacked := uintptr(uint32(int32(screenX))) | (uintptr(uint32(int32(screenY))) << 32)
-	hitHwnd, _, _ := procWindowFromPoint.Call(ptPacked)
-	if hitHwnd != 0 {
-		if err := b.checkUIPI(hitHwnd); err != nil {
+func controlUnavailable(reason string) error {
+	return protocol.CapabilityUnavailableError("gui_input", protocol.CapabilityStatus{State: protocol.CapUnsupported, Reason: reason})
+}
+
+func normalizeControlText(text string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\r", "\n")
+}
+
+func snapshotTarget(snap *StoredSnapshot) uintptr {
+	if snap.Captured.WindowHandle != 0 {
+		return snap.Captured.WindowHandle
+	}
+	return snap.Captured.ForegroundWindow
+}
+
+func rootWindow(hwnd uintptr) uintptr {
+	if root, _, _ := procGetAncestor.Call(hwnd, gaRoot); root != 0 {
+		return root
+	}
+	return hwnd
+}
+
+func (b *windowsBackend) windowAt(screenX, screenY int) uintptr {
+	pt := uintptr(uint32(int32(screenX))) | (uintptr(uint32(int32(screenY))) << 32)
+	hwnd, _, _ := procWindowFromPoint.Call(pt)
+	b.mu.Lock()
+	overlay := b.overlay
+	b.mu.Unlock()
+	if overlay != nil && slices.Contains(overlay.windows, rootWindow(hwnd)) {
+		desktop, _, _ := procGetDesktopWindow.Call()
+		point := winPoint{X: int32(screenX), Y: int32(screenY)}
+		procScreenToClient.Call(desktop, uintptr(unsafe.Pointer(&point)))
+		pt = uintptr(uint32(point.X)) | (uintptr(uint32(point.Y)) << 32)
+		const skipInvisibleDisabledTransparent = 0x7
+		hwnd, _, _ = procChildWindowFromPointEx.Call(desktop, pt, skipInvisibleDisabledTransparent)
+		if slices.Contains(overlay.windows, hwnd) || hwnd == desktop {
+			return 0
+		}
+	}
+	return hwnd
+}
+
+func (b *windowsBackend) validateForeground(target uintptr) error {
+	fg, _, _ := procGetForegroundWindow.Call()
+	if target == 0 || fg == 0 || rootWindow(fg) != rootWindow(target) {
+		return protocol.StaleGUIRefError("the observed target window must have keyboard focus", nil)
+	}
+	return b.checkUIPI(fg)
+}
+
+func (b *windowsBackend) ValidateInput(snap *StoredSnapshot, screenX, screenY int, params protocol.GUIActParams) error {
+	if err := b.validateInputTarget(snap, screenX, screenY, params); err != nil {
+		return err
+	}
+	if params.X != nil && params.Y != nil {
+		return b.verifyPointImage(snap, *params.X, *params.Y)
+	}
+	if snap.Captured.WindowHandle != 0 && (params.Action == "key" || params.Action == "type" || params.Action == "focus") {
+		return b.verifyPointImage(snap, snap.Captured.ImageWidth/2, snap.Captured.ImageHeight/2)
+	}
+	return nil
+}
+
+func (b *windowsBackend) validateInputTarget(snap *StoredSnapshot, screenX, screenY int, params protocol.GUIActParams) error {
+	target := snap.Captured.WindowHandle
+	switch params.Action {
+	case "focus":
+		if target == 0 || params.X != nil || params.Y != nil || params.ControlRef != "" {
+			return protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, "focus requires a window-scoped snapshot and no coordinates or control", "", nil)
+		}
+	case "key":
+		if _, err := parseKeyChord(params.Keys); err != nil {
 			return err
 		}
-		if snap.Captured.WindowHandle != 0 {
-			hitRoot, _, _ := procGetAncestor.Call(hitHwnd, gaRoot)
-			targetRoot, _, _ := procGetAncestor.Call(snap.Captured.WindowHandle, gaRoot)
-			if targetRoot == 0 {
-				targetRoot = snap.Captured.WindowHandle
-			}
-			if hitRoot != targetRoot && hitHwnd != snap.Captured.WindowHandle {
-				return protocol.StaleGUIRefError("target coordinate is occluded by another window", map[string]any{
-					"expected_window":  snap.Captured.WindowTitle,
-					"occluding_window": getWindowText(hitRoot),
-					"screen_x":         screenX,
-					"screen_y":         screenY,
-				})
+	case "type", "move", "click", "double_click", "right_click", "scroll":
+	default:
+		return protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, "unsupported gui action: "+params.Action, "", nil)
+	}
+	if target != 0 {
+		if err := desktopActivationAllowed(rootWindow(target)); err != nil {
+			return err
+		}
+		return b.checkUIPI(target)
+	}
+	if params.Action == "key" || (params.Action == "type" && params.X == nil) {
+		return b.validateForeground(snapshotTarget(snap))
+	}
+	_, err := b.validatePoint(0, screenX, screenY)
+	return err
+}
+
+func (b *windowsBackend) validatePoint(target uintptr, x, y int) (uintptr, error) {
+	hit := rootWindow(b.windowAt(x, y))
+	if hit == 0 {
+		return 0, protocol.StaleGUIRefError("no visible window at the target coordinate", nil)
+	}
+	if err := b.checkUIPI(hit); err != nil {
+		return 0, err
+	}
+	if target != 0 && hit != rootWindow(target) {
+		return 0, protocol.StaleGUIRefError("target coordinate is occluded by another window", map[string]any{
+			"occluding_window": getWindowText(hit), "screen_x": x, "screen_y": y,
+		})
+	}
+	return hit, nil
+}
+
+func (b *windowsBackend) ActCoordinate(snap *StoredSnapshot, screenX, screenY int, params protocol.GUIActParams, checkLease func() error) error {
+	b.mu.Lock()
+	lease := b.hookState
+	b.mu.Unlock()
+	guard := func() error {
+		if lease != nil && lease.yieldReason.Load() != nil {
+			return protocol.StaleGUIRefError("human input interrupted the desktop lease", map[string]any{"human_yielded": true})
+		}
+		return checkLease()
+	}
+	if err := guard(); err != nil {
+		return err
+	}
+	if lease == nil {
+		return protocol.StaleGUIRefError("the desktop lease has ended", nil)
+	}
+	if err := b.ValidateSnapshotStillValid(snap); err != nil {
+		return err
+	}
+
+	target := snapshotTarget(snap)
+	var activated bool
+	if snap.Captured.WindowHandle != 0 {
+		var err error
+		activated, err = b.activateDesktopTarget(target, lease, guard)
+		if err != nil {
+			return err
+		}
+	}
+	if params.Action == "focus" {
+		return nil
+	}
+	partial := func(err error) error {
+		if err != nil && activated {
+			return partialGUIError(err, "foreground activation completed before the input was interrupted", map[string]any{"activated": true})
+		}
+		return err
+	}
+	pointed := params.X != nil && params.Y != nil && params.Action != "key"
+	if pointed {
+		hit, err := b.validatePoint(snap.Captured.WindowHandle, screenX, screenY)
+		if err != nil {
+			return partial(err)
+		}
+		if snap.Captured.WindowHandle == 0 {
+			target = hit
+			lease.activated.Store(hit)
+		}
+		if activated {
+			if err := b.verifyPointImage(snap, *params.X, *params.Y); err != nil {
+				return partial(err)
 			}
 		}
 	}
-
+	if err := guard(); err != nil {
+		return partial(err)
+	}
 	switch params.Action {
 	case "move":
-		return sendMouseAbsolute(screenX, screenY, 0, 0)
-	case "click":
-		if err := sendMouseAbsolute(screenX, screenY, mouseEventLeftDn, 0); err != nil {
-			return err
-		}
-		time.Sleep(15 * time.Millisecond)
-		return sendMouseAbsolute(screenX, screenY, mouseEventLeftUp, 0)
-	case "double_click":
-		for i := 0; i < 2; i++ {
-			if err := sendMouseAbsolute(screenX, screenY, mouseEventLeftDn, 0); err != nil {
-				return err
-			}
-			time.Sleep(15 * time.Millisecond)
-			if err := sendMouseAbsolute(screenX, screenY, mouseEventLeftUp, 0); err != nil {
-				return err
-			}
-			time.Sleep(40 * time.Millisecond)
-		}
-		return nil
-	case "right_click":
-		if err := sendMouseAbsolute(screenX, screenY, mouseEventRightDn, 0); err != nil {
-			return err
-		}
-		time.Sleep(15 * time.Millisecond)
-		return sendMouseAbsolute(screenX, screenY, mouseEventRightUp, 0)
+		lease.pointerUsed.Store(true)
+		return partial(sendMouseAbsolute(screenX, screenY, 0, 0))
+	case "click", "double_click", "right_click":
+		lease.pointerUsed.Store(true)
+		return partial(sendClick(screenX, screenY, params.Action))
 	case "scroll":
+		lease.pointerUsed.Store(true)
 		delta := params.ScrollDelta
 		if delta == 0 {
 			delta = -120
 		}
-		return sendMouseAbsolute(screenX, screenY, mouseEventWheel, uint32(int32(delta)))
+		return partial(sendMouseAbsolute(screenX, screenY, mouseEventWheel, uint32(int32(delta))))
 	case "type":
-		if params.X != nil && params.Y != nil {
-			_ = sendMouseAbsolute(screenX, screenY, mouseEventLeftDn, 0)
-			time.Sleep(15 * time.Millisecond)
-			_ = sendMouseAbsolute(screenX, screenY, mouseEventLeftUp, 0)
+		if pointed {
+			lease.pointerUsed.Store(true)
+			if err := sendClick(screenX, screenY, "click"); err != nil {
+				return partial(err)
+			}
 			time.Sleep(25 * time.Millisecond)
 		}
-		return sendUnicodeText(params.Text)
+		err := sendUnicodeText(params.Text, func() error {
+			if err := guard(); err != nil {
+				return err
+			}
+			return b.validateForeground(target)
+		})
+		if pointed {
+			err = partialGUIError(err, "the target was clicked before typing was interrupted", map[string]any{"clicked_to_focus": true})
+		}
+		return partial(err)
 	case "key":
-		return sendNamedKey(params.Keys)
-	default:
-		return protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, "unsupported gui action: "+params.Action, "", nil)
+		if err := b.validateForeground(target); err != nil {
+			return partial(err)
+		}
+		if err := guard(); err != nil {
+			return partial(err)
+		}
+		return partial(sendNamedKey(params.Keys))
 	}
+	return nil
+}
+
+func partialGUIError(err error, description string, details map[string]any) error {
+	if err == nil {
+		return nil
+	}
+	var rpcErr *protocol.RPCError
+	details["partial"] = true
+	if errors.As(err, &rpcErr) {
+		for key, value := range rpcErr.Details {
+			details[key] = value
+		}
+		state := rpcErr.SideEffectState
+		if state == protocol.SideEffectNone {
+			state = protocol.SideEffectApplied
+		}
+		return protocol.NewError(rpcErr.Code, false, state, description+": "+rpcErr.Message, rpcErr.RecoveryHint, details)
+	}
+	return protocol.OutcomeUnknownError(description+": "+err.Error(), details)
 }
 
 func (b *windowsBackend) checkUIPI(hwnd uintptr) error {
@@ -562,197 +750,6 @@ func (b *windowsBackend) checkUIPI(hwnd uintptr) error {
 		})
 	}
 	return nil
-}
-
-// StartLeaseMonitor installs WH_MOUSE_LL + WH_KEYBOARD_LL hooks on a dedicated OS thread with message pump
-// and displays a topmost non-activating overlay banner while the AI holds the shared-desktop lease.
-func (b *windowsBackend) StartLeaseMonitor(onHumanYield func(reason string), bannerText string) error {
-	b.StopLeaseMonitor()
-
-	readyCh := make(chan error, 1)
-	stopCh := make(chan struct{})
-
-	b.mu.Lock()
-	b.hookStopCh = stopCh
-	b.overlayText = bannerText
-	b.mu.Unlock()
-
-	go func() {
-		runtime.LockOSThread()
-		defer runtime.UnlockOSThread()
-
-		tid := windows.GetCurrentThreadId()
-		b.mu.Lock()
-		b.hookThreadID = tid
-		b.mu.Unlock()
-
-		var lastPhysPt winPoint
-		var hasLastPhys bool
-		var yieldOnce sync.Once
-		trigger := func(reason string) {
-			yieldOnce.Do(func() {
-				go onHumanYield(reason)
-			})
-		}
-
-		mouseProc := syscall.NewCallback(func(code int, wParam uintptr, lParam uintptr) uintptr {
-			if code >= 0 && lParam != 0 {
-				info := (*msllHookStruct)(*(*unsafe.Pointer)(unsafe.Pointer(&lParam)))
-				if (info.Flags & llmhfInjected) == 0 {
-					// Physical mouse event: ignore tiny 1-8px sensor jitter on move, yield immediately on real move or click.
-					const wmMouseMove = 0x0200
-					if wParam != wmMouseMove {
-						trigger("physical_mouse_button_or_wheel")
-					} else {
-						if !hasLastPhys {
-							lastPhysPt = info.Pt
-							hasLastPhys = true
-						} else {
-							dx := float64(info.Pt.X - lastPhysPt.X)
-							dy := float64(info.Pt.Y - lastPhysPt.Y)
-							if math.Hypot(dx, dy) >= 10.0 {
-								trigger("physical_mouse_movement")
-							}
-						}
-					}
-				}
-			}
-			ret, _, _ := procCallNextHookEx.Call(0, uintptr(code), wParam, lParam)
-			return ret
-		})
-
-		kbdProc := syscall.NewCallback(func(code int, wParam uintptr, lParam uintptr) uintptr {
-			if code >= 0 && lParam != 0 {
-				info := (*kbdllHookStruct)(*(*unsafe.Pointer)(unsafe.Pointer(&lParam)))
-				if (info.Flags & llkhfInjected) == 0 {
-					trigger("physical_keyboard_input")
-				}
-			}
-			ret, _, _ := procCallNextHookEx.Call(0, uintptr(code), wParam, lParam)
-			return ret
-		})
-
-		hMouse, _, e1 := procSetWindowsHookExW.Call(whMouseLL, mouseProc, 0, 0)
-		hKbd, _, e2 := procSetWindowsHookExW.Call(whKeyboardLL, kbdProc, 0, 0)
-		if hMouse == 0 || hKbd == 0 {
-			if hMouse != 0 {
-				procUnhookWindowsHookEx.Call(hMouse)
-			}
-			if hKbd != 0 {
-				procUnhookWindowsHookEx.Call(hKbd)
-			}
-			readyCh <- fmt.Errorf("SetWindowsHookEx failed: mouse=%v kbd=%v", e1, e2)
-			return
-		}
-
-		overlayHwnd := createLeaseOverlayBanner(bannerText)
-		b.mu.Lock()
-		b.overlayHwnd = overlayHwnd
-		b.mu.Unlock()
-
-		readyCh <- nil
-
-		var msg winMsg
-		for {
-			r, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
-			if int32(r) <= 0 {
-				break
-			}
-		}
-
-		if overlayHwnd != 0 {
-			procDestroyWindow.Call(overlayHwnd)
-		}
-		procUnhookWindowsHookEx.Call(hMouse)
-		procUnhookWindowsHookEx.Call(hKbd)
-		close(stopCh)
-	}()
-
-	return <-readyCh
-}
-
-func (b *windowsBackend) StopLeaseMonitor() {
-	b.mu.Lock()
-	tid := b.hookThreadID
-	stopCh := b.hookStopCh
-	b.hookThreadID = 0
-	b.hookStopCh = nil
-	b.overlayHwnd = 0
-	b.mu.Unlock()
-
-	if tid != 0 {
-		procPostThreadMessageW.Call(uintptr(tid), wmQuit, 0, 0)
-		if stopCh != nil {
-			select {
-			case <-stopCh:
-			case <-time.After(1 * time.Second):
-			}
-		}
-	}
-}
-
-var (
-	overlayClassOnce sync.Once
-	overlayBannerTxt string
-	overlayTxtMu     sync.RWMutex
-)
-
-func createLeaseOverlayBanner(text string) uintptr {
-	overlayTxtMu.Lock()
-	overlayBannerTxt = text
-	overlayTxtMu.Unlock()
-
-	clsName, _ := windows.UTF16PtrFromString("InfiniRemoteLeaseBanner")
-	overlayClassOnce.Do(func() {
-		wndProc := syscall.NewCallback(func(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
-			if msg == wmPaint {
-				var ps paintStruct
-				hdc, _, _ := procBeginPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
-				brush, _, _ := procCreateSolidBrush.Call(0x001E1E2E) // dark neutral slate
-				procFillRect.Call(hdc, uintptr(unsafe.Pointer(&ps.RcPaint)), brush)
-				procDeleteObject.Call(brush)
-				procSetBkMode.Call(hdc, transparentBk)
-				procSetTextColor.Call(hdc, 0x00FFFFFF)
-				overlayTxtMu.RLock()
-				t := overlayBannerTxt
-				overlayTxtMu.RUnlock()
-				u16, _ := windows.UTF16FromString(t)
-				procDrawTextW.Call(hdc, uintptr(unsafe.Pointer(&u16[0])), uintptr(len(u16)-1), uintptr(unsafe.Pointer(&ps.RcPaint)), dtCenter|dtVCenter|dtSingleLine)
-				procEndPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
-				return 0
-			}
-			r, _, _ := procDefWindowProcW.Call(hwnd, uintptr(msg), wParam, lParam)
-			return r
-		})
-		wc := wndClassExW{
-			CbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
-			LpfnWndProc:   wndProc,
-			LpszClassName: clsName,
-		}
-		procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
-	})
-
-	screenW := int(int32(callMetric(smCXScreen)))
-	w := 620
-	h := 34
-	x := (screenW - w) / 2
-	if x < 0 {
-		x = 0
-	}
-	title, _ := windows.UTF16PtrFromString("Infini Remote Lease")
-	hwnd, _, _ := procCreateWindowExW.Call(
-		wsExTopmost|wsExToolWindow|wsExLayered|wsExNoActivate,
-		uintptr(unsafe.Pointer(clsName)),
-		uintptr(unsafe.Pointer(title)),
-		wsPopup,
-		uintptr(x), 8, uintptr(w), uintptr(h),
-		0, 0, 0, 0,
-	)
-	if hwnd != 0 {
-		procSetLayeredWindowAttributes.Call(hwnd, 0, 225, lwaAlpha)
-		procShowWindow.Call(hwnd, swShowNoActivate)
-	}
-	return hwnd
 }
 
 func callMetric(idx uintptr) uintptr {
@@ -790,6 +787,9 @@ func findWindowByTitle(substr string) (uintptr, string, protocol.Rect, bool) {
 	var foundRect protocol.Rect
 
 	cb := syscall.NewCallback(func(hwnd uintptr, lParam uintptr) uintptr {
+		if getClassName(hwnd) == leaseOverlayClassName {
+			return 1
+		}
 		vis, _, _ := procIsWindowVisible.Call(hwnd)
 		if vis == 0 {
 			return 1
@@ -820,8 +820,7 @@ func findWindowByTitle(substr string) (uintptr, string, protocol.Rect, bool) {
 func enumerateControls(rootHwnd uintptr, origin protocol.Rect, imgW, imgH int) []StoredControl {
 	var ctrls []StoredControl
 	idx := 0
-	scaleX := float64(imgW) / float64(origin.W)
-	scaleY := float64(imgH) / float64(origin.H)
+	layout := &CapturedSnapshot{ScreenBounds: origin, ImageWidth: imgW, ImageHeight: imgH}
 
 	cb := syscall.NewCallback(func(hwnd uintptr, lParam uintptr) uintptr {
 		if len(ctrls) >= 80 {
@@ -844,10 +843,6 @@ func enumerateControls(rootHwnd uintptr, origin protocol.Rect, imgW, imgH int) [
 		name := getControlTextSafe(hwnd)
 		en, _, _ := procIsWindowEnabled.Call(hwnd)
 		idx++
-		relX := int(float64(int(wr.Left)-origin.X) * scaleX)
-		relY := int(float64(int(wr.Top)-origin.Y) * scaleY)
-		relW := int(float64(w) * scaleX)
-		relH := int(float64(h) * scaleY)
 		ctrls = append(ctrls, StoredControl{
 			Handle: hwnd,
 			Public: protocol.GUIControl{
@@ -856,7 +851,7 @@ func enumerateControls(rootHwnd uintptr, origin protocol.Rect, imgW, imgH int) [
 				Role:    inferWinRole(cls),
 				Class:   cls,
 				Value:   name,
-				Bounds:  protocol.Rect{X: relX, Y: relY, W: relW, H: relH},
+				Bounds:  controlImageBounds(layout, wr),
 				Enabled: en != 0,
 			},
 		})
@@ -992,74 +987,156 @@ func downscaleImage(src *image.RGBA, maxW int) *image.RGBA {
 	return dst
 }
 
-func sendMouseAbsolute(x, y int, actionFlags uint32, mouseData uint32) error {
+func mouseAbsoluteInput(x, y int, actionFlags, mouseData uint32) (winInput, error) {
 	vx := int(int32(callMetric(smXVirtualScreen)))
 	vy := int(int32(callMetric(smYVirtualScreen)))
 	vw := int(int32(callMetric(smCXVirtualScreen)))
 	vh := int(int32(callMetric(smCYVirtualScreen)))
-	if vw <= 1 || vh <= 1 {
-		return fmt.Errorf("invalid virtual screen bounds")
+	var input winInput
+	if vw <= 1 || vh <= 1 || x < vx || y < vy || x >= vx+vw || y >= vy+vh {
+		return input, protocol.StaleGUIRefError("target point is outside the virtual screen", nil)
 	}
-	nx := int32(((x - vx) * 65535) / (vw - 1))
-	ny := int32(((y - vy) * 65535) / (vh - 1))
+	input.Type = inputMouse
+	*(*mouseInput)(unsafe.Pointer(&input.Data[0])) = mouseInput{
+		DX:        int32((x - vx) * 65535 / (vw - 1)),
+		DY:        int32((y - vy) * 65535 / (vh - 1)),
+		MouseData: mouseData, DwFlags: mouseEventMove | mouseEventAbs | mouseEventVirt | actionFlags,
+	}
+	return input, nil
+}
 
-	var inp winInput
-	inp.Type = inputMouse
-	mi := mouseInput{
-		DX:        nx,
-		DY:        ny,
-		MouseData: mouseData,
-		DwFlags:   mouseEventMove | mouseEventAbs | mouseEventVirt | actionFlags,
+func sendMouseAbsolute(x, y int, actionFlags uint32, mouseData uint32) error {
+	input, err := mouseAbsoluteInput(x, y, actionFlags, mouseData)
+	if err != nil {
+		return err
 	}
-	*(*mouseInput)(unsafe.Pointer(&inp.Data[0])) = mi
-	sent, _, e1 := procSendInput.Call(1, uintptr(unsafe.Pointer(&inp)), unsafe.Sizeof(inp))
+	return sendInputs([]winInput{input})
+}
+
+func sendClick(x, y int, action string) error {
+	down, up := uint32(mouseEventLeftDn), uint32(mouseEventLeftUp)
+	if action == "right_click" {
+		down, up = mouseEventRightDn, mouseEventRightUp
+	}
+	press, err := mouseAbsoluteInput(x, y, down, 0)
+	if err != nil {
+		return err
+	}
+	release := press
+	mouse := (*mouseInput)(unsafe.Pointer(&release.Data[0]))
+	mouse.DwFlags = up
+	inputs := []winInput{press, release}
+	if action == "double_click" {
+		inputs = append(inputs, press, release)
+	}
+	return sendInputs(inputs)
+}
+
+func keyboardInput(vk, scan uint16, flags uint32) winInput {
+	input := winInput{Type: inputKeyboard}
+	*(*keybdInput)(unsafe.Pointer(&input.Data[0])) = keybdInput{WVk: vk, WScan: scan, DwFlags: flags}
+	return input
+}
+
+func sendInputs(inputs []winInput) error {
+	if len(inputs) == 0 {
+		return nil
+	}
+	sent, _, err := procSendInput.Call(uintptr(len(inputs)), uintptr(unsafe.Pointer(&inputs[0])), unsafe.Sizeof(inputs[0]))
 	if sent == 0 {
-		return fmt.Errorf("SendInput mouse failed: %v", e1)
+		return protocol.NewError(protocol.ErrCapabilityUnavailable, false, protocol.SideEffectNone,
+			fmt.Sprintf("Windows accepted no input events: %v", err), "Verify the target window and desktop permissions.", nil)
+	}
+	if int(sent) != len(inputs) {
+		return protocol.OutcomeUnknownError(fmt.Sprintf("Windows accepted %d of %d input events: %v", sent, len(inputs), err),
+			map[string]any{"partial": true, "events_delivered": sent, "events_requested": len(inputs)})
 	}
 	return nil
 }
 
-func sendUnicodeText(text string) error {
-	for _, r := range text {
-		var down, up winInput
-		down.Type = inputKeyboard
-		*(*keybdInput)(unsafe.Pointer(&down.Data[0])) = keybdInput{
-			WScan:   uint16(r),
-			DwFlags: keyEventUnicode,
+func sendUnicodeText(text string, check func() error) error {
+	remaining := utf16.Encode([]rune(text))
+	unitsDelivered := 0
+	for len(remaining) > 0 {
+		if err := check(); err != nil {
+			if unitsDelivered != 0 {
+				return partialGUIError(err, "keyboard input interrupted after sending part of the text", map[string]any{"utf16_units_delivered": unitsDelivered})
+			}
+			return err
 		}
-		up.Type = inputKeyboard
-		*(*keybdInput)(unsafe.Pointer(&up.Data[0])) = keybdInput{
-			WScan:   uint16(r),
-			DwFlags: keyEventUnicode | keyEventKeyUp,
+		n := min(len(remaining), 32)
+		if n < len(remaining) && remaining[n-1] >= 0xd800 && remaining[n-1] <= 0xdbff {
+			n++
 		}
-		inputs := [2]winInput{down, up}
-		sent, _, e1 := procSendInput.Call(2, uintptr(unsafe.Pointer(&inputs[0])), unsafe.Sizeof(down))
-		if sent == 0 {
-			return fmt.Errorf("SendInput unicode failed: %v", e1)
+		inputs := make([]winInput, 0, 2*n)
+		for _, unit := range remaining[:n] {
+			inputs = append(inputs, keyboardInput(0, unit, keyEventUnicode), keyboardInput(0, unit, keyEventUnicode|keyEventKeyUp))
 		}
+		if err := sendInputs(inputs); err != nil {
+			if unitsDelivered != 0 {
+				return partialGUIError(err, "text input did not complete", map[string]any{"utf16_units_delivered": unitsDelivered})
+			}
+			return err
+		}
+		remaining = remaining[n:]
+		unitsDelivered += n
 	}
 	return nil
 }
 
-func sendNamedKey(key string) error {
-	vkMap := map[string]uint16{
-		"enter": 0x0D, "return": 0x0D, "tab": 0x09, "esc": 0x1B, "escape": 0x1B,
-		"backspace": 0x08, "delete": 0x2E, "space": 0x20,
+func parseKeyChord(chord string) ([]uint16, error) {
+	modifiers := map[string]uint16{"ctrl": 0x11, "control": 0x11, "shift": 0x10, "alt": 0x12, "win": 0x5b}
+	keys := map[string]uint16{
+		"enter": 0x0d, "return": 0x0d, "tab": 0x09, "esc": 0x1b, "escape": 0x1b,
+		"backspace": 0x08, "delete": 0x2e, "space": 0x20, "insert": 0x2d,
 		"up": 0x26, "down": 0x28, "left": 0x25, "right": 0x27,
+		"home": 0x24, "end": 0x23, "pageup": 0x21, "pagedown": 0x22,
 	}
-	vk, ok := vkMap[strings.ToLower(strings.TrimSpace(key))]
-	if !ok {
-		return sendUnicodeText(key)
+	invalid := func() ([]uint16, error) {
+		return nil, protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone,
+			"invalid key or chord: "+chord, "Use a named key or a chord such as Ctrl+S.", nil)
 	}
-	var down, up winInput
-	down.Type = inputKeyboard
-	*(*keybdInput)(unsafe.Pointer(&down.Data[0])) = keybdInput{WVk: vk}
-	up.Type = inputKeyboard
-	*(*keybdInput)(unsafe.Pointer(&up.Data[0])) = keybdInput{WVk: vk, DwFlags: keyEventKeyUp}
-	inputs := [2]winInput{down, up}
-	sent, _, e1 := procSendInput.Call(2, uintptr(unsafe.Pointer(&inputs[0])), unsafe.Sizeof(down))
-	if sent == 0 {
-		return fmt.Errorf("SendInput key failed: %v", e1)
+	parts := strings.Split(strings.ToLower(chord), "+")
+	if len(parts) > 5 {
+		return invalid()
 	}
-	return nil
+	codes := make([]uint16, 0, len(parts))
+	for _, part := range parts[:len(parts)-1] {
+		vk := modifiers[strings.TrimSpace(part)]
+		if vk == 0 || slices.Contains(codes, vk) {
+			return invalid()
+		}
+		codes = append(codes, vk)
+	}
+	key := strings.TrimSpace(parts[len(parts)-1])
+	switch {
+	case keys[key] != 0:
+		return append(codes, keys[key]), nil
+	case len(key) == 1 && key[0] >= 'a' && key[0] <= 'z':
+		return append(codes, uint16(key[0]-'a'+'A')), nil
+	case len(key) == 1 && key[0] >= '0' && key[0] <= '9':
+		return append(codes, uint16(key[0])), nil
+	case strings.HasPrefix(key, "f"):
+		if n, err := strconv.Atoi(key[1:]); err == nil && n >= 1 && n <= 24 {
+			return append(codes, uint16(0x6f+n)), nil
+		}
+	}
+	return invalid()
+}
+
+func sendNamedKey(chord string) error {
+	codes, err := parseKeyChord(chord)
+	if err != nil {
+		return err
+	}
+	inputs := make([]winInput, 2*len(codes))
+	for i, vk := range codes {
+		var flags uint32
+		if vk >= 0x21 && vk <= 0x28 || vk == 0x2d || vk == 0x2e || vk == 0x5b {
+			flags = 1 // KEYEVENTF_EXTENDEDKEY
+		}
+		inputs[i] = keyboardInput(vk, 0, flags)
+		inputs[len(inputs)-1-i] = keyboardInput(vk, 0, flags|keyEventKeyUp)
+	}
+	return sendInputs(inputs)
 }

@@ -3,12 +3,15 @@ package transport
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -223,6 +226,63 @@ func TestBootstrapConnectShellPath(t *testing.T) {
 		args := buildSSHConnectArgs(nil, "target", bootstrapShellPath(tc.uploaded), "")
 		if got := args[len(args)-1]; got != tc.command {
 			t.Errorf("%s: command = %q, want %q", tc.uploaded, got, tc.command)
+		}
+	}
+}
+
+func TestSSHStatePathWithSpacesUsesLiteralArgument(t *testing.T) {
+	state := `C:\Users\测试 Name\rwd %STATE%`
+	args := buildSSHConnectArgs(nil, "target", "rwd", state)
+	const prefix = "rwd connect --stdio --state-dir-base64 "
+	encoded, ok := strings.CutPrefix(args[len(args)-1], prefix)
+	plain, err := base64.RawURLEncoding.DecodeString(encoded)
+	if !ok || err != nil || string(plain) != state {
+		t.Fatalf("literal state directory argument: %q, %v", args[len(args)-1], err)
+	}
+}
+
+func TestBootstrapCacheAndSSHExitClassification(t *testing.T) {
+	opts := DialOptions{Host: "win-work", AutoBootstrap: true, BootstrapCacheDir: t.TempDir()}
+	file := bootstrapCachePath(opts)
+	target := bootstrapTarget{OS: "windows", Arch: "amd64", Hash: strings.Repeat("01", 32)}
+	writeBootstrapCache(file, target)
+	if got, ok := readBootstrapCache(file); !ok || got != target || got.remotePath() != ".infini-remote/bin/rwd-010101010101.exe" {
+		t.Fatalf("invalid cached SSH target: %+v, %v", got, ok)
+	}
+	opts.SSHArgs = []string{"-F", "different-config"}
+	if bootstrapCachePath(opts) == file {
+		t.Fatal("different SSH configurations shared a cache path")
+	}
+	for _, c := range []struct {
+		code   int
+		stderr string
+		want   bool
+	}{
+		{255, "authentication failed", false}, {1, "unable to start the remote runtime", false},
+		{127, "not found", true}, {49, "not found", true}, {9009, "not found", true},
+		{1, "'rwd' is not recognized as an internal or external command", true},
+		{1, "FullyQualifiedErrorId : CommandNotFoundException", true},
+	} {
+		if got := canBootstrap(&commandExitError{cause: io.EOF, exitCode: c.code, stderr: c.stderr}, "rwd"); got != c.want {
+			t.Errorf("exit %d, %q: bootstrap=%v", c.code, c.stderr, got)
+		}
+	}
+}
+
+func TestDialCommandPreservesRemoteExitBeforeHandshake(t *testing.T) {
+	const missing = "missing-rwd-6c2785d0"
+	shell, prefix := "sh", []string{"-c"}
+	if runtime.GOOS == "windows" {
+		shell, prefix = "cmd.exe", []string{"/d", "/s", "/c"}
+	}
+	for _, tc := range []struct {
+		command   string
+		bootstrap bool
+	}{{missing, true}, {"exit 255", false}} {
+		_, err := dialCommand(context.Background(), shell, append(prefix, tc.command), 2*time.Second)
+		var exit *commandExitError
+		if !errors.As(err, &exit) || canBootstrap(err, missing) != tc.bootstrap {
+			t.Errorf("%s: cannot classify SSH failure from %v", tc.command, err)
 		}
 	}
 }

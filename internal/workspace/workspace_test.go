@@ -165,3 +165,24 @@ func TestDetectGB18030AndUnknown(t *testing.T) {
 		t.Fatalf("malformed input: %q %+v", text, format)
 	}
 }
+
+func TestLatin1EncodingOverrideReadAndEdit(t *testing.T) {
+	root := t.TempDir()
+	file := filepath.Join(root, "latin.txt")
+	if err := os.WriteFile(file, []byte("Gr\xf6\xdfe \xfcber\r\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(nil)
+	read, err := mgr.Read(root, protocol.FSReadParams{Path: "latin.txt", Encoding: "iso-8859-1"})
+	if err != nil || read.Encoding != "iso-8859-1" || read.Content != "Größe über" {
+		t.Fatalf("read Latin-1: %+v, %v", read, err)
+	}
+	if _, err := mgr.Edit(root, protocol.FSEditParams{
+		Path: "latin.txt", ExpectedHash: read.SHA256, Encoding: "iso-8859-1", OldText: "über", NewText: "für",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(file); err != nil || string(got) != "Gr\xf6\xdfe f\xfcr\r\n" {
+		t.Fatalf("edited Latin-1: %x, %v", got, err)
+	}
+}

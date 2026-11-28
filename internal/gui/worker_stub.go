@@ -5,6 +5,7 @@ package gui
 import (
 	"fmt"
 	"runtime"
+	"time"
 
 	"github.com/infini-remote/infini-remote/pkg/protocol"
 )
@@ -30,22 +31,30 @@ func (s *stubBackend) Observe(params protocol.GUIObserveParams) (*CapturedSnapsh
 
 func (s *stubBackend) ValidateSnapshotStillValid(snap *StoredSnapshot) error { return nil }
 
-func (s *stubBackend) ActControl(snap *StoredSnapshot, ctrl *StoredControl, params protocol.GUIActParams) (string, bool, error) {
-	return "", false, protocol.CapabilityUnavailableError("gui_input", protocol.CapabilityStatus{
+func (s *stubBackend) ActControl(snap *StoredSnapshot, ctrl *StoredControl, params protocol.GUIActParams) (string, error) {
+	return "", protocol.CapabilityUnavailableError("gui_input", protocol.CapabilityStatus{
 		State:  protocol.CapUnsupported,
 		Reason: "desktop control input not implemented on " + runtime.GOOS,
 	})
 }
 
-func (s *stubBackend) ActCoordinate(snap *StoredSnapshot, screenX, screenY int, params protocol.GUIActParams) error {
+func (s *stubBackend) ValidateInput(snap *StoredSnapshot, screenX, screenY int, params protocol.GUIActParams) error {
 	return protocol.CapabilityUnavailableError("gui_input", protocol.CapabilityStatus{
 		State:  protocol.CapUnsupported,
 		Reason: "desktop input not implemented on " + runtime.GOOS,
 	})
 }
 
-func (s *stubBackend) StartLeaseMonitor(onHumanYield func(reason string), bannerText string) error {
+func (s *stubBackend) ActCoordinate(snap *StoredSnapshot, screenX, screenY int, params protocol.GUIActParams, _ func() error) error {
+	return s.ValidateInput(snap, screenX, screenY, params)
+}
+
+func (s *stubBackend) WaitForIdle() error { return nil }
+
+func (s *stubBackend) StartLeaseMonitor(onHumanYield func(reason string), expiresAt time.Time) error {
 	return fmt.Errorf("lease monitor unsupported on %s", runtime.GOOS)
 }
 
-func (s *stubBackend) StopLeaseMonitor() {}
+func (s *stubBackend) StopLeaseMonitor() string { return "" }
+
+func (s *stubBackend) Close() {}

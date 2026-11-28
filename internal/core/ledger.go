@@ -323,30 +323,48 @@ func (l *Ledger) MarkRequestUnknown(requestID, reason string) error {
 type StoredWorkspace struct {
 	Info        protocol.WorkspaceInfo
 	EnvSnapshot map[string]string
+	configJSON  string
+	cachedAt    string
+	createdAt   string
 }
 
 func (l *Ledger) SaveWorkspace(name, rootPath string, envCfg *protocol.WorkspaceEnvConfig, envSnap map[string]string) (*StoredWorkspace, error) {
 	now := time.Now().UTC()
-	var cfgJSON, snapJSON, cachedAt string
+	var cfgJSON string
 	if envCfg != nil {
 		b, _ := json.Marshal(envCfg)
 		cfgJSON = string(b)
 	}
-	if len(envSnap) > 0 {
-		b, _ := json.Marshal(envSnap)
-		snapJSON = string(b)
-		cachedAt = now.Format(time.RFC3339Nano)
-	}
-	_, err := l.db.Exec(
+	snapJSON, cachedAt := encodeWorkspaceSnapshot(envSnap, now)
+	row := l.db.QueryRow(
 		`INSERT INTO workspaces (name, root_path, env_config_json, env_snapshot_json, env_cached_at, created_at)
 		 VALUES (?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(name) DO UPDATE SET root_path=excluded.root_path, env_config_json=excluded.env_config_json, env_snapshot_json=excluded.env_snapshot_json, env_cached_at=excluded.env_cached_at`,
+		 ON CONFLICT(name) DO UPDATE SET root_path=excluded.root_path, env_config_json=excluded.env_config_json, env_snapshot_json=excluded.env_snapshot_json, env_cached_at=excluded.env_cached_at
+		 RETURNING name, root_path, env_config_json, env_snapshot_json, env_cached_at, created_at`,
 		name, rootPath, cfgJSON, snapJSON, cachedAt, now.Format(time.RFC3339Nano),
 	)
-	if err != nil {
-		return nil, err
+	return scanWorkspaceRow(row)
+}
+
+func encodeWorkspaceSnapshot(envSnap map[string]string, now time.Time) (data, cachedAt string) {
+	if len(envSnap) == 0 {
+		return "", ""
 	}
-	return l.GetWorkspace(name)
+	b, _ := json.Marshal(envSnap)
+	return string(b), now.Format(time.RFC3339Nano)
+}
+
+// ReloadWorkspaceEnv updates only the snapshot captured from the row read before setup ran.
+func (l *Ledger) ReloadWorkspaceEnv(ctx context.Context, previous *StoredWorkspace, envSnap map[string]string) (*StoredWorkspace, error) {
+	snapJSON, cachedAt := encodeWorkspaceSnapshot(envSnap, time.Now().UTC())
+	row := l.db.QueryRowContext(ctx,
+		`UPDATE workspaces SET env_snapshot_json=?, env_cached_at=?
+		 WHERE name=? AND root_path=? AND COALESCE(env_config_json,'')=?
+		   AND COALESCE(env_cached_at,'')=? AND created_at=?
+		 RETURNING name, root_path, COALESCE(env_config_json,''), env_snapshot_json, env_cached_at, created_at`,
+		snapJSON, cachedAt, previous.Info.Name, previous.Info.RootPath, previous.configJSON, previous.cachedAt, previous.createdAt,
+	)
+	return scanWorkspaceRow(row)
 }
 
 func (l *Ledger) GetWorkspace(name string) (*StoredWorkspace, error) {
@@ -401,6 +419,9 @@ func decodeStoredWorkspace(name, root, cfgJSON, snapJSON, cachedAt, createdAt st
 			Name:     name,
 			RootPath: root,
 		},
+		configJSON: cfgJSON,
+		cachedAt:   cachedAt,
+		createdAt:  createdAt,
 	}
 	sw.Info.CreatedAt, _ = time.Parse(time.RFC3339Nano, createdAt)
 	if cfgJSON != "" {

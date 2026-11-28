@@ -75,7 +75,7 @@ func testWindowsSSH(t *testing.T, host, shellOutput string, checkGUI bool) {
 
 	opts := transport.DialOptions{
 		Host: host, SSHArgs: sshArgs, StateDir: tag,
-		RemoteRWDBin: tag + "-missing.exe", LocalRWDBinDir: dir, AutoBootstrap: true,
+		RemoteRWDBin: tag + "-missing.exe", LocalRWDBinDir: dir, AutoBootstrap: true, BootstrapCacheDir: dir,
 	}
 	reconnect := opts
 	reconnect.RemoteRWDBin = remoteBin
@@ -128,7 +128,7 @@ foreach ($path in @($state, '%s')) {
 	}
 	_ = sess.Close() // Kills the SSH transport process while the remote job is running.
 
-	sess, err = transport.Dial(ctx, reconnect)
+	sess, err = transport.Dial(ctx, opts)
 	if err != nil {
 		t.Fatalf("reconnect over SSH: %v", err)
 	}

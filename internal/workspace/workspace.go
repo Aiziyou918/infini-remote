@@ -17,6 +17,7 @@ import (
 	"github.com/infini-remote/infini-remote/internal/platform"
 	"github.com/infini-remote/infini-remote/pkg/protocol"
 	"golang.org/x/text/encoding"
+	"golang.org/x/text/encoding/charmap"
 	"golang.org/x/text/encoding/simplifiedchinese"
 )
 
@@ -146,25 +147,59 @@ func DetectAndDecode(raw []byte) (string, TextFormat) {
 		return text, TextFormat{Encoding: "utf-8", EOL: detectEOL(text)}
 	}
 	for _, name := range []string{"gbk", "gb18030"} {
-		codec := legacyEncoding(name)
-		text, err := codec.NewDecoder().Bytes(raw)
-		if err != nil {
-			continue
-		}
-		// These decoders replace malformed input. Accept only an exact byte round trip.
-		roundTrip, err := codec.NewEncoder().Bytes(text)
-		if err == nil && bytes.Equal(roundTrip, raw) {
-			return string(text), TextFormat{Encoding: name, EOL: detectEOL(string(text))}
+		if text, ok := decodeLegacyText(raw, legacyEncoding(name)); ok {
+			return text, TextFormat{Encoding: name, EOL: detectEOL(text)}
 		}
 	}
 	return "", unknown
 }
 
 func legacyEncoding(name string) encoding.Encoding {
-	if name == "gbk" {
+	switch name {
+	case "gbk":
 		return simplifiedchinese.GBK
+	case "gb18030":
+		return simplifiedchinese.GB18030
+	case "iso-8859-1":
+		return charmap.ISO8859_1
+	case "windows-1252":
+		return charmap.Windows1252
+	default:
+		return nil
 	}
-	return simplifiedchinese.GB18030
+}
+
+func decodeLegacyText(raw []byte, codec encoding.Encoding) (string, bool) {
+	text, err := codec.NewDecoder().Bytes(raw)
+	if err != nil {
+		return "", false
+	}
+	// Reject replacement characters or byte aliases that lose information during decoding.
+	roundTrip, err := codec.NewEncoder().Bytes(text)
+	return string(text), err == nil && bytes.Equal(roundTrip, raw)
+}
+
+func decodeFileText(raw []byte, requested string) (string, TextFormat, error) {
+	name := strings.ToLower(strings.TrimSpace(requested))
+	if name == "" || name == "auto" {
+		text, format := DetectAndDecode(raw)
+		return text, format, nil
+	}
+	if name == "latin1" {
+		name = "iso-8859-1"
+	}
+	codec := legacyEncoding(name)
+	if codec == nil {
+		return "", TextFormat{}, protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone,
+			"unsupported text encoding: "+requested, "Use auto, gbk, gb18030, iso-8859-1, or windows-1252.", nil)
+	}
+	if isLikelyBinary(raw) {
+		return "", TextFormat{Encoding: "binary", EOL: "none", IsBinary: true}, nil
+	}
+	if text, ok := decodeLegacyText(raw, codec); ok {
+		return text, TextFormat{Encoding: name, EOL: detectEOL(text)}, nil
+	}
+	return "", TextFormat{Encoding: "unknown", EOL: "none"}, nil
 }
 
 func EncodeText(text string, format TextFormat) ([]byte, error) {
@@ -182,7 +217,7 @@ func EncodeText(text string, format TextFormat) ([]byte, error) {
 			binary.LittleEndian.PutUint16(out[2+i*2:], v)
 		}
 		return out, nil
-	case "gbk", "gb18030":
+	case "gbk", "gb18030", "iso-8859-1", "windows-1252":
 		return legacyEncoding(format.Encoding).NewEncoder().Bytes([]byte(text))
 	default:
 		return []byte(text), nil

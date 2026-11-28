@@ -5,9 +5,11 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -171,17 +173,18 @@ func ParseHostPath(spec string) (host, remotePath string, ok bool) {
 
 // DialOptions configures how rw connects to a target host.
 type DialOptions struct {
-	Host             string
-	SSHBin           string
-	SFTPBin          string
-	SSHArgs          []string
-	RemoteRWDBin     string
-	LocalRWDBinDir   string // directory containing prebuilt rwd-<os>-<arch>[.exe] binaries for auto-bootstrap
-	LocalRWDBinPath  string // explicit rwd binary to upload if remote is missing or mismatched
-	StateDir         string
-	DirectCommand    []string // if non-empty, spawns this local command instead of ssh (used for local/testing)
-	HandshakeTimeout time.Duration
-	AutoBootstrap    bool
+	Host              string
+	SSHBin            string
+	SFTPBin           string
+	SSHArgs           []string
+	RemoteRWDBin      string
+	LocalRWDBinDir    string // directory containing prebuilt rwd-<os>-<arch>[.exe] binaries for auto-bootstrap
+	LocalRWDBinPath   string // explicit rwd binary to upload if remote is missing or mismatched
+	BootstrapCacheDir string // overrides the per-user bootstrap cache location
+	StateDir          string
+	DirectCommand     []string // if non-empty, spawns this local command instead of ssh (used for local/testing)
+	HandshakeTimeout  time.Duration
+	AutoBootstrap     bool
 }
 
 // Dial connects to a target host via system ssh -T (or DirectCommand), performs handshake, and opens yamux.
@@ -202,25 +205,79 @@ func Dial(ctx context.Context, opts DialOptions) (*ClientSession, error) {
 		remoteBin = "rwd"
 	}
 
-	// Attempt direct connection first.
+	cacheFile := bootstrapCachePath(opts)
+	if opts.AutoBootstrap {
+		if cached, ok := readBootstrapCache(cacheFile); ok && cached.matchesLocalBinary(opts) {
+			cachedBin := bootstrapShellPath(cached.remotePath())
+			args := buildSSHConnectArgs(opts.SSHArgs, opts.Host, cachedBin, opts.StateDir)
+			sess, err := dialCommand(ctx, sshBin, args, opts.HandshakeTimeout)
+			if err == nil {
+				return sess, nil
+			}
+			if !canBootstrap(err, cachedBin) {
+				return nil, connectError(err)
+			}
+		}
+	}
+
 	args := buildSSHConnectArgs(opts.SSHArgs, opts.Host, remoteBin, opts.StateDir)
 	sess, err := dialCommand(ctx, sshBin, args, opts.HandshakeTimeout)
 	if err == nil {
 		return sess, nil
 	}
-	if !opts.AutoBootstrap {
+	if !opts.AutoBootstrap || !canBootstrap(err, remoteBin) {
 		return nil, connectError(err)
 	}
 
 	// Auto-bootstrap: detect target OS/arch, upload matching rwd binary via sftp, verify hash, and connect.
-	bootstrappedPath, berr := BootstrapRemoteRWD(ctx, opts)
+	installed, berr := bootstrapRemoteRWD(ctx, opts)
 	if berr != nil {
 		return nil, connectError(fmt.Errorf("connect failed (%v); auto-bootstrap also failed: %w", err, berr))
 	}
-	bootstrappedPath = bootstrapShellPath(bootstrappedPath)
+	bootstrappedPath := bootstrapShellPath(installed.remotePath())
 	args2 := buildSSHConnectArgs(opts.SSHArgs, opts.Host, bootstrappedPath, opts.StateDir)
 	sess, err = dialCommand(ctx, sshBin, args2, opts.HandshakeTimeout)
+	if err == nil {
+		writeBootstrapCache(cacheFile, installed)
+	}
 	return sess, connectError(err)
+}
+
+type commandExitError struct {
+	cause    error
+	exitCode int
+	stderr   string
+}
+
+func (e *commandExitError) Error() string {
+	return fmt.Sprintf("%v (exit %d): %s", e.cause, e.exitCode, e.stderr)
+}
+
+func (e *commandExitError) Unwrap() error { return e.cause }
+
+func canBootstrap(err error, remoteBin string) bool {
+	var rpcErr *protocol.RPCError
+	if errors.As(err, &rpcErr) && rpcErr.Code == protocol.ErrVersionMismatch {
+		return true
+	}
+	var exit *commandExitError
+	if !errors.As(err, &exit) {
+		return false
+	}
+	switch exit.exitCode {
+	case 127, 49, 9009: // POSIX command not found or Windows cmd's 9009 with or without truncation.
+		return true
+	case 1:
+		if strings.Contains(exit.stderr, "CommandNotFoundException") {
+			return true
+		}
+		// cmd /c can exit with 1 rather than ERRORLEVEL 9009. The missing
+		// executable is the quoted first field even in localized diagnostics.
+		stderr := strings.ToLower(exit.stderr)
+		bin := strings.ToLower(strings.Trim(remoteBin, `"'`))
+		return strings.HasPrefix(stderr, "'"+bin+"'") || strings.Contains(stderr, "is not recognized as an internal or external command")
+	}
+	return false
 }
 
 func connectError(err error) error {
@@ -255,14 +312,25 @@ func buildSSHConnectArgs(extra []string, host, remoteBin, stateDir string) []str
 	args = append(args, "--", host)
 	remoteCmd := remoteBin + " connect --stdio"
 	if stateDir != "" {
-		remoteCmd += " --state-dir " + stateDir
+		if strings.IndexFunc(stateDir, func(r rune) bool {
+			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune(`-._:/\`, r))
+		}) < 0 {
+			remoteCmd += " --state-dir " + stateDir
+		} else {
+			// Keep arbitrary path bytes literal across cmd, PowerShell and POSIX shells.
+			remoteCmd += " --state-dir-base64 " + base64.RawURLEncoding.EncodeToString([]byte(stateDir))
+		}
 	}
 	args = append(args, remoteCmd)
 	return args
 }
 
 func dialCommand(ctx context.Context, bin string, args []string, timeout time.Duration) (*ClientSession, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	cmd := exec.Command(bin, args...)
+	cmd.WaitDelay = time.Second
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -277,15 +345,35 @@ func dialCommand(ctx context.Context, bin string, args []string, timeout time.Du
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start %s: %w", bin, err)
 	}
+	stopCancellation := context.AfterFunc(ctx, func() { _ = cmd.Process.Kill() })
+	defer stopCancellation()
 
 	meta, br, err := ReadHandshake(stdout, protocol.DefaultMaxHandshakeNoiseBytes, timeout)
 	if err != nil {
 		_ = stdin.Close()
-		if cmd.Process != nil {
+		var waitErr error
+		if errors.Is(err, io.EOF) {
+			// Preserve the final SSH exit status before deciding whether to bootstrap.
+			wait := make(chan error, 1)
+			go func() { wait <- cmd.Wait() }()
+			select {
+			case waitErr = <-wait:
+			case <-time.After(500 * time.Millisecond):
+				_ = cmd.Process.Kill()
+				waitErr = <-wait
+			}
+		} else {
 			_ = cmd.Process.Kill()
+			waitErr = cmd.Wait()
 		}
-		_ = cmd.Wait()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		stderrMsg := strings.TrimSpace(stderrBuf.String())
+		var exit *exec.ExitError
+		if errors.Is(err, io.EOF) && errors.As(waitErr, &exit) {
+			return nil, &commandExitError{cause: err, exitCode: exit.ExitCode(), stderr: stderrMsg}
+		}
 		if stderrMsg != "" {
 			return nil, fmt.Errorf("%w (stderr: %s)", err, stderrMsg)
 		}
@@ -318,8 +406,16 @@ func dialCommand(ctx context.Context, bin string, args []string, timeout time.Du
 // BootstrapRemoteRWD detects remote OS/arch, uploads a matching single-file rwd binary via sftp
 // to a hash-versioned path, verifies SHA-256 on target, and returns the remote executable path.
 func BootstrapRemoteRWD(ctx context.Context, opts DialOptions) (string, error) {
-	if err := validateSSHHost(opts.Host); err != nil {
+	installed, err := bootstrapRemoteRWD(ctx, opts)
+	if err != nil {
 		return "", err
+	}
+	return installed.remotePath(), nil
+}
+
+func bootstrapRemoteRWD(ctx context.Context, opts DialOptions) (bootstrapTarget, error) {
+	if err := validateSSHHost(opts.Host); err != nil {
+		return bootstrapTarget{}, err
 	}
 	sshBin := opts.SSHBin
 	if sshBin == "" {
@@ -333,38 +429,30 @@ func BootstrapRemoteRWD(ctx context.Context, opts DialOptions) (string, error) {
 	// Probe remote platform cleanly across POSIX shells and Windows cmd/powershell.
 	remoteOS, remoteArch, err := probeRemotePlatform(ctx, sshBin, opts.SSHArgs, opts.Host)
 	if err != nil {
-		return "", fmt.Errorf("probe remote platform: %w", err)
+		return bootstrapTarget{}, fmt.Errorf("probe remote platform: %w", err)
 	}
 
 	localBin, err := resolveLocalRWDBinary(opts, remoteOS, remoteArch)
 	if err != nil {
-		return "", err
+		return bootstrapTarget{}, err
 	}
 	binBytes, err := os.ReadFile(localBin)
 	if err != nil {
-		return "", fmt.Errorf("read local rwd binary %s: %w", localBin, err)
+		return bootstrapTarget{}, fmt.Errorf("read local rwd binary %s: %w", localBin, err)
 	}
 	sum := sha256.Sum256(binBytes)
 	fullHash := hex.EncodeToString(sum[:])
-	shortHash := fullHash[:12]
-
-	var remoteDir, remotePath string
-	if remoteOS == "windows" {
-		remoteDir = ".infini-remote/bin"
-		remotePath = fmt.Sprintf(".infini-remote/bin/rwd-%s.exe", shortHash)
-	} else {
-		remoteDir = ".local/share/infini-remote/bin"
-		remotePath = fmt.Sprintf(".local/share/infini-remote/bin/rwd-%s", shortHash)
-	}
+	installed := bootstrapTarget{OS: remoteOS, Arch: remoteArch, Hash: fullHash}
+	remoteDir, remotePath := installed.remoteDir(), installed.remotePath()
 
 	// Check if already present with matching hash.
 	if remoteHashMatches(ctx, sshBin, opts.SSHArgs, opts.Host, remoteOS, remotePath, fullHash) {
-		return remotePath, nil
+		return installed, nil
 	}
 
 	// Upload via shell-agnostic sftp batch commands (handles both POSIX and Windows OpenSSH servers).
 	if strings.ContainsAny(localBin, "\r\n") {
-		return "", fmt.Errorf("local rwd binary path contains a line break")
+		return bootstrapTarget{}, fmt.Errorf("local rwd binary path contains a line break")
 	}
 	var batch strings.Builder
 	parts := strings.Split(remoteDir, "/")
@@ -388,13 +476,13 @@ func BootstrapRemoteRWD(ctx context.Context, opts DialOptions) (string, error) {
 	sftpCmd := exec.CommandContext(ctx, sftpBin, sftpArgs...)
 	sftpCmd.Stdin = strings.NewReader(batch.String())
 	if out, err := sftpCmd.CombinedOutput(); err != nil {
-		return "", fmt.Errorf("sftp upload failed: %v (%s)", err, strings.TrimSpace(string(out)))
+		return bootstrapTarget{}, fmt.Errorf("sftp upload failed: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
 
 	if !remoteHashMatches(ctx, sshBin, opts.SSHArgs, opts.Host, remoteOS, remotePath, fullHash) {
-		return "", fmt.Errorf("uploaded rwd binary failed remote SHA-256 verification (%s)", fullHash)
+		return bootstrapTarget{}, fmt.Errorf("uploaded rwd binary failed remote SHA-256 verification (%s)", fullHash)
 	}
-	return remotePath, nil
+	return installed, nil
 }
 
 func probeRemotePlatform(ctx context.Context, sshBin string, extra []string, host string) (string, string, error) {

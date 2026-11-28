@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"runtime"
 	"sync"
 	"time"
 
@@ -19,6 +20,7 @@ type Manager struct {
 	stateDir string
 	ipc      platform.LocalIPC
 	mu       sync.Mutex
+	launchMu sync.Mutex
 	images   map[string]cachedImage
 }
 
@@ -26,6 +28,16 @@ type cachedImage struct {
 	data   []byte
 	mime   string
 	sha256 string
+}
+
+type workerStatus struct {
+	Available    bool   `json:"available"`
+	SessionEpoch string `json:"session_epoch"`
+	Reason       string `json:"reason"`
+	Backend      string `json:"backend"`
+	Version      string `json:"rwd_version"`
+	Hash         string `json:"rwd_hash"`
+	Managed      bool   `json:"managed"`
 }
 
 func NewManager(stateDir string, ipc platform.LocalIPC) *Manager {
@@ -49,16 +61,11 @@ func (m *Manager) ProbeCapabilities(ctx context.Context) (observe, input, isolat
 	pctx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
 	defer cancel()
 
-	var status struct {
-		Available    bool   `json:"available"`
-		SessionEpoch string `json:"session_epoch"`
-		Reason       string `json:"reason"`
-		Backend      string `json:"backend"`
-	}
+	var status workerStatus
 	if err := m.callWorker(pctx, ep, "worker.ping", nil, &status); err != nil {
 		unavail := protocol.CapabilityStatus{
 			State:  protocol.CapSessionUnavailable,
-			Reason: "no interactive gui-worker connected. " + workerLaunchStatus(ctx, ep),
+			Reason: "no interactive gui-worker connected; see the GUI worker task check in doctor",
 		}
 		return unavail, unavail, protocol.CapabilityStatus{
 			State:  protocol.CapUnsupported,
@@ -69,15 +76,28 @@ func (m *Manager) ProbeCapabilities(ctx context.Context) (observe, input, isolat
 		st := protocol.CapabilityStatus{State: protocol.CapSessionUnavailable, Reason: status.Reason}
 		return st, st, protocol.CapabilityStatus{State: protocol.CapUnsupported, Reason: "isolated input unsupported"}, status.SessionEpoch
 	}
+	if status.Hash != platform.SelfBinaryHash() || status.Version != protocol.BuildVersion {
+		st := protocol.CapabilityStatus{State: protocol.CapSessionUnavailable, Reason: "gui-worker version differs from rwd serve; gui.observe can refresh a registered worker"}
+		return st, st, protocol.CapabilityStatus{State: protocol.CapUnsupported, Reason: "isolated input unsupported"}, ""
+	}
 	avail := protocol.CapabilityStatus{
 		State:   protocol.CapAvailable,
 		Reason:  fmt.Sprintf("gui-worker connected (%s)", status.Backend),
-		Details: map[string]any{"session_epoch": status.SessionEpoch},
+		Details: map[string]any{"session_epoch": status.SessionEpoch, "rwd_version": status.Version, "rwd_hash": status.Hash},
 	}
 	return avail, avail, protocol.CapabilityStatus{
 		State:  protocol.CapUnsupported,
 		Reason: "isolated virtual desktop input requires dedicated display session (future stage)",
 	}, status.SessionEpoch
+}
+
+// LaunchStatus reports the registered executable independently of the live worker.
+func (m *Manager) LaunchStatus(ctx context.Context) string {
+	endpoint, err := platform.GUIWorkerEndpoint(m.stateDir)
+	if err != nil {
+		return err.Error()
+	}
+	return workerLaunchStatus(ctx, endpoint)
 }
 
 func (m *Manager) Observe(ctx context.Context, params protocol.GUIObserveParams) (*protocol.GUIObserveResult, error) {
@@ -190,11 +210,12 @@ func (m *Manager) GetImage(token string) ([]byte, string, string, bool) {
 }
 
 func (m *Manager) callWorker(ctx context.Context, endpoint, method string, params any, out any) error {
-	dctx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
-	conn, err := m.ipc.Dial(dctx, endpoint)
-	cancel()
-	if err != nil && method == "gui.observe" && ctx.Err() == nil {
-		conn, err = launchAndDialWorker(ctx, m.ipc, endpoint, err)
+	var conn net.Conn
+	var err error
+	if method == "gui.observe" && runtime.GOOS == "windows" {
+		conn, err = m.dialWorkerForObserve(ctx, endpoint)
+	} else {
+		conn, err = m.dialWorker(ctx, endpoint)
 	}
 	if err != nil {
 		return err
@@ -232,6 +253,60 @@ func (m *Manager) callWorker(ctx context.Context, endpoint, method string, param
 		return json.Unmarshal(resp.Result, out)
 	}
 	return nil
+}
+
+func (m *Manager) dialWorker(ctx context.Context, endpoint string) (net.Conn, error) {
+	dctx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
+	defer cancel()
+	return m.ipc.Dial(dctx, endpoint)
+}
+
+func (m *Manager) dialWorkerForObserve(ctx context.Context, endpoint string) (net.Conn, error) {
+	m.launchMu.Lock()
+	defer m.launchMu.Unlock()
+	isCurrent := func(status workerStatus) bool {
+		return status.Hash == platform.SelfBinaryHash() && status.Version == protocol.BuildVersion
+	}
+	status, err := m.pingWorker(ctx, endpoint)
+	if err == nil && isCurrent(status) {
+		return m.dialWorker(ctx, endpoint)
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if err == nil && status.Managed {
+		if err := m.shutdownManagedWorker(ctx, endpoint); err != nil {
+			return nil, err
+		}
+	}
+	conn, launchErr := launchAndDialWorker(ctx, m.ipc, endpoint, m.stateDir, err == nil)
+	if launchErr != nil {
+		return nil, launchErr
+	}
+	status, err = m.pingWorker(ctx, endpoint)
+	if err == nil && isCurrent(status) {
+		return conn, nil
+	}
+	_ = conn.Close()
+	if err != nil {
+		return nil, err
+	}
+	return nil, protocol.NewError(protocol.ErrVersionMismatch, false, protocol.SideEffectNone,
+		"the connected GUI worker belongs to a different rwd build", "Restart a manually launched worker using the same rwd build as serve.", nil)
+}
+
+func (m *Manager) pingWorker(ctx context.Context, endpoint string) (workerStatus, error) {
+	ctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	var status workerStatus
+	err := m.callWorker(ctx, endpoint, "worker.ping", nil, &status)
+	return status, err
+}
+
+func (m *Manager) shutdownManagedWorker(ctx context.Context, endpoint string) error {
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	return m.callWorker(ctx, endpoint, "worker.shutdown", nil, nil)
 }
 
 func wrapWorkerConnError(capName string, err error) error {

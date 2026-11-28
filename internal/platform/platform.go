@@ -12,6 +12,24 @@ import (
 	"github.com/infini-remote/infini-remote/pkg/protocol"
 )
 
+// SelfBinaryHash identifies the running rwd image in handshakes and GUI worker pings.
+var SelfBinaryHash = sync.OnceValue(func() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return protocol.BuildHash
+	}
+	f, err := os.Open(exe)
+	if err != nil {
+		return protocol.BuildHash
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return protocol.BuildHash
+	}
+	return hex.EncodeToString(h.Sum(nil))
+})
+
 // UserIdentity represents the current OS user identity used for IPC isolation.
 type UserIdentity struct {
 	Username string
