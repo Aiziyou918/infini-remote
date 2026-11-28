@@ -1,0 +1,733 @@
+package main
+
+import (
+	"context"
+	"encoding/base64"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/infini-remote/infini-remote/pkg/protocol"
+	"github.com/infini-remote/infini-remote/pkg/transport"
+)
+
+func connectHost(ctx context.Context, cfg globalConfig, host string) (*transport.ClientSession, error) {
+	return transport.Dial(ctx, cfg.dialOptions(host))
+}
+
+func cmdHosts(cfg globalConfig) error {
+	hosts, err := transport.ParseSSHConfigHosts()
+	if err != nil {
+		return err
+	}
+	var lines []string
+	for _, h := range hosts {
+		info := h.Alias
+		if h.HostName != "" {
+			info += " -> " + h.HostName
+		}
+		if h.User != "" {
+			info += " user=" + h.User
+		}
+		if h.Port != "" {
+			info += " port=" + h.Port
+		}
+		if h.ProxyJump != "" {
+			info += " jump=" + h.ProxyJump
+		}
+		lines = append(lines, info)
+	}
+	if len(lines) == 0 {
+		lines = append(lines, "(no hosts found in ~/.ssh/config)")
+	}
+	return outputData(cfg, map[string]any{"hosts": hosts}, strings.Join(lines, "\n"))
+}
+
+func cmdDoctor(cfg globalConfig, args []string) error {
+	if len(args) < 1 {
+		return fmt.Errorf("usage: rw doctor <host>")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	sess, err := connectHost(ctx, cfg, args[0])
+	if err != nil {
+		return err
+	}
+	defer sess.Close()
+
+	var rep protocol.DoctorReport
+	if err := sess.Call(ctx, "system.doctor", nil, &rep); err != nil {
+		return err
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "host=%s rwd=%s (%s/%s) mode=%s user=%s", args[0], rep.Info.RWDVersion, rep.Info.OS, rep.Info.Arch, rep.Info.RunMode, rep.Info.User)
+	for _, c := range rep.Checks {
+		fmt.Fprintf(&b, "\n[%s] %s: %s", c.Status, c.Name, c.Message)
+	}
+	return outputData(cfg, rep, b.String())
+}
+
+func cmdShutdown(cfg globalConfig, args []string) error {
+	if len(args) < 1 {
+		return fmt.Errorf("usage: rw shutdown <host>")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	sess, err := connectHost(ctx, cfg, args[0])
+	if err != nil {
+		return err
+	}
+	defer sess.Close()
+	var out map[string]any
+	if err := sess.Call(ctx, "system.shutdown", nil, &out); err != nil {
+		return err
+	}
+	return outputData(cfg, out, "[OK] shutdown requested for "+args[0])
+}
+
+func cmdWorkspace(cfg globalConfig, args []string) error {
+	if len(args) < 2 {
+		return fmt.Errorf("usage: rw workspace <add|list|remove|reload-env> <host> ...")
+	}
+	action := args[0]
+	host := args[1]
+	rest := args[2:]
+
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+	sess, err := connectHost(ctx, cfg, host)
+	if err != nil {
+		return err
+	}
+	defer sess.Close()
+
+	switch action {
+	case "add":
+		fs := flag.NewFlagSet("workspace add", flag.ContinueOnError)
+		setupScript := fs.String("setup-script", "", "one-time environment setup script (vcvars/conda/venv)")
+		shell := fs.String("shell", "", "shell for setup script")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		pos := fs.Args()
+		if len(pos) < 2 {
+			return fmt.Errorf("usage: rw workspace add <host> [--setup-script ...] <name> <root_path>")
+		}
+		p := protocol.WorkspaceRegisterParams{Name: pos[0], RootPath: pos[1]}
+		if *setupScript != "" {
+			p.EnvConfig = &protocol.WorkspaceEnvConfig{SetupScript: *setupScript, Shell: *shell}
+		}
+		var out protocol.WorkspaceInfo
+		if err := sess.Call(ctx, "workspace.register", p, &out); err != nil {
+			return err
+		}
+		return outputData(cfg, out, fmt.Sprintf("[OK] workspace %s -> %s (env=%d)", out.Name, out.RootPath, out.EnvCount))
+	case "list":
+		var out protocol.WorkspaceListResult
+		if err := sess.Call(ctx, "workspace.list", nil, &out); err != nil {
+			return err
+		}
+		var lines []string
+		for _, w := range out.Workspaces {
+			lines = append(lines, fmt.Sprintf("%s\t%s\tenv=%d", w.Name, w.RootPath, w.EnvCount))
+		}
+		return outputData(cfg, out, strings.Join(lines, "\n"))
+	case "remove":
+		if len(rest) < 1 {
+			return fmt.Errorf("usage: rw workspace remove <host> <name>")
+		}
+		var out map[string]any
+		if err := sess.Call(ctx, "workspace.remove", protocol.WorkspaceRemoveParams{Name: rest[0]}, &out); err != nil {
+			return err
+		}
+		return outputData(cfg, out, "[OK] removed workspace "+rest[0])
+	case "reload-env":
+		if len(rest) < 1 {
+			return fmt.Errorf("usage: rw workspace reload-env <host> <name>")
+		}
+		var out protocol.WorkspaceInfo
+		if err := sess.Call(ctx, "workspace.env_reload", protocol.WorkspaceEnvReloadParams{Name: rest[0]}, &out); err != nil {
+			return err
+		}
+		return outputData(cfg, out, fmt.Sprintf("[OK] reloaded env for %s (env=%d)", out.Name, out.EnvCount))
+	default:
+		return fmt.Errorf("unknown workspace action: %s", action)
+	}
+}
+
+func cmdRead(cfg globalConfig, args []string) error {
+	fs := flag.NewFlagSet("read", flag.ContinueOnError)
+	offset := fs.Int("offset", 1, "start line (1-based)")
+	limit := fs.Int("limit", 200, "max lines")
+	maxBytes := fs.Int("max-bytes", 65536, "max bytes")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	pos := fs.Args()
+	if len(pos) < 3 {
+		return fmt.Errorf("usage: rw read [--offset N --limit N] <host> <workspace> <path>")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	sess, err := connectHost(ctx, cfg, pos[0])
+	if err != nil {
+		return err
+	}
+	defer sess.Close()
+
+	var out protocol.FSReadResult
+	err = sess.Call(ctx, "fs.read", protocol.FSReadParams{
+		Workspace: pos[1],
+		Path:      pos[2],
+		Offset:    *offset,
+		Limit:     *limit,
+		MaxBytes:  *maxBytes,
+	}, &out)
+	if err != nil {
+		return err
+	}
+	compact := fmt.Sprintf("# %s (lines %d-%d/%d sha256=%s enc=%s eol=%s truncated=%v)\n%s",
+		out.Path, out.StartLine, out.EndLine, out.TotalLines, out.SHA256[:12], out.Encoding, out.EOL, out.Truncated, out.Content)
+	return outputData(cfg, out, compact)
+}
+
+func cmdEdit(cfg globalConfig, args []string) error {
+	fs := flag.NewFlagSet("edit", flag.ContinueOnError)
+	expectedHash := fs.String("hash", "", "expected file sha256")
+	oldText := fs.String("old", "", "exact text to match")
+	newText := fs.String("new", "", "replacement text")
+	replaceAll := fs.Bool("replace-all", false, "replace all occurrences")
+	reqID := fs.String("request-id", "", "idempotency request_id")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	pos := fs.Args()
+	if len(pos) < 3 {
+		return fmt.Errorf("usage: rw edit --hash <sha256> --old <text> --new <text> <host> <workspace> <path>")
+	}
+	if *reqID == "" {
+		*reqID = "req-" + uuid.NewString()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	sess, err := connectHost(ctx, cfg, pos[0])
+	if err != nil {
+		return err
+	}
+	defer sess.Close()
+
+	var out protocol.FSEditResult
+	err = sess.Call(ctx, "fs.edit", protocol.FSEditParams{
+		RequestID:    *reqID,
+		Workspace:    pos[1],
+		Path:         pos[2],
+		ExpectedHash: *expectedHash,
+		OldText:      *oldText,
+		NewText:      *newText,
+		ReplaceAll:   *replaceAll,
+	}, &out)
+	if err != nil {
+		return err
+	}
+	return outputData(cfg, out, fmt.Sprintf("[OK] edited %s replacements=%d sha256=%s", out.Path, out.Replacements, out.NewSHA256))
+}
+
+func cmdWrite(cfg globalConfig, args []string) error {
+	fs := flag.NewFlagSet("write", flag.ContinueOnError)
+	content := fs.String("content", "", "content to write")
+	fromFile := fs.String("from-file", "", "read content from local file")
+	expectedHash := fs.String("hash", "", "expected existing sha256")
+	expectAbsent := fs.Bool("expect-absent", false, "fail if file already exists")
+	createParents := fs.Bool("create-parents", false, "create parent directories")
+	reqID := fs.String("request-id", "", "idempotency request_id")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	pos := fs.Args()
+	if len(pos) < 3 {
+		return fmt.Errorf("usage: rw write [--content ... | --from-file ...] <host> <workspace> <path>")
+	}
+	body := *content
+	if *fromFile != "" {
+		b, err := os.ReadFile(*fromFile)
+		if err != nil {
+			return err
+		}
+		body = string(b)
+	}
+	if *reqID == "" {
+		*reqID = "req-" + uuid.NewString()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	sess, err := connectHost(ctx, cfg, pos[0])
+	if err != nil {
+		return err
+	}
+	defer sess.Close()
+
+	var out protocol.FSWriteResult
+	err = sess.Call(ctx, "fs.write", protocol.FSWriteParams{
+		RequestID:     *reqID,
+		Workspace:     pos[1],
+		Path:          pos[2],
+		Content:       body,
+		ExpectedHash:  *expectedHash,
+		ExpectAbsent:  *expectAbsent,
+		CreateParents: *createParents,
+	}, &out)
+	if err != nil {
+		return err
+	}
+	return outputData(cfg, out, fmt.Sprintf("[OK] wrote %s bytes=%d created=%v sha256=%s", out.Path, out.Size, out.Created, out.NewSHA256))
+}
+
+func cmdSearch(cfg globalConfig, args []string) error {
+	fs := flag.NewFlagSet("search", flag.ContinueOnError)
+	subPath := fs.String("path", "", "subpath inside workspace")
+	regex := fs.Bool("regex", false, "treat query as regex")
+	caseSensitive := fs.Bool("case-sensitive", false, "case sensitive search")
+	maxMatches := fs.Int("max-matches", 100, "max matches")
+	maxLineBytes := fs.Int("max-line-bytes", 300, "max bytes per match line")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	pos := fs.Args()
+	if len(pos) < 3 {
+		return fmt.Errorf("usage: rw search [flags] <host> <workspace> <query>")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	sess, err := connectHost(ctx, cfg, pos[0])
+	if err != nil {
+		return err
+	}
+	defer sess.Close()
+
+	var out protocol.FSSearchResult
+	err = sess.Call(ctx, "fs.search", protocol.FSSearchParams{
+		Workspace:     pos[1],
+		Path:          *subPath,
+		Query:         pos[2],
+		Regex:         *regex,
+		CaseSensitive: *caseSensitive,
+		MaxMatches:    *maxMatches,
+		MaxLineBytes:  *maxLineBytes,
+	}, &out)
+	if err != nil {
+		return err
+	}
+	var lines []string
+	for _, m := range out.Matches {
+		suffix := ""
+		if m.Truncated {
+			suffix = " [truncated]"
+		}
+		lines = append(lines, fmt.Sprintf("%s:%d:%d: %s%s", m.Path, m.Line, m.Column, m.Text, suffix))
+	}
+	return outputData(cfg, out, strings.Join(lines, "\n"))
+}
+
+func cmdGlob(cfg globalConfig, args []string) error {
+	if len(args) < 3 {
+		return fmt.Errorf("usage: rw glob <host> <workspace> <pattern>")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	sess, err := connectHost(ctx, cfg, args[0])
+	if err != nil {
+		return err
+	}
+	defer sess.Close()
+
+	var out protocol.FSGlobResult
+	if err := sess.Call(ctx, "fs.glob", protocol.FSGlobParams{Workspace: args[1], Pattern: args[2]}, &out); err != nil {
+		return err
+	}
+	return outputData(cfg, out, strings.Join(out.Paths, "\n"))
+}
+
+func cmdRun(cfg globalConfig, args []string) error {
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	ws := fs.String("workspace", "", "workspace name")
+	cwd := fs.String("cwd", "", "relative or absolute cwd")
+	var env map[string]string
+	fs.Func("env", "override a job environment variable (NAME=VALUE, repeatable)", func(value string) error {
+		name, setting, ok := strings.Cut(value, "=")
+		if !ok || name == "" || strings.ContainsRune(value, 0) {
+			return fmt.Errorf("expected NAME=VALUE")
+		}
+		if env == nil {
+			env = make(map[string]string)
+		}
+		env[name] = setting
+		return nil
+	})
+	usePTY := fs.Bool("pty", false, "allocate PTY")
+	waitMs := fs.Int64("wait-ms", 15000, "wait_timeout_ms (0 for immediate async return)")
+	execTimeoutMs := fs.Int64("exec-timeout-ms", 0, "execution_timeout_ms")
+	reqID := fs.String("request-id", "", "idempotency request_id")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	pos := fs.Args()
+	if len(pos) < 2 {
+		return fmt.Errorf("usage: rw run [flags] <host> <command...>")
+	}
+	host := pos[0]
+	cmdStr := strings.Join(pos[1:], " ")
+	if *reqID == "" {
+		*reqID = "req-" + uuid.NewString()
+	}
+
+	timeout := 30 * time.Second
+	if *waitMs > 0 {
+		timeout = time.Duration(*waitMs)*time.Millisecond + 10*time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	sess, err := connectHost(ctx, cfg, host)
+	if err != nil {
+		return err
+	}
+	defer sess.Close()
+
+	var out protocol.JobStartResult
+	err = sess.Call(ctx, "job.start", protocol.JobStartParams{
+		RequestID:          *reqID,
+		Workspace:          *ws,
+		Command:            cmdStr,
+		Cwd:                *cwd,
+		Env:                env,
+		PTY:                *usePTY,
+		WaitTimeoutMs:      *waitMs,
+		ExecutionTimeoutMs: *execTimeoutMs,
+	}, &out)
+	if err != nil {
+		return err
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "job=%s state=%s", out.Job.JobID, out.Job.State)
+	if out.Job.ExitCode != nil {
+		fmt.Fprintf(&b, " exit=%d", *out.Job.ExitCode)
+	}
+	if out.StdoutTail != "" {
+		fmt.Fprintf(&b, "\n--- stdout ---\n%s", out.StdoutTail)
+	}
+	if out.StderrTail != "" {
+		fmt.Fprintf(&b, "\n--- stderr ---\n%s", out.StderrTail)
+	}
+	if out.PTYTail != "" {
+		fmt.Fprintf(&b, "\n--- pty ---\n%s", out.PTYTail)
+	}
+	return outputData(cfg, out, b.String())
+}
+
+func cmdJob(cfg globalConfig, args []string) error {
+	if len(args) < 2 {
+		return fmt.Errorf("usage: rw job <inspect|list|wait|logs|cancel|input> <host> [args...]")
+	}
+	action := args[0]
+	host := args[1]
+	rest := args[2:]
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	sess, err := connectHost(ctx, cfg, host)
+	if err != nil {
+		return err
+	}
+	defer sess.Close()
+
+	switch action {
+	case "inspect":
+		if len(rest) < 1 {
+			return fmt.Errorf("usage: rw job inspect <host> <job_id>")
+		}
+		var out protocol.JobInfo
+		if err := sess.Call(ctx, "job.inspect", protocol.JobInspectParams{JobID: rest[0]}, &out); err != nil {
+			return err
+		}
+		return outputData(cfg, out, fmt.Sprintf("job=%s state=%s pid=%d stdout=%dB stderr=%dB", out.JobID, out.State, out.PID, out.StdoutSize, out.StderrSize))
+	case "list":
+		var out protocol.JobListResult
+		if err := sess.Call(ctx, "job.list", protocol.JobListParams{Limit: 30}, &out); err != nil {
+			return err
+		}
+		var lines []string
+		for _, j := range out.Jobs {
+			lines = append(lines, fmt.Sprintf("%s\t%s\t%s", j.JobID, j.State, j.Command))
+		}
+		return outputData(cfg, out, strings.Join(lines, "\n"))
+	case "wait":
+		fs := flag.NewFlagSet("job wait", flag.ContinueOnError)
+		waitMs := fs.Int64("wait-ms", 30000, "wait timeout ms")
+		_ = fs.Parse(rest)
+		if fs.NArg() < 1 {
+			return fmt.Errorf("usage: rw job wait <host> [--wait-ms N] <job_id>")
+		}
+		var out protocol.JobStartResult
+		if err := sess.Call(ctx, "job.wait", protocol.JobWaitParams{JobID: fs.Arg(0), WaitTimeoutMs: *waitMs}, &out); err != nil {
+			return err
+		}
+		return outputData(cfg, out, fmt.Sprintf("job=%s state=%s", out.Job.JobID, out.Job.State))
+	case "logs":
+		fs := flag.NewFlagSet("job logs", flag.ContinueOnError)
+		stream := fs.String("stream", "", "stdout|stderr|pty")
+		cursor := fs.Int64("cursor", 0, "byte offset cursor")
+		maxBytes := fs.Int("max-bytes", 65536, "max bytes")
+		_ = fs.Parse(rest)
+		if fs.NArg() < 1 {
+			return fmt.Errorf("usage: rw job logs <host> [--stream stdout --cursor 0] <job_id>")
+		}
+		var out protocol.JobLogsResult
+		if err := sess.Call(ctx, "job.logs", protocol.JobLogsParams{
+			JobID: fs.Arg(0), Stream: *stream, Cursor: *cursor, MaxBytes: *maxBytes,
+		}, &out); err != nil {
+			return err
+		}
+		return outputData(cfg, out, fmt.Sprintf("# %s %s cursor=%d->%d eof=%v state=%s\n%s", out.JobID, out.Stream, out.Cursor, out.NextCursor, out.EOF, out.JobState, out.Data))
+	case "cancel":
+		if len(rest) < 1 {
+			return fmt.Errorf("usage: rw job cancel <host> <job_id>")
+		}
+		var out protocol.JobInfo
+		if err := sess.Call(ctx, "job.cancel", protocol.JobCancelParams{JobID: rest[0]}, &out); err != nil {
+			return err
+		}
+		return outputData(cfg, out, fmt.Sprintf("[OK] cancelled %s state=%s", out.JobID, out.State))
+	case "input":
+		if len(rest) < 2 {
+			return fmt.Errorf("usage: rw job input <host> <job_id> <text>")
+		}
+		var out map[string]any
+		if err := sess.Call(ctx, "job.input", protocol.JobInputParams{JobID: rest[0], Data: rest[1]}, &out); err != nil {
+			return err
+		}
+		return outputData(cfg, out, "[OK] sent input")
+	default:
+		return fmt.Errorf("unknown job action: %s", action)
+	}
+}
+
+func cmdUpload(cfg globalConfig, args []string) error {
+	fs := flag.NewFlagSet("upload", flag.ContinueOnError)
+	resume := fs.Bool("resume", false, "resume partial upload")
+	createParents := fs.Bool("create-parents", true, "create parent dirs")
+	reqID := fs.String("request-id", "", "request_id for resumable staging")
+	_ = fs.Parse(args)
+	pos := fs.Args()
+	if len(pos) < 4 {
+		return fmt.Errorf("usage: rw upload [flags] <host> <workspace> <remote_path> <local_path>")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	sess, err := connectHost(ctx, cfg, pos[0])
+	if err != nil {
+		return err
+	}
+	defer sess.Close()
+	ack, err := transport.UploadFile(ctx, sess, pos[1], pos[2], pos[3], *reqID, *resume, *createParents)
+	if err != nil {
+		return err
+	}
+	return outputData(cfg, ack, fmt.Sprintf("[OK] uploaded %s -> %s:%s (%dB sha256=%s)", pos[3], pos[0], pos[2], ack.Size, ack.SHA256))
+}
+
+func cmdDownload(cfg globalConfig, args []string) error {
+	fs := flag.NewFlagSet("download", flag.ContinueOnError)
+	resume := fs.Bool("resume", false, "resume partial download")
+	_ = fs.Parse(args)
+	pos := fs.Args()
+	if len(pos) < 4 {
+		return fmt.Errorf("usage: rw download [--resume] <host> <workspace> <remote_path> <local_path>")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	sess, err := connectHost(ctx, cfg, pos[0])
+	if err != nil {
+		return err
+	}
+	defer sess.Close()
+	res, err := transport.DownloadFile(ctx, sess, pos[1], pos[2], pos[3], *resume)
+	if err != nil {
+		return err
+	}
+	return outputData(cfg, res, fmt.Sprintf("[OK] downloaded %s:%s -> %s (%dB sha256=%s)", pos[0], pos[2], pos[3], res.Size, res.SHA256))
+}
+
+func cmdArtifact(cfg globalConfig, args []string) error {
+	if len(args) < 2 {
+		return fmt.Errorf("usage: rw artifact <register|list|get> <host> ...")
+	}
+	action, host, rest := args[0], args[1], args[2:]
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	sess, err := connectHost(ctx, cfg, host)
+	if err != nil {
+		return err
+	}
+	defer sess.Close()
+
+	switch action {
+	case "register":
+		if len(rest) < 2 {
+			return fmt.Errorf("usage: rw artifact register <host> <workspace> <rel_path> [job_id]")
+		}
+		jobID := ""
+		if len(rest) >= 3 {
+			jobID = rest[2]
+		}
+		var out protocol.ArtifactInfo
+		if err := sess.Call(ctx, "artifact.register", protocol.ArtifactRegisterParams{Workspace: rest[0], Path: rest[1], JobID: jobID}, &out); err != nil {
+			return err
+		}
+		return outputData(cfg, out, fmt.Sprintf("[OK] artifact=%s size=%d sha256=%s", out.ArtifactID, out.Size, out.SHA256))
+	case "list":
+		var out protocol.ArtifactListResult
+		if err := sess.Call(ctx, "artifact.list", protocol.ArtifactListParams{}, &out); err != nil {
+			return err
+		}
+		var lines []string
+		for _, a := range out.Artifacts {
+			lines = append(lines, fmt.Sprintf("%s\t%s\t%dB\t%s", a.ArtifactID, a.Path, a.Size, a.SHA256[:12]))
+		}
+		return outputData(cfg, out, strings.Join(lines, "\n"))
+	case "get":
+		if len(rest) < 2 {
+			return fmt.Errorf("usage: rw artifact get <host> <artifact_id> <local_path>")
+		}
+		res, err := transport.DownloadArtifact(ctx, sess, rest[0], rest[1], true)
+		if err != nil {
+			return err
+		}
+		return outputData(cfg, res, fmt.Sprintf("[OK] verified artifact %s -> %s (%dB sha256=%s)", rest[0], rest[1], res.Size, res.SHA256))
+	default:
+		return fmt.Errorf("unknown artifact action: %s", action)
+	}
+}
+
+func cmdForward(cfg globalConfig, args []string) error {
+	if len(args) < 3 {
+		return fmt.Errorf("usage: rw forward <host> <local_addr> <remote_addr>")
+	}
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	sess, err := connectHost(ctx, cfg, args[0])
+	if err != nil {
+		return err
+	}
+	defer sess.Close()
+	pf, err := transport.StartPortForward(ctx, sess, args[1], args[2])
+	if err != nil {
+		return err
+	}
+	defer pf.Close()
+	fmt.Printf("[OK] forwarding %s -> %s (%s); press Ctrl+C to stop\n", pf.ListenAddr, args[0], pf.RemoteAddr)
+	<-ctx.Done()
+	return nil
+}
+
+func cmdGUI(cfg globalConfig, args []string) error {
+	if len(args) < 2 {
+		return fmt.Errorf("usage: rw gui <status|observe|act|wait|lease-acquire|lease-release> <host> ...")
+	}
+	action, host, rest := args[0], args[1], args[2:]
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	sess, err := connectHost(ctx, cfg, host)
+	if err != nil {
+		return err
+	}
+	defer sess.Close()
+
+	switch action {
+	case "status":
+		var out protocol.GUILeaseStatus
+		if err := sess.Call(ctx, "gui.status", nil, &out); err != nil {
+			return err
+		}
+		return outputData(cfg, out, fmt.Sprintf("epoch=%s lease=%v human_yielded=%v", out.SessionEpoch, out.Active, out.HumanYielded))
+	case "observe":
+		fs := flag.NewFlagSet("gui observe", flag.ContinueOnError)
+		win := fs.String("window", "", "window title substring")
+		ctrls := fs.Bool("controls", true, "include interactive controls")
+		outFile := fs.String("out", "", "save screenshot to local file")
+		_ = fs.Parse(rest)
+		var out protocol.GUIObserveResult
+		if err := sess.Call(ctx, "gui.observe", protocol.GUIObserveParams{
+			WindowTitle:     *win,
+			IncludeControls: *ctrls,
+		}, &out); err != nil {
+			return err
+		}
+		if *outFile != "" && out.ImageToken != "" {
+			imgBytes, _, derr := transport.DownloadGUIImage(sess, out.ImageToken)
+			if derr != nil {
+				return derr
+			}
+			if werr := os.WriteFile(*outFile, imgBytes, 0644); werr != nil {
+				return werr
+			}
+		} else if *outFile != "" && out.ImageBase64 != "" {
+			if b, derr := base64.StdEncoding.DecodeString(out.ImageBase64); derr == nil {
+				_ = os.WriteFile(*outFile, b, 0644)
+			}
+		}
+		return outputData(cfg, out, fmt.Sprintf("snapshot=%s epoch=%s %dx%d controls=%d", out.SnapshotID, out.SessionEpoch, out.ImageWidth, out.ImageHeight, len(out.Controls)))
+	case "act":
+		fs := flag.NewFlagSet("gui act", flag.ContinueOnError)
+		snap := fs.String("snapshot", "", "snapshot_id")
+		epoch := fs.String("epoch", "", "session_epoch")
+		act := fs.String("action", "click", "action name")
+		ctrl := fs.String("control", "", "control ref")
+		x := fs.Int("x", -1, "image x")
+		y := fs.Int("y", -1, "image y")
+		text := fs.String("text", "", "text to type/set")
+		keys := fs.String("keys", "", "key name")
+		reqID := fs.String("request-id", "", "idempotency request_id")
+		_ = fs.Parse(rest)
+		if *reqID == "" {
+			*reqID = "req-" + uuid.NewString()
+		}
+		p := protocol.GUIActParams{
+			RequestID:    *reqID,
+			SnapshotID:   *snap,
+			SessionEpoch: *epoch,
+			Action:       *act,
+			ControlRef:   *ctrl,
+			Text:         *text,
+			Keys:         *keys,
+		}
+		if *x >= 0 && *y >= 0 {
+			xv, yv := *x, *y
+			p.X = &xv
+			p.Y = &yv
+		}
+		var out protocol.GUIActResult
+		if err := sess.Call(ctx, "gui.act", p, &out); err != nil {
+			return err
+		}
+		return outputData(cfg, out, fmt.Sprintf("[OK] delivered=%v mechanism=%s real_input=%v", out.Delivered, out.Mechanism, out.UsedRealInput))
+	case "lease-acquire":
+		var out protocol.GUILeaseStatus
+		if err := sess.Call(ctx, "gui.lease_acquire", protocol.GUILeaseParams{DurationMs: 30000}, &out); err != nil {
+			return err
+		}
+		return outputData(cfg, out, fmt.Sprintf("[OK] lease active=%v epoch=%s", out.Active, out.SessionEpoch))
+	case "lease-release":
+		var out protocol.GUILeaseStatus
+		if err := sess.Call(ctx, "gui.lease_release", nil, &out); err != nil {
+			return err
+		}
+		return outputData(cfg, out, fmt.Sprintf("[OK] lease released active=%v", out.Active))
+	default:
+		return fmt.Errorf("unknown gui action: %s", action)
+	}
+}

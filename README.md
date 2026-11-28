@@ -23,6 +23,10 @@ Infini Remote 是给 AI 用的 SSH Remote。工作电脑上的 AI 在一个线�
 | P1 · 日常开发工作区 | 提供与 agent 原生工具一致的 `read/edit/write/search`，以及 `run/job`、双向文件传输、端口转发和工作区环境配置。提供简洁 CLI、结构化 JSON 和支持多主机的 MCP 入口。 | 同一 MCP 会话能同时操作两台目标机。目标机缺少 ripgrep 也能搜索；大文件、超长行和长日志可以分段读取；失败的补丁带有修正所需的上下文；编辑保留原文件的换行和编码。 |
 | 后续 · 编辑器与桌面 | 本地路径接入，按需启动 GUI worker，提供截图与控件快照、按目标执行动作、条件等待和共享桌面租约。 | 编辑器保存能发现远端冲突。桌面会话关闭后仍能查询后台任务，过期画面上的动作会被拒绝。有人在场时，真实键鼠输入能让 AI 立即暂停。 |
 
-当前仓库是设计基线。第一个实现切片从 `pkg/protocol` 开始，用一条 `rw → SSH → rwd connect --stdio → rwd serve` 调用验证握手、身份和能力报告。[P0 契约与验收](docs/p0.md)
+仓库包含 `rw` 和 `rwd` 的首版实现。运行 `go build ./cmd/...` 检查构建，运行 `go test ./...` 执行测试。当前实现的问题和实测结果见[首版实现评估](docs/implementation-review.md)。[P0 契约与验收](docs/p0.md)
+
+`rw upload` 和 `rw download` 都使用 `<host> <workspace> <remote_path> <local_path>`。`rw run` 用 `--cwd` 指定单次任务的工作目录，用可重复的 `--env NAME=VALUE` 覆盖环境变量。
+
+在 Windows 目标机上，以 SSH 使用的同一账户执行 `rwd gui-worker --install`，可注册按需启动的交互式计划任务。该用户已登录且桌面可用时，`rw gui observe <host> --out <local_path>` 会在需要时启动 worker。使用自定义状态目录时，注册和连接都要指定同一个 `--state-dir`。`rwd gui-worker --uninstall` 移除注册。
 
 Linux → Windows 的桌面工具调用流程、截图坐标约定和首轮实机验收见[桌面控制可行性评估](docs/desktop-feasibility.md)。

@@ -1,0 +1,1473 @@
+package core
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/infini-remote/infini-remote/internal/gui"
+	"github.com/infini-remote/infini-remote/internal/platform"
+	"github.com/infini-remote/infini-remote/internal/workspace"
+	"github.com/infini-remote/infini-remote/pkg/protocol"
+	"github.com/infini-remote/infini-remote/pkg/transport"
+)
+
+// Server is the user-level `rwd serve` runtime managing workspaces, SQLite ledger, job supervision, transfers, and GUI routing.
+type Server struct {
+	StateDir  string
+	SelfBin   string // path to rwd binary used to spawn job-shim (defaults to os.Executable())
+	StartedAt time.Time
+
+	ipc       platform.LocalIPC
+	committer platform.FileCommitter
+	wsMgr     *workspace.Manager
+	ledger    *Ledger
+	guiMgr    *gui.Manager
+
+	transferMu sync.Mutex
+	uploads    map[string]*uploadSession
+	downloads  map[string]*downloadSession
+
+	// Optional hook for fault-injection tests (e.g. crash between side effect and ledger commit).
+	OnBeforeJobLedgerFinish func(jobID string) error
+
+	shutdownCancel context.CancelFunc
+}
+
+type uploadSession struct {
+	Token         string
+	Workspace     string
+	WorkspaceRoot string
+	RelPath       string
+	TempPath      string
+	ExpectedSize  int64
+	ExpectedHash  string
+	CreateParents bool
+}
+
+type downloadSession struct {
+	Token         string
+	WorkspaceRoot string
+	RelPath       string
+	Size          int64
+	SHA256        string
+}
+
+func NewServer(stateDir string) (*Server, error) {
+	stateDir, err := platform.ResolveStateDir(stateDir)
+	if err != nil {
+		return nil, err
+	}
+	ledger, err := OpenLedger(stateDir)
+	if err != nil {
+		return nil, err
+	}
+	exe, _ := os.Executable()
+	ipc := platform.NewLocalIPC()
+	committer := platform.NewFileCommitter()
+
+	s := &Server{
+		StateDir:  stateDir,
+		SelfBin:   exe,
+		StartedAt: time.Now().UTC(),
+		ipc:       ipc,
+		committer: committer,
+		wsMgr:     workspace.NewManager(committer),
+		ledger:    ledger,
+		guiMgr:    gui.NewManager(stateDir, ipc),
+		uploads:   make(map[string]*uploadSession),
+		downloads: make(map[string]*downloadSession),
+	}
+	return s, nil
+}
+
+func (s *Server) Close() error {
+	if s.ledger != nil {
+		return s.ledger.Close()
+	}
+	return nil
+}
+
+// RecoverOnStartup reconciles in-progress jobs and pending idempotency ledger records after a daemon restart.
+func (s *Server) RecoverOnStartup(ctx context.Context) error {
+	activeJobs, err := s.ledger.ListActiveJobs()
+	if err != nil {
+		return err
+	}
+	for _, job := range activeJobs {
+		_, _ = s.reconcileJob(ctx, &job)
+	}
+
+	pendingReqs, err := s.ledger.ListPendingRequests()
+	if err != nil {
+		return err
+	}
+	for _, req := range pendingReqs {
+		if req.JobID != "" {
+			if j, jerr := s.ledger.GetJob(req.JobID); jerr == nil && j != nil {
+				updated, _ := s.reconcileJob(ctx, j)
+				if updated != nil {
+					res := protocol.JobStartResult{Job: updated.Info}
+					_ = s.ledger.FinishRequest(req.RequestID, nil, "applied", res, nil, updated.Info.JobID)
+					continue
+				}
+			}
+		}
+		_ = s.ledger.MarkRequestUnknown(req.RequestID, "rwd serve restarted before operation outcome was finalized; inspect target state before retrying")
+	}
+	return nil
+}
+
+// Serve listens on the user-private LocalIPC endpoint, emits handshake + serves yamux on each accepted connection.
+func (s *Server) Serve(ctx context.Context) error {
+	if err := s.RecoverOnStartup(ctx); err != nil {
+		return err
+	}
+	ep, err := platform.ServeEndpoint(s.StateDir)
+	if err != nil {
+		return err
+	}
+	ln, err := s.ipc.Listen(ep)
+	if err != nil {
+		return err
+	}
+	defer ln.Close()
+
+	sctx, cancel := context.WithCancel(ctx)
+	s.shutdownCancel = cancel
+	defer cancel()
+
+	go func() {
+		<-sctx.Done()
+		_ = ln.Close()
+	}()
+
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			if sctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		go s.serveConnection(sctx, conn)
+	}
+}
+
+func (s *Server) serveConnection(ctx context.Context, conn net.Conn) {
+	defer conn.Close()
+	meta := s.handshakeMeta(ctx)
+	if err := transport.WriteHandshake(conn, meta); err != nil {
+		return
+	}
+	_ = transport.ServeYamux(ctx, conn, s.handleRPC, s.handleDataStream)
+}
+
+func (s *Server) handshakeMeta(ctx context.Context) protocol.HandshakeMeta {
+	doc := BuildDoctorReport(ctx, s.StateDir, s.StartedAt)
+	_, _, _, epoch := s.guiMgr.ProbeCapabilities(ctx)
+	return protocol.HandshakeMeta{
+		ProtocolVersion: protocol.ProtocolVersion,
+		RWDVersion:      doc.Info.RWDVersion,
+		RWDHash:         doc.Info.RWDHash,
+		OS:              doc.Info.OS,
+		Arch:            doc.Info.Arch,
+		User:            doc.Info.User,
+		UserID:          doc.Info.UserID,
+		RunMode:         doc.Info.RunMode,
+		SessionID:       doc.Info.SessionID,
+		GUISessionEpoch: epoch,
+		Capabilities:    doc.Info.Capabilities,
+	}
+}
+
+// ---- RPC Router ----
+
+func (s *Server) handleRPC(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+	switch method {
+	case "system.ping":
+		return map[string]any{"pong": true, "time": time.Now().UTC()}, nil
+	case "system.info":
+		return BuildDoctorReport(ctx, s.StateDir, s.StartedAt).Info, nil
+	case "system.capabilities":
+		return BuildDoctorReport(ctx, s.StateDir, s.StartedAt).Info.Capabilities, nil
+	case "system.doctor":
+		return BuildDoctorReport(ctx, s.StateDir, s.StartedAt), nil
+	case "system.shutdown":
+		if s.shutdownCancel != nil {
+			go func() {
+				time.Sleep(50 * time.Millisecond)
+				s.shutdownCancel()
+			}()
+		}
+		return map[string]any{"shutting_down": true}, nil
+
+	// Workspaces
+	case "workspace.register":
+		var p protocol.WorkspaceRegisterParams
+		if err := decodeParams(raw, &p); err != nil {
+			return nil, err
+		}
+		return s.rpcWorkspaceRegister(ctx, p)
+	case "workspace.list":
+		list, err := s.ledger.ListWorkspaces()
+		if err != nil {
+			return nil, err
+		}
+		out := make([]protocol.WorkspaceInfo, 0, len(list))
+		for _, w := range list {
+			out = append(out, w.Info)
+		}
+		return protocol.WorkspaceListResult{Workspaces: out}, nil
+	case "workspace.remove":
+		var p protocol.WorkspaceRemoveParams
+		if err := decodeParams(raw, &p); err != nil {
+			return nil, err
+		}
+		if err := s.ledger.RemoveWorkspace(p.Name); err != nil {
+			return nil, err
+		}
+		return map[string]any{"removed": p.Name}, nil
+	case "workspace.env_reload":
+		var p protocol.WorkspaceEnvReloadParams
+		if err := decodeParams(raw, &p); err != nil {
+			return nil, err
+		}
+		return s.rpcWorkspaceEnvReload(ctx, p.Name)
+
+	// Filesystem (R3)
+	case "fs.read":
+		var p protocol.FSReadParams
+		if err := decodeParams(raw, &p); err != nil {
+			return nil, err
+		}
+		ws, err := s.requireWorkspace(p.Workspace)
+		if err != nil {
+			return nil, err
+		}
+		return s.wsMgr.Read(ws.Info.RootPath, p)
+	case "fs.edit":
+		var p protocol.FSEditParams
+		if err := decodeParams(raw, &p); err != nil {
+			return nil, err
+		}
+		return s.rpcFSEdit(ctx, p)
+	case "fs.write":
+		var p protocol.FSWriteParams
+		if err := decodeParams(raw, &p); err != nil {
+			return nil, err
+		}
+		return s.rpcFSWrite(ctx, p)
+	case "fs.search":
+		var p protocol.FSSearchParams
+		if err := decodeParams(raw, &p); err != nil {
+			return nil, err
+		}
+		ws, err := s.requireWorkspace(p.Workspace)
+		if err != nil {
+			return nil, err
+		}
+		return s.wsMgr.Search(ctx, ws.Info.RootPath, p)
+	case "fs.glob":
+		var p protocol.FSGlobParams
+		if err := decodeParams(raw, &p); err != nil {
+			return nil, err
+		}
+		ws, err := s.requireWorkspace(p.Workspace)
+		if err != nil {
+			return nil, err
+		}
+		return s.wsMgr.Glob(ws.Info.RootPath, p)
+	case "fs.stat":
+		var p protocol.FSStatParams
+		if err := decodeParams(raw, &p); err != nil {
+			return nil, err
+		}
+		ws, err := s.requireWorkspace(p.Workspace)
+		if err != nil {
+			return nil, err
+		}
+		return s.wsMgr.Stat(ws.Info.RootPath, p)
+
+	// Jobs (R4)
+	case "job.start":
+		var p protocol.JobStartParams
+		if err := decodeParams(raw, &p); err != nil {
+			return nil, err
+		}
+		return s.rpcJobStart(ctx, p)
+	case "job.inspect":
+		var p protocol.JobInspectParams
+		if err := decodeParams(raw, &p); err != nil {
+			return nil, err
+		}
+		return s.rpcJobInspect(ctx, p.JobID)
+	case "job.list":
+		var p protocol.JobListParams
+		if len(raw) > 0 {
+			_ = json.Unmarshal(raw, &p)
+		}
+		return s.rpcJobList(ctx, p)
+	case "job.wait":
+		var p protocol.JobWaitParams
+		if err := decodeParams(raw, &p); err != nil {
+			return nil, err
+		}
+		return s.rpcJobWait(ctx, p)
+	case "job.logs":
+		var p protocol.JobLogsParams
+		if err := decodeParams(raw, &p); err != nil {
+			return nil, err
+		}
+		return s.rpcJobLogs(ctx, p)
+	case "job.cancel":
+		var p protocol.JobCancelParams
+		if err := decodeParams(raw, &p); err != nil {
+			return nil, err
+		}
+		return s.rpcJobCancel(ctx, p.JobID)
+	case "job.input":
+		var p protocol.JobInputParams
+		if err := decodeParams(raw, &p); err != nil {
+			return nil, err
+		}
+		return s.rpcJobInput(ctx, p)
+
+	// Transfer & Artifacts (R5)
+	case "transfer.upload_init":
+		var p protocol.TransferInitParams
+		if err := decodeParams(raw, &p); err != nil {
+			return nil, err
+		}
+		return s.rpcUploadInit(p)
+	case "transfer.download_init":
+		var p protocol.TransferInitParams
+		if err := decodeParams(raw, &p); err != nil {
+			return nil, err
+		}
+		return s.rpcDownloadInit(p)
+	case "artifact.register":
+		var p protocol.ArtifactRegisterParams
+		if err := decodeParams(raw, &p); err != nil {
+			return nil, err
+		}
+		return s.rpcArtifactRegister(p)
+	case "artifact.list":
+		var p protocol.ArtifactListParams
+		if len(raw) > 0 {
+			_ = json.Unmarshal(raw, &p)
+		}
+		list, err := s.ledger.ListArtifacts(p.Workspace, p.JobID)
+		if err != nil {
+			return nil, err
+		}
+		return protocol.ArtifactListResult{Artifacts: list}, nil
+	case "artifact.download_init":
+		var p protocol.ArtifactDownloadParams
+		if err := decodeParams(raw, &p); err != nil {
+			return nil, err
+		}
+		return s.rpcArtifactDownloadInit(p)
+
+	// GUI (R8)
+	case "gui.status":
+		return s.guiMgr.Status(ctx)
+	case "gui.observe":
+		var p protocol.GUIObserveParams
+		if len(raw) > 0 {
+			_ = json.Unmarshal(raw, &p)
+		}
+		return s.guiMgr.Observe(ctx, p)
+	case "gui.act":
+		var p protocol.GUIActParams
+		if err := decodeParams(raw, &p); err != nil {
+			return nil, err
+		}
+		return s.rpcGUIAct(ctx, p)
+	case "gui.wait":
+		var p protocol.GUIWaitParams
+		if err := decodeParams(raw, &p); err != nil {
+			return nil, err
+		}
+		return s.guiMgr.Wait(ctx, p)
+	case "gui.lease_acquire":
+		var p protocol.GUILeaseParams
+		if len(raw) > 0 {
+			_ = json.Unmarshal(raw, &p)
+		}
+		return s.guiMgr.AcquireLease(ctx, p)
+	case "gui.lease_release":
+		return s.guiMgr.ReleaseLease(ctx)
+
+	default:
+		return nil, protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, "unknown RPC method: "+method, "", nil)
+	}
+}
+
+func decodeParams(raw json.RawMessage, out any) error {
+	if len(raw) == 0 {
+		return protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, "missing params", "", nil)
+	}
+	if err := json.Unmarshal(raw, out); err != nil {
+		return protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, "invalid params: "+err.Error(), "", nil)
+	}
+	return nil
+}
+
+// ---- Workspace RPCs ----
+
+func (s *Server) rpcWorkspaceRegister(ctx context.Context, p protocol.WorkspaceRegisterParams) (*protocol.WorkspaceInfo, error) {
+	if strings.TrimSpace(p.Name) == "" || strings.TrimSpace(p.RootPath) == "" {
+		return nil, protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, "workspace name and root_path are required", "", nil)
+	}
+	absRoot, err := filepath.Abs(p.RootPath)
+	if err != nil {
+		return nil, err
+	}
+	st, err := os.Stat(absRoot)
+	if err != nil || !st.IsDir() {
+		return nil, protocol.NewError(protocol.ErrNotFound, false, protocol.SideEffectNone, fmt.Sprintf("workspace root directory not found: %s", absRoot), "", nil)
+	}
+	var snap map[string]string
+	if p.EnvConfig != nil {
+		snap, err = CaptureWorkspaceEnv(ctx, absRoot, p.EnvConfig)
+		if err != nil {
+			return nil, protocol.NewError(protocol.ErrInternal, false, protocol.SideEffectNone, err.Error(), "Check workspace env_config setup_script.", nil)
+		}
+	}
+	sw, err := s.ledger.SaveWorkspace(p.Name, absRoot, p.EnvConfig, snap)
+	if err != nil {
+		return nil, err
+	}
+	return &sw.Info, nil
+}
+
+func (s *Server) rpcWorkspaceEnvReload(ctx context.Context, name string) (*protocol.WorkspaceInfo, error) {
+	sw, err := s.requireWorkspace(name)
+	if err != nil {
+		return nil, err
+	}
+	snap, err := CaptureWorkspaceEnv(ctx, sw.Info.RootPath, sw.Info.EnvConfig)
+	if err != nil {
+		return nil, protocol.NewError(protocol.ErrInternal, false, protocol.SideEffectNone, err.Error(), "", nil)
+	}
+	updated, err := s.ledger.SaveWorkspace(sw.Info.Name, sw.Info.RootPath, sw.Info.EnvConfig, snap)
+	if err != nil {
+		return nil, err
+	}
+	return &updated.Info, nil
+}
+
+func (s *Server) requireWorkspace(name string) (*StoredWorkspace, error) {
+	if name == "" {
+		return nil, protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, "workspace is required", "Register a workspace with workspace.register first.", nil)
+	}
+	sw, err := s.ledger.GetWorkspace(name)
+	if err != nil {
+		return nil, err
+	}
+	if sw == nil {
+		return nil, protocol.NewError(protocol.ErrNotFound, false, protocol.SideEffectNone, fmt.Sprintf("workspace %q is not registered", name), "Register the workspace root via workspace.register.", nil)
+	}
+	return sw, nil
+}
+
+// ---- Idempotent FS RPCs ----
+
+func (s *Server) rpcFSEdit(ctx context.Context, p protocol.FSEditParams) (*protocol.FSEditResult, error) {
+	ws, err := s.requireWorkspace(p.Workspace)
+	if err != nil {
+		return nil, err
+	}
+	if p.RequestID == "" {
+		return s.wsMgr.Edit(ws.Info.RootPath, p)
+	}
+	paramsHash, _ := CanonicalParamsHash("fs.edit", map[string]any{
+		"workspace": p.Workspace, "path": p.Path, "expected_hash": p.ExpectedHash,
+		"old_text": p.OldText, "new_text": p.NewText, "replace_all": p.ReplaceAll,
+	})
+	entry, existing, replayed, err := s.ledger.AcquireRequest(ctx, p.RequestID, "fs.edit", paramsHash)
+	if err != nil {
+		return nil, err
+	}
+	if replayed {
+		var out protocol.FSEditResult
+		if err := replayRecord(existing, &out); err != nil {
+			return nil, err
+		}
+		return &out, nil
+	}
+	res, err := s.wsMgr.Edit(ws.Info.RootPath, p)
+	if err != nil {
+		var re *protocol.RPCError
+		if !errors.As(err, &re) {
+			re = protocol.NewError(protocol.ErrInternal, false, protocol.SideEffectUnknown, err.Error(), "", nil)
+		}
+		_ = s.ledger.FinishRequest(p.RequestID, entry, "failed", nil, re, "")
+		return nil, re
+	}
+	_ = s.ledger.FinishRequest(p.RequestID, entry, "applied", res, nil, "")
+	return res, nil
+}
+
+func (s *Server) rpcFSWrite(ctx context.Context, p protocol.FSWriteParams) (*protocol.FSWriteResult, error) {
+	ws, err := s.requireWorkspace(p.Workspace)
+	if err != nil {
+		return nil, err
+	}
+	if p.RequestID == "" {
+		return s.wsMgr.Write(ws.Info.RootPath, p)
+	}
+	paramsHash, _ := CanonicalParamsHash("fs.write", map[string]any{
+		"workspace": p.Workspace, "path": p.Path, "content_sha256": platform.SHA256Hex([]byte(p.Content)),
+		"expected_hash": p.ExpectedHash, "expect_absent": p.ExpectAbsent, "create_parents": p.CreateParents,
+	})
+	entry, existing, replayed, err := s.ledger.AcquireRequest(ctx, p.RequestID, "fs.write", paramsHash)
+	if err != nil {
+		return nil, err
+	}
+	if replayed {
+		var out protocol.FSWriteResult
+		if err := replayRecord(existing, &out); err != nil {
+			return nil, err
+		}
+		return &out, nil
+	}
+	res, err := s.wsMgr.Write(ws.Info.RootPath, p)
+	if err != nil {
+		var re *protocol.RPCError
+		if !errors.As(err, &re) {
+			re = protocol.NewError(protocol.ErrInternal, false, protocol.SideEffectUnknown, err.Error(), "", nil)
+		}
+		_ = s.ledger.FinishRequest(p.RequestID, entry, "failed", nil, re, "")
+		return nil, re
+	}
+	_ = s.ledger.FinishRequest(p.RequestID, entry, "applied", res, nil, "")
+	return res, nil
+}
+
+// ---- Job RPCs ----
+
+func (s *Server) rpcJobStart(ctx context.Context, p protocol.JobStartParams) (*protocol.JobStartResult, error) {
+	if p.Command == "" && len(p.Argv) == 0 {
+		return nil, protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, "either command or argv is required", "", nil)
+	}
+	if p.RequestID == "" {
+		p.RequestID = "req-" + uuid.NewString()
+	}
+
+	var ws *StoredWorkspace
+	var err error
+	cwd := p.Cwd
+	if p.Workspace != "" {
+		ws, err = s.requireWorkspace(p.Workspace)
+		if err != nil {
+			return nil, err
+		}
+		if cwd == "" || cwd == "." {
+			cwd = ws.Info.RootPath
+		} else {
+			rel, verr := platform.ValidateRelPath(cwd)
+			if verr != nil {
+				return nil, protocol.NewError(protocol.ErrOutsideWorkspace, false, protocol.SideEffectNone, "job cwd escapes workspace: "+verr.Error(), "", nil)
+			}
+			cwd = filepath.Join(ws.Info.RootPath, filepath.FromSlash(rel))
+		}
+	} else if cwd == "" {
+		cwd, _ = os.Getwd()
+	}
+
+	if p.PTY {
+		hostSvc := platform.ProbeHostService()
+		if hostSvc.PTY.State != protocol.CapAvailable {
+			return nil, protocol.CapabilityUnavailableError("pty", hostSvc.PTY)
+		}
+	}
+
+	// Normalize logical job parameters (excluding transient wait_timeout_ms) for idempotency check.
+	paramsHash, _ := CanonicalParamsHash("job.start", map[string]any{
+		"workspace":            p.Workspace,
+		"command":              p.Command,
+		"argv":                 p.Argv,
+		"cwd":                  cwd,
+		"env":                  p.Env,
+		"pty":                  p.PTY,
+		"execution_timeout_ms": p.ExecutionTimeoutMs,
+	})
+
+	entry, existing, replayed, err := s.ledger.AcquireRequest(ctx, p.RequestID, "job.start", paramsHash)
+	if err != nil {
+		return nil, err
+	}
+	if replayed {
+		if existing.JobID != "" {
+			if j, jerr := s.rpcJobInspect(ctx, existing.JobID); jerr == nil {
+				return &protocol.JobStartResult{Job: *j, Deduplicated: true}, nil
+			}
+		}
+		var out protocol.JobStartResult
+		if err := replayRecord(existing, &out); err != nil {
+			return nil, err
+		}
+		out.Deduplicated = true
+		return &out, nil
+	}
+
+	// Persist intent & allocate stable job_id BEFORE spawning shim.
+	jobID := "job-" + uuid.NewString()[:12]
+	jobToken := uuid.NewString()
+	jobDir := filepath.Join(s.StateDir, "jobs", jobID)
+	if err := os.MkdirAll(jobDir, 0700); err != nil {
+		re := protocol.NewError(protocol.ErrInternal, false, protocol.SideEffectNone, err.Error(), "", nil)
+		_ = s.ledger.FinishRequest(p.RequestID, entry, "failed", nil, re, "")
+		return nil, re
+	}
+	ctrlEP, err := platform.JobControlEndpoint(s.StateDir, jobID)
+	if err != nil {
+		re := protocol.NewError(protocol.ErrInternal, false, protocol.SideEffectNone, err.Error(), "", nil)
+		_ = s.ledger.FinishRequest(p.RequestID, entry, "failed", nil, re, "")
+		return nil, re
+	}
+
+	var wsEnv map[string]string
+	if ws != nil {
+		wsEnv = ws.EnvSnapshot
+	}
+	spec := JobSpec{
+		JobID:              jobID,
+		JobToken:           jobToken,
+		Command:            p.Command,
+		Argv:               p.Argv,
+		Cwd:                cwd,
+		Env:                mergeJobEnv(wsEnv, p.Env),
+		PTY:                p.PTY,
+		Cols:               p.Cols,
+		Rows:               p.Rows,
+		ExecutionTimeoutMs: p.ExecutionTimeoutMs,
+		ControlEndpoint:    ctrlEP,
+	}
+	if err := writeAtomicJSON(filepath.Join(jobDir, "spec.json"), spec); err != nil {
+		re := protocol.NewError(protocol.ErrInternal, false, protocol.SideEffectNone, err.Error(), "", nil)
+		_ = s.ledger.FinishRequest(p.RequestID, entry, "failed", nil, re, "")
+		return nil, re
+	}
+
+	hostSvc := platform.ProbeHostService()
+	stored := StoredJob{
+		Info: protocol.JobInfo{
+			JobID:        jobID,
+			RequestID:    p.RequestID,
+			Workspace:    p.Workspace,
+			Command:      p.Command,
+			Argv:         p.Argv,
+			Cwd:          cwd,
+			PTY:          p.PTY,
+			State:        protocol.JobStatePending,
+			StartedAt:    time.Now().UTC(),
+			SurvivalMode: hostSvc.RunMode,
+		},
+		JobToken:     jobToken,
+		ShimEndpoint: ctrlEP,
+		LogDir:       jobDir,
+	}
+	if err := s.ledger.InsertJob(stored); err != nil {
+		re := protocol.NewError(protocol.ErrInternal, false, protocol.SideEffectNone, err.Error(), "", nil)
+		_ = s.ledger.FinishRequest(p.RequestID, entry, "failed", nil, re, "")
+		return nil, re
+	}
+	_ = s.ledger.AttachRequestJob(p.RequestID, jobID)
+
+	// Spawn independent `rwd job-shim` process.
+	shimLog := filepath.Join(jobDir, "shim.log")
+	_, _, err = platform.SpawnDetached(s.SelfBin, []string{"job-shim", "--job-dir", jobDir}, nil, jobDir, shimLog)
+	if err != nil {
+		now := time.Now().UTC()
+		ec := -1
+		_ = s.ledger.UpdateJobState(jobID, protocol.JobStateFailed, 0, &ec, "spawn job-shim failed: "+err.Error(), &now)
+		re := protocol.NewError(protocol.ErrInternal, false, protocol.SideEffectNone, "spawn job-shim: "+err.Error(), "", nil)
+		_ = s.ledger.FinishRequest(p.RequestID, entry, "failed", nil, re, jobID)
+		return nil, re
+	}
+	_ = s.ledger.UpdateJobState(jobID, protocol.JobStateRunning, 0, nil, "", nil)
+
+	// Optional fault injection hook for crash-window testing between side effect and ledger finalization.
+	if s.OnBeforeJobLedgerFinish != nil {
+		if ferr := s.OnBeforeJobLedgerFinish(jobID); ferr != nil {
+			// Leave request in `pending` state in SQLite without finishing, releasing inflight entry!
+			s.ledger.inflightMu.Lock()
+			delete(s.ledger.inflight, p.RequestID)
+			close(entry.done)
+			s.ledger.inflightMu.Unlock()
+			return nil, ferr
+		}
+	}
+
+	// Wait briefly for shim startup or up to wait_timeout_ms.
+	stored.Info.State = protocol.JobStateRunning
+	startRes := &protocol.JobStartResult{Job: stored.Info}
+	_ = s.ledger.FinishRequest(p.RequestID, entry, "applied", startRes, nil, jobID)
+
+	if p.WaitTimeoutMs > 0 {
+		return s.waitForJob(ctx, jobID, p.WaitTimeoutMs)
+	}
+	info, _ := s.rpcJobInspect(ctx, jobID)
+	if info != nil {
+		startRes.Job = *info
+	}
+	return startRes, nil
+}
+
+func (s *Server) waitForJob(ctx context.Context, jobID string, waitTimeoutMs int64) (*protocol.JobStartResult, error) {
+	deadline := time.Now().Add(time.Duration(waitTimeoutMs) * time.Millisecond)
+	for {
+		info, err := s.rpcJobInspect(ctx, jobID)
+		if err != nil {
+			return nil, err
+		}
+		if isTerminalJobState(info.State) {
+			j, _ := s.ledger.GetJob(jobID)
+			var stdoutTail, stderrTail, ptyTail string
+			if j != nil {
+				if j.Info.PTY {
+					ptyTail = readLogTail(filepath.Join(j.LogDir, "pty.log"), 8192)
+				} else {
+					stdoutTail = readLogTail(filepath.Join(j.LogDir, "stdout.log"), 8192)
+					stderrTail = readLogTail(filepath.Join(j.LogDir, "stderr.log"), 8192)
+				}
+			}
+			if info.State == protocol.JobStateTimedOut {
+				return nil, protocol.ExecTimeoutError(jobID, info.ExitReason, map[string]any{
+					"job":         info,
+					"stdout_tail": stdoutTail,
+					"stderr_tail": stderrTail,
+					"pty_tail":    ptyTail,
+				})
+			}
+			return &protocol.JobStartResult{
+				Job:        *info,
+				StdoutTail: stdoutTail,
+				StderrTail: stderrTail,
+				PTYTail:    ptyTail,
+			}, nil
+		}
+		if time.Now().After(deadline) {
+			return nil, protocol.WaitTimeoutError(jobID, fmt.Sprintf("wait_timeout_ms (%dms) elapsed while job %s is still running", waitTimeoutMs, jobID))
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(40 * time.Millisecond):
+		}
+	}
+}
+
+func (s *Server) rpcJobInspect(ctx context.Context, jobID string) (*protocol.JobInfo, error) {
+	j, err := s.ledger.GetJob(jobID)
+	if err != nil {
+		return nil, err
+	}
+	if j == nil {
+		return nil, protocol.NewError(protocol.ErrNotFound, false, protocol.SideEffectNone, fmt.Sprintf("job %q not found", jobID), "", nil)
+	}
+	updated, err := s.reconcileJob(ctx, j)
+	if err != nil {
+		return nil, err
+	}
+	enrichLogSizes(updated)
+	return &updated.Info, nil
+}
+
+func (s *Server) rpcJobList(ctx context.Context, p protocol.JobListParams) (*protocol.JobListResult, error) {
+	jobs, err := s.ledger.ListJobs(p.Workspace, p.Limit)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]protocol.JobInfo, 0, len(jobs))
+	for i := range jobs {
+		u, _ := s.reconcileJob(ctx, &jobs[i])
+		if u != nil {
+			enrichLogSizes(u)
+			out = append(out, u.Info)
+		}
+	}
+	return &protocol.JobListResult{Jobs: out}, nil
+}
+
+func (s *Server) rpcJobWait(ctx context.Context, p protocol.JobWaitParams) (*protocol.JobStartResult, error) {
+	wt := p.WaitTimeoutMs
+	if wt <= 0 {
+		wt = 30000
+	}
+	return s.waitForJob(ctx, p.JobID, wt)
+}
+
+func (s *Server) rpcJobLogs(ctx context.Context, p protocol.JobLogsParams) (*protocol.JobLogsResult, error) {
+	j, err := s.ledger.GetJob(p.JobID)
+	if err != nil {
+		return nil, err
+	}
+	if j == nil {
+		return nil, protocol.NewError(protocol.ErrNotFound, false, protocol.SideEffectNone, fmt.Sprintf("job %q not found", p.JobID), "", nil)
+	}
+	updated, _ := s.reconcileJob(ctx, j)
+	if updated != nil {
+		j = updated
+	}
+	streamName := p.Stream
+	if streamName == "" {
+		if j.Info.PTY {
+			streamName = "pty"
+		} else {
+			streamName = "stdout"
+		}
+	}
+	var logFile string
+	switch streamName {
+	case "stdout":
+		logFile = filepath.Join(j.LogDir, "stdout.log")
+	case "stderr":
+		logFile = filepath.Join(j.LogDir, "stderr.log")
+	case "pty":
+		logFile = filepath.Join(j.LogDir, "pty.log")
+	default:
+		return nil, protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, "invalid stream: "+streamName, "Use stdout, stderr, or pty.", nil)
+	}
+
+	maxBytes := p.MaxBytes
+	if maxBytes <= 0 {
+		maxBytes = 64 * 1024
+	}
+	cursor := p.Cursor
+	if cursor < 0 {
+		cursor = 0
+	}
+
+	var data []byte
+	var size int64
+	f, err := os.Open(logFile)
+	if err == nil {
+		defer f.Close()
+		st, err := f.Stat()
+		if err != nil {
+			return nil, err
+		}
+		size = st.Size()
+		if cursor < size {
+			data = make([]byte, min(int64(maxBytes), size-cursor))
+			n, err := f.ReadAt(data, cursor)
+			if err != nil && !errors.Is(err, io.EOF) {
+				return nil, err
+			}
+			data = data[:n]
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	nextCursor := cursor + int64(len(data))
+	eof := isTerminalJobState(j.Info.State) && nextCursor >= size
+	return &protocol.JobLogsResult{
+		JobID:      j.Info.JobID,
+		Stream:     streamName,
+		Cursor:     cursor,
+		NextCursor: nextCursor,
+		Data:       string(data),
+		EOF:        eof,
+		JobState:   j.Info.State,
+	}, nil
+}
+
+func (s *Server) rpcJobCancel(ctx context.Context, jobID string) (*protocol.JobInfo, error) {
+	j, err := s.ledger.GetJob(jobID)
+	if err != nil {
+		return nil, err
+	}
+	if j == nil {
+		return nil, protocol.NewError(protocol.ErrNotFound, false, protocol.SideEffectNone, fmt.Sprintf("job %q not found", jobID), "", nil)
+	}
+	// Retry dialing shim control endpoint in case cancel arrives immediately after job.start while job-shim is still binding IPC.
+	cancelSent := false
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if !cancelSent {
+			cctx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
+			resp, cerr := callShimControl(cctx, s.ipc, j.ShimEndpoint, shimControlRequest{Action: "cancel"})
+			cancel()
+			if cerr == nil && resp != nil && resp.OK {
+				cancelSent = true
+			}
+		}
+		info, _ := s.rpcJobInspect(ctx, jobID)
+		if info != nil && isTerminalJobState(info.State) {
+			return info, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	return s.rpcJobInspect(ctx, jobID)
+}
+
+func (s *Server) rpcJobInput(ctx context.Context, p protocol.JobInputParams) (map[string]any, error) {
+	j, err := s.ledger.GetJob(p.JobID)
+	if err != nil || j == nil {
+		return nil, protocol.NewError(protocol.ErrNotFound, false, protocol.SideEffectNone, fmt.Sprintf("job %q not found", p.JobID), "", nil)
+	}
+	cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	resp, err := callShimControl(cctx, s.ipc, j.ShimEndpoint, shimControlRequest{
+		Action: "input",
+		Data:   p.Data,
+		Cols:   p.Cols,
+		Rows:   p.Rows,
+	})
+	if err != nil || !resp.OK {
+		msg := ""
+		if err != nil {
+			msg = err.Error()
+		} else {
+			msg = resp.Error
+		}
+		return nil, protocol.NewError(protocol.ErrInternal, false, protocol.SideEffectUnknown, "job input failed: "+msg, "", nil)
+	}
+	return map[string]any{"ok": true}, nil
+}
+
+func (s *Server) reconcileJob(ctx context.Context, j *StoredJob) (*StoredJob, error) {
+	if isTerminalJobState(j.Info.State) {
+		return j, nil
+	}
+
+	// 1. Authoritative exit.json written atomically by job-shim.
+	if rec, err := readJobExitRecord(j.LogDir); err == nil && rec != nil && rec.JobToken == j.JobToken {
+		ec := rec.ExitCode
+		fin := rec.FinishedAt
+		_ = s.ledger.UpdateJobState(j.Info.JobID, rec.State, rec.PID, &ec, rec.ExitReason, &fin)
+		j.Info.State = rec.State
+		j.Info.PID = rec.PID
+		j.Info.ExitCode = &ec
+		j.Info.ExitReason = rec.ExitReason
+		j.Info.FinishedAt = &fin
+		return j, nil
+	}
+
+	// 2. Query live shim LocalIPC endpoint and verify job_token (prevents PID reuse confusion).
+	pctx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	resp, err := callShimControl(pctx, s.ipc, j.ShimEndpoint, shimControlRequest{Action: "status"})
+	cancel()
+	if err == nil && resp != nil && resp.OK && resp.JobToken == j.JobToken {
+		j.Info.PID = resp.PID
+		if resp.Running {
+			j.Info.State = protocol.JobStateRunning
+			_ = s.ledger.UpdateJobState(j.Info.JobID, protocol.JobStateRunning, resp.PID, nil, "", nil)
+			return j, nil
+		}
+		if resp.ExitCode != nil {
+			now := time.Now().UTC()
+			_ = s.ledger.UpdateJobState(j.Info.JobID, resp.State, resp.PID, resp.ExitCode, resp.ExitReason, &now)
+			j.Info.State = resp.State
+			j.Info.ExitCode = resp.ExitCode
+			j.Info.ExitReason = resp.ExitReason
+			j.Info.FinishedAt = &now
+			return j, nil
+		}
+	}
+
+	// 3. Re-check exit.json once more in case shim exited right as we dialed.
+	if rec, err := readJobExitRecord(j.LogDir); err == nil && rec != nil && rec.JobToken == j.JobToken {
+		ec := rec.ExitCode
+		fin := rec.FinishedAt
+		_ = s.ledger.UpdateJobState(j.Info.JobID, rec.State, rec.PID, &ec, rec.ExitReason, &fin)
+		j.Info.State = rec.State
+		j.Info.PID = rec.PID
+		j.Info.ExitCode = &ec
+		j.Info.ExitReason = rec.ExitReason
+		j.Info.FinishedAt = &fin
+		return j, nil
+	}
+
+	// 4. Allow the shim time to open its control socket before checking the child.
+	if time.Since(j.Info.StartedAt) < 1500*time.Millisecond {
+		return j, nil
+	}
+
+	// 5. Shim lost without exit.json -> honestly report unknown outcome rather than fabricating success/failure.
+	now := time.Now().UTC()
+	reason := "job-shim supervisor lost without exit.json; inspect logs and side effects"
+	_ = s.ledger.UpdateJobState(j.Info.JobID, protocol.JobStateUnknown, j.Info.PID, nil, reason, &now)
+	j.Info.State = protocol.JobStateUnknown
+	j.Info.ExitReason = reason
+	j.Info.FinishedAt = &now
+	return j, nil
+}
+
+func enrichLogSizes(j *StoredJob) {
+	if st, err := os.Stat(filepath.Join(j.LogDir, "stdout.log")); err == nil {
+		j.Info.StdoutSize = st.Size()
+	}
+	if st, err := os.Stat(filepath.Join(j.LogDir, "stderr.log")); err == nil {
+		j.Info.StderrSize = st.Size()
+	}
+	if st, err := os.Stat(filepath.Join(j.LogDir, "pty.log")); err == nil {
+		j.Info.PTYSize = st.Size()
+	}
+}
+
+func isTerminalJobState(st protocol.JobState) bool {
+	switch st {
+	case protocol.JobStateSucceeded, protocol.JobStateFailed, protocol.JobStateCancelled, protocol.JobStateTimedOut, protocol.JobStateUnknown:
+		return true
+	}
+	return false
+}
+
+// ---- Transfer & Artifact RPCs ----
+
+func (s *Server) rpcUploadInit(p protocol.TransferInitParams) (*protocol.TransferInitResult, error) {
+	ws, err := s.requireWorkspace(p.Workspace)
+	if err != nil {
+		return nil, err
+	}
+	rel, err := platform.ValidateRelPath(p.Path)
+	if err != nil {
+		return nil, protocol.NewError(protocol.ErrOutsideWorkspace, false, protocol.SideEffectNone, err.Error(), "", nil)
+	}
+	stagingDir := filepath.Join(s.StateDir, "staging")
+	if err := os.MkdirAll(stagingDir, 0700); err != nil {
+		return nil, err
+	}
+
+	// Deterministic staging token when resuming by request_id.
+	token := "up-" + uuid.NewString()[:12]
+	if p.Resume && p.RequestID != "" {
+		sum := sha256.Sum256([]byte(p.Workspace + ":" + rel + ":" + p.RequestID))
+		token = "up-" + hex.EncodeToString(sum[:8])
+	}
+	tmpPath := filepath.Join(stagingDir, token+".part")
+	var offset int64
+	if p.Resume {
+		if st, serr := os.Stat(tmpPath); serr == nil {
+			offset = st.Size()
+		}
+	} else {
+		_ = os.Remove(tmpPath)
+	}
+
+	s.transferMu.Lock()
+	s.uploads[token] = &uploadSession{
+		Token:         token,
+		Workspace:     p.Workspace,
+		WorkspaceRoot: ws.Info.RootPath,
+		RelPath:       rel,
+		TempPath:      tmpPath,
+		ExpectedSize:  p.Size,
+		ExpectedHash:  strings.ToLower(p.SHA256),
+		CreateParents: p.CreateParents,
+	}
+	s.transferMu.Unlock()
+
+	return &protocol.TransferInitResult{
+		Token:  token,
+		Offset: offset,
+		Size:   p.Size,
+		SHA256: p.SHA256,
+	}, nil
+}
+
+func (s *Server) rpcDownloadInit(p protocol.TransferInitParams) (*protocol.TransferInitResult, error) {
+	ws, err := s.requireWorkspace(p.Workspace)
+	if err != nil {
+		return nil, err
+	}
+	rel, err := platform.ValidateRelPath(p.Path)
+	if err != nil {
+		return nil, protocol.NewError(protocol.ErrOutsideWorkspace, false, protocol.SideEffectNone, err.Error(), "", nil)
+	}
+	st, err := s.wsMgr.Stat(ws.Info.RootPath, protocol.FSStatParams{Path: rel})
+	if err != nil {
+		return nil, err
+	}
+	if !st.Exists || st.IsDir {
+		return nil, protocol.NewError(protocol.ErrNotFound, false, protocol.SideEffectNone, fmt.Sprintf("download target %q not found or is directory", rel), "", nil)
+	}
+	token := "dl-" + uuid.NewString()[:12]
+	s.transferMu.Lock()
+	s.downloads[token] = &downloadSession{
+		Token:         token,
+		WorkspaceRoot: ws.Info.RootPath,
+		RelPath:       rel,
+		Size:          st.Size,
+		SHA256:        st.SHA256,
+	}
+	s.transferMu.Unlock()
+	return &protocol.TransferInitResult{
+		Token:  token,
+		Size:   st.Size,
+		SHA256: st.SHA256,
+	}, nil
+}
+
+func (s *Server) rpcArtifactRegister(p protocol.ArtifactRegisterParams) (*protocol.ArtifactInfo, error) {
+	ws, err := s.requireWorkspace(p.Workspace)
+	if err != nil {
+		return nil, err
+	}
+	st, err := s.wsMgr.Stat(ws.Info.RootPath, protocol.FSStatParams{Path: p.Path})
+	if err != nil {
+		return nil, err
+	}
+	if !st.Exists || st.IsDir {
+		return nil, protocol.NewError(protocol.ErrNotFound, false, protocol.SideEffectNone, "artifact file not found", "", nil)
+	}
+	art := protocol.ArtifactInfo{
+		ArtifactID: "art-" + uuid.NewString()[:12],
+		Workspace:  p.Workspace,
+		JobID:      p.JobID,
+		Path:       st.Path,
+		Size:       st.Size,
+		SHA256:     st.SHA256,
+		CreatedAt:  time.Now().UTC(),
+	}
+	if err := s.ledger.SaveArtifact(art); err != nil {
+		return nil, err
+	}
+	return &art, nil
+}
+
+func (s *Server) rpcArtifactDownloadInit(p protocol.ArtifactDownloadParams) (*protocol.TransferInitResult, error) {
+	art, err := s.ledger.GetArtifact(p.ArtifactID)
+	if err != nil {
+		return nil, err
+	}
+	if art == nil {
+		return nil, protocol.NewError(protocol.ErrNotFound, false, protocol.SideEffectNone, fmt.Sprintf("artifact %q not found", p.ArtifactID), "", nil)
+	}
+	ws, err := s.requireWorkspace(art.Workspace)
+	if err != nil {
+		return nil, err
+	}
+	token := "dl-" + uuid.NewString()[:12]
+	s.transferMu.Lock()
+	s.downloads[token] = &downloadSession{
+		Token:         token,
+		WorkspaceRoot: ws.Info.RootPath,
+		RelPath:       art.Path,
+		Size:          art.Size,
+		SHA256:        art.SHA256,
+	}
+	s.transferMu.Unlock()
+	return &protocol.TransferInitResult{
+		Token:  token,
+		Offset: p.Offset,
+		Size:   art.Size,
+		SHA256: art.SHA256,
+	}, nil
+}
+
+// ---- Idempotent GUI Act RPC ----
+
+func (s *Server) rpcGUIAct(ctx context.Context, p protocol.GUIActParams) (*protocol.GUIActResult, error) {
+	if p.RequestID == "" {
+		return s.guiMgr.Act(ctx, p)
+	}
+	paramsHash, _ := CanonicalParamsHash("gui.act", map[string]any{
+		"snapshot_id": p.SnapshotID, "session_epoch": p.SessionEpoch, "action": p.Action,
+		"control_ref": p.ControlRef, "x": p.X, "y": p.Y, "text": p.Text, "keys": p.Keys,
+	})
+	entry, existing, replayed, err := s.ledger.AcquireRequest(ctx, p.RequestID, "gui.act", paramsHash)
+	if err != nil {
+		return nil, err
+	}
+	if replayed {
+		var out protocol.GUIActResult
+		if err := replayRecord(existing, &out); err != nil {
+			return nil, err
+		}
+		return &out, nil
+	}
+	res, err := s.guiMgr.Act(ctx, p)
+	if err != nil {
+		var re *protocol.RPCError
+		if !errors.As(err, &re) {
+			re = protocol.NewError(protocol.ErrInternal, false, protocol.SideEffectUnknown, err.Error(), "", nil)
+		}
+		_ = s.ledger.FinishRequest(p.RequestID, entry, "failed", nil, re, "")
+		return nil, re
+	}
+	_ = s.ledger.FinishRequest(p.RequestID, entry, "applied", res, nil, "")
+	return res, nil
+}
+
+func replayRecord(rec *RequestRecord, out any) error {
+	if rec.State == "unknown" || rec.State == "pending" {
+		if rec.ErrorJSON != "" {
+			var re protocol.RPCError
+			if json.Unmarshal([]byte(rec.ErrorJSON), &re) == nil {
+				return &re
+			}
+		}
+		return protocol.OutcomeUnknownError("prior request did not reach a confirmed terminal state", map[string]any{
+			"request_id": rec.RequestID,
+			"job_id":     rec.JobID,
+		})
+	}
+	if rec.State == "failed" && rec.ErrorJSON != "" {
+		var re protocol.RPCError
+		if json.Unmarshal([]byte(rec.ErrorJSON), &re) == nil {
+			return &re
+		}
+	}
+	if out != nil && rec.ResultJSON != "" {
+		return json.Unmarshal([]byte(rec.ResultJSON), out)
+	}
+	return nil
+}
+
+// ---- Yamux Binary Stream Handlers ----
+
+func (s *Server) handleDataStream(ctx context.Context, hdr protocol.StreamHeader, stream *transport.BufferedRWC) {
+	switch hdr.Type {
+	case protocol.StreamUpload:
+		s.handleUploadStream(hdr, stream)
+	case protocol.StreamDownload:
+		s.handleDownloadStream(hdr, stream)
+	case protocol.StreamPortForward:
+		s.handlePortForwardStream(hdr, stream)
+	case protocol.StreamGUIImage:
+		s.handleGUIImageStream(hdr, stream)
+	default:
+		_ = transport.WriteStreamAck(stream, protocol.StreamAck{
+			OK:    false,
+			Error: protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, "unsupported stream type: "+hdr.Type, "", nil),
+		})
+	}
+}
+
+func (s *Server) handleUploadStream(hdr protocol.StreamHeader, stream *transport.BufferedRWC) {
+	s.transferMu.Lock()
+	up, ok := s.uploads[hdr.Token]
+	s.transferMu.Unlock()
+	if !ok {
+		_ = transport.WriteStreamAck(stream, protocol.StreamAck{
+			OK:    false,
+			Error: protocol.NewError(protocol.ErrNotFound, false, protocol.SideEffectNone, "upload token not found", "", nil),
+		})
+		return
+	}
+
+	flags := os.O_CREATE | os.O_WRONLY
+	if hdr.Offset == 0 {
+		flags |= os.O_TRUNC
+	}
+	f, err := os.OpenFile(up.TempPath, flags, 0600)
+	if err != nil {
+		_ = transport.WriteStreamAck(stream, protocol.StreamAck{
+			OK:    false,
+			Error: protocol.NewError(protocol.ErrInternal, false, protocol.SideEffectNone, err.Error(), "", nil),
+		})
+		return
+	}
+	if hdr.Offset > 0 {
+		if _, err := f.Seek(hdr.Offset, io.SeekStart); err != nil {
+			_ = f.Close()
+			_ = transport.WriteStreamAck(stream, protocol.StreamAck{
+				OK:    false,
+				Error: protocol.NewError(protocol.ErrInternal, false, protocol.SideEffectNone, err.Error(), "", nil),
+			})
+			return
+		}
+	}
+
+	if err := transport.WriteStreamAck(stream, protocol.StreamAck{OK: true, Offset: hdr.Offset}); err != nil {
+		_ = f.Close()
+		return
+	}
+
+	var copyErr error
+	if hdr.Size > 0 {
+		_, copyErr = io.CopyN(f, stream, hdr.Size)
+	} else {
+		_, copyErr = io.Copy(f, stream)
+	}
+	_ = f.Sync()
+	_ = f.Close()
+	if copyErr != nil {
+		return
+	}
+
+	data, err := os.ReadFile(up.TempPath)
+	if err != nil {
+		_ = transport.WriteStreamAck(stream, protocol.StreamAck{
+			OK:    false,
+			Error: protocol.NewError(protocol.ErrInternal, false, protocol.SideEffectNone, err.Error(), "", nil),
+		})
+		return
+	}
+	actualHash := platform.SHA256Hex(data)
+	if up.ExpectedHash != "" && actualHash != up.ExpectedHash {
+		_ = transport.WriteStreamAck(stream, protocol.StreamAck{
+			OK:    false,
+			Error: protocol.NewError(protocol.ErrConflict, true, protocol.SideEffectNone, fmt.Sprintf("upload hash mismatch: got %s want %s", actualHash, up.ExpectedHash), "Re-upload or resume missing chunks.", map[string]any{"actual_hash": actualHash, "expected_hash": up.ExpectedHash}),
+		})
+		return
+	}
+	if _, err := s.committer.Commit(platform.CommitRequest{
+		WorkspaceRoot: up.WorkspaceRoot,
+		RelPath:       up.RelPath,
+		Data:          data,
+		CreateParents: up.CreateParents,
+	}); err != nil {
+		var re *protocol.RPCError
+		if !errors.As(err, &re) {
+			re = protocol.NewError(protocol.ErrInternal, false, protocol.SideEffectUnknown, err.Error(), "", nil)
+		}
+		_ = transport.WriteStreamAck(stream, protocol.StreamAck{OK: false, Error: re})
+		return
+	}
+	_ = os.Remove(up.TempPath)
+	s.transferMu.Lock()
+	delete(s.uploads, hdr.Token)
+	s.transferMu.Unlock()
+
+	_ = transport.WriteStreamAck(stream, protocol.StreamAck{
+		OK:     true,
+		Size:   int64(len(data)),
+		SHA256: actualHash,
+	})
+}
+
+func (s *Server) handleDownloadStream(hdr protocol.StreamHeader, stream *transport.BufferedRWC) {
+	s.transferMu.Lock()
+	dl, ok := s.downloads[hdr.Token]
+	s.transferMu.Unlock()
+	if !ok {
+		_ = transport.WriteStreamAck(stream, protocol.StreamAck{
+			OK:    false,
+			Error: protocol.NewError(protocol.ErrNotFound, false, protocol.SideEffectNone, "download token not found", "", nil),
+		})
+		return
+	}
+
+	root, err := os.OpenRoot(dl.WorkspaceRoot)
+	if err != nil {
+		_ = transport.WriteStreamAck(stream, protocol.StreamAck{
+			OK:    false,
+			Error: protocol.NewError(protocol.ErrInternal, false, protocol.SideEffectNone, err.Error(), "", nil),
+		})
+		return
+	}
+	defer root.Close()
+
+	f, err := root.Open(dl.RelPath)
+	if err != nil {
+		_ = transport.WriteStreamAck(stream, protocol.StreamAck{
+			OK:    false,
+			Error: protocol.NewError(protocol.ErrNotFound, false, protocol.SideEffectNone, err.Error(), "", nil),
+		})
+		return
+	}
+	defer f.Close()
+
+	offset := hdr.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	if offset > 0 {
+		if _, err := f.Seek(offset, io.SeekStart); err != nil {
+			_ = transport.WriteStreamAck(stream, protocol.StreamAck{
+				OK:    false,
+				Error: protocol.NewError(protocol.ErrInternal, false, protocol.SideEffectNone, err.Error(), "", nil),
+			})
+			return
+		}
+	}
+
+	if err := transport.WriteStreamAck(stream, protocol.StreamAck{
+		OK:     true,
+		Offset: offset,
+		Size:   dl.Size,
+		SHA256: dl.SHA256,
+	}); err != nil {
+		return
+	}
+
+	buf := make([]byte, 32*1024)
+	_, _ = io.CopyBuffer(stream, f, buf)
+}
+
+func (s *Server) handlePortForwardStream(hdr protocol.StreamHeader, stream *transport.BufferedRWC) {
+	if hdr.Target == "" {
+		_ = transport.WriteStreamAck(stream, protocol.StreamAck{
+			OK:    false,
+			Error: protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, "port_forward target address required", "", nil),
+		})
+		return
+	}
+	remoteConn, err := net.DialTimeout("tcp", hdr.Target, 5*time.Second)
+	if err != nil {
+		_ = transport.WriteStreamAck(stream, protocol.StreamAck{
+			OK:    false,
+			Error: protocol.NewError(protocol.ErrNotFound, true, protocol.SideEffectNone, fmt.Sprintf("dial %s: %v", hdr.Target, err), "", nil),
+		})
+		return
+	}
+	defer remoteConn.Close()
+
+	if err := transport.WriteStreamAck(stream, protocol.StreamAck{OK: true}); err != nil {
+		return
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(remoteConn, stream)
+		if tc, ok := remoteConn.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		} else {
+			_ = remoteConn.Close()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(stream, remoteConn)
+		_ = stream.Close()
+	}()
+	wg.Wait()
+}
+
+func (s *Server) handleGUIImageStream(hdr protocol.StreamHeader, stream *transport.BufferedRWC) {
+	data, _, sum, ok := s.guiMgr.GetImage(hdr.Token)
+	if !ok {
+		_ = transport.WriteStreamAck(stream, protocol.StreamAck{
+			OK:    false,
+			Error: protocol.NewError(protocol.ErrNotFound, false, protocol.SideEffectNone, "gui image token not found", "", nil),
+		})
+		return
+	}
+	if err := transport.WriteStreamAck(stream, protocol.StreamAck{
+		OK:     true,
+		Size:   int64(len(data)),
+		SHA256: sum,
+	}); err != nil {
+		return
+	}
+	_, _ = stream.Write(data)
+}
+
+// unused guard for runtime import
+var _ = runtime.GOOS
