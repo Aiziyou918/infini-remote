@@ -20,6 +20,12 @@ var (
 	procGetAsyncKeyState = user32DLL.NewProc("GetAsyncKeyState")
 )
 
+var desktopInputMarker = uintptr(0x494e4649 ^ windows.GetCurrentProcessId())
+
+func isWorkerInput(flags, injectedFlag uint32, extra uintptr) bool {
+	return flags&injectedFlag != 0 && extra == desktopInputMarker
+}
+
 func desktopInputHeld() bool {
 	for _, key := range [...]uintptr{1, 2, 4, 5, 6, 0x10, 0x11, 0x12, 0x5b, 0x5c} {
 		if state, _, _ := procGetAsyncKeyState.Call(key); state&0x8000 != 0 {
@@ -31,6 +37,7 @@ func desktopInputHeld() bool {
 
 type desktopLease struct {
 	input          *desktopInputMonitor
+	expires        time.Time
 	onYield        func(string)
 	yieldReason    atomic.Pointer[string]
 	activated      atomic.Uintptr
@@ -104,15 +111,35 @@ func (m *desktopInputMonitor) observe(tick uint32, injected bool, reason string)
 	}
 }
 
-func (m *desktopInputMonitor) check() bool {
-	select {
-	case <-m.stopped:
-		return false
-	default:
+func observedInputTick(tick uint32, worker bool) uint32 {
+	if worker {
+		// The hook timestamp can precede delivery across a Windows clock tick.
+		now, _, _ := procGetTickCount.Call()
+		if inputAfter(uint32(now), tick) {
+			return uint32(now)
+		}
 	}
-	tick, ok := desktopLastInput()
-	if m.confirms(tick, ok) {
-		return true
+	return tick
+}
+
+func (m *desktopInputMonitor) check() bool {
+	// Windows may update the session timestamp while the input hook callback is
+	// still pending on its own thread. Wait briefly without issuing any input.
+	deadline := time.Now().Add(30 * time.Millisecond)
+	for {
+		select {
+		case <-m.stopped:
+			return false
+		default:
+		}
+		tick, ok := desktopLastInput()
+		if m.confirms(tick, ok) {
+			return true
+		}
+		if !ok || !time.Now().Before(deadline) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 	if lease := m.lease.Load(); lease != nil {
 		lease.yield("input_monitor_unverified")
@@ -133,7 +160,8 @@ var mouseLeaseHook = syscall.NewCallback(func(code int, wParam uintptr, lParam u
 		if wParam == 0x0200 { // WM_MOUSEMOVE
 			reason = "physical_mouse_movement"
 		}
-		monitor.(*desktopInputMonitor).observe(info.Time, info.Flags&llmhfInjected != 0, reason)
+		worker := isWorkerInput(info.Flags, llmhfInjected, info.DwExtraInfo)
+		monitor.(*desktopInputMonitor).observe(observedInputTick(info.Time, worker), worker, reason)
 	}
 	result, _, _ := procCallNextHookEx.Call(0, uintptr(code), wParam, lParam)
 	return result
@@ -142,7 +170,8 @@ var mouseLeaseHook = syscall.NewCallback(func(code int, wParam uintptr, lParam u
 var keyboardLeaseHook = syscall.NewCallback(func(code int, wParam uintptr, lParam uintptr) uintptr {
 	if monitor, ok := monitorThreads.Load(windows.GetCurrentThreadId()); ok && code == 0 && lParam != 0 {
 		info := (*kbdllHookStruct)(*(*unsafe.Pointer)(unsafe.Pointer(&lParam)))
-		monitor.(*desktopInputMonitor).observe(info.Time, info.Flags&llkhfInjected != 0, "physical_keyboard_input")
+		worker := isWorkerInput(info.Flags, llkhfInjected, info.DwExtraInfo)
+		monitor.(*desktopInputMonitor).observe(observedInputTick(info.Time, worker), worker, "physical_keyboard_input")
 	}
 	result, _, _ := procCallNextHookEx.Call(0, uintptr(code), wParam, lParam)
 	return result
@@ -261,7 +290,7 @@ func (b *windowsBackend) StartLeaseMonitor(onYield func(string), expires time.Ti
 		b.stopInputMonitor()
 		return desktopBusy()
 	}
-	lease := &desktopLease{input: m, onYield: onYield, initialInput: m.state.lastPhysical.Load()}
+	lease := &desktopLease{input: m, expires: expires, onYield: onYield, initialInput: m.state.lastPhysical.Load()}
 	lease.initialWindow, _, _ = procGetForegroundWindow.Call()
 	ok, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&lease.initialPointer)))
 	lease.pointerKnown = ok != 0
@@ -316,7 +345,7 @@ func (b *windowsBackend) StopLeaseMonitor() string {
 			lease.initialInput == lease.input.state.lastPhysical.Load()
 	}
 	if quiet() {
-		restoreDesktopFocus(lease, quiet)
+		b.restoreDesktopFocus(lease, quiet)
 		if lease.pointerKnown && lease.pointerUsed.Load() && quiet() {
 			_ = sendMouseAbsolute(int(lease.initialPointer.X), int(lease.initialPointer.Y), 0, 0)
 		}

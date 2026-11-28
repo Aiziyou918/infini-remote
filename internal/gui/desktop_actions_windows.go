@@ -5,7 +5,6 @@ package gui
 import (
 	"bytes"
 	"errors"
-	"fmt"
 	"image"
 	"os"
 	"runtime"
@@ -111,6 +110,8 @@ type foregroundFailure struct {
 	retryAfter         time.Time
 }
 
+var errForegroundTimeout = errors.New("the target did not become the foreground window in time")
+
 func (b *windowsBackend) desktopActivationAllowed(target uintptr) error {
 	if visible, _, _ := procIsWindowVisible.Call(target); visible == 0 {
 		return protocol.StaleGUIRefError("the target window is no longer visible", nil)
@@ -187,7 +188,15 @@ func (b *windowsBackend) activateDesktopTarget(target uintptr, lease *desktopLea
 		fg, _, _ := procGetForegroundWindow.Call()
 		return fg != 0 && rootWindow(fg) == target
 	}
-	if err := waitForActivation(matches, guard, 350*time.Millisecond); err != nil {
+	err = waitForActivation(matches, guard, 350*time.Millisecond)
+	var clicked bool
+	if !requested && errors.Is(err, errForegroundTimeout) && windowCoveredByForeground(target, rootWindow(fg)) {
+		clicked, err = b.tryTaskbarActivate(target, fg, lease, guard)
+		if err == nil {
+			err = waitForActivation(matches, guard, 350*time.Millisecond)
+		}
+	}
+	if err != nil {
 		var rpcErr *protocol.RPCError
 		details := map[string]any{}
 		if errors.As(err, &rpcErr) && rpcErr.Details["human_yielded"] == true {
@@ -198,6 +207,9 @@ func (b *windowsBackend) activateDesktopTarget(target uintptr, lease *desktopLea
 			b.mu.Unlock()
 		}
 		details["windows_accepted_request"] = requested
+		if clicked {
+			details["taskbar_click_attempted"] = true
+		}
 		return false, protocol.NewError(protocol.ErrOutcomeUnknown, false, protocol.SideEffectUnknown,
 			"Windows did not confirm foreground activation: "+err.Error(),
 			"Observe the desktop again. If Windows denied focus, ask the user to bring the target forward or use a control action.", details)
@@ -249,7 +261,7 @@ func previousApplicationWindow(hwnd uintptr) uintptr {
 	}
 }
 
-func restoreDesktopFocus(lease *desktopLease, quiet func() bool) {
+func (b *windowsBackend) restoreDesktopFocus(lease *desktopLease, quiet func() bool) {
 	target := lease.activated.Load()
 	fg, _, _ := procGetForegroundWindow.Call()
 	if target == 0 || target == rootWindow(lease.initialWindow) || rootWindow(fg) != target || !quiet() {
@@ -262,11 +274,25 @@ func restoreDesktopFocus(lease *desktopLease, quiet func() bool) {
 			}
 			return nil
 		}
-		_, _ = requestForegroundWindow(lease.initialWindow, fg, restoring)
-		_ = waitForActivation(func() bool {
+		accepted, err := requestForegroundWindow(lease.initialWindow, fg, restoring)
+		matches := func() bool {
 			current, _, _ := procGetForegroundWindow.Call()
 			return rootWindow(current) == rootWindow(lease.initialWindow)
-		}, restoring, 120*time.Millisecond)
+		}
+		if err == nil {
+			err = waitForActivation(matches, restoring, 120*time.Millisecond)
+		}
+		if !accepted && errors.Is(err, errForegroundTimeout) && time.Now().Before(lease.expires) {
+			guard := func() error {
+				if !time.Now().Before(lease.expires) {
+					return desktopBusy()
+				}
+				return restoring()
+			}
+			if _, err := b.tryTaskbarActivate(rootWindow(lease.initialWindow), fg, lease, guard); err == nil {
+				_ = waitForActivation(matches, guard, 120*time.Millisecond)
+			}
+		}
 	}
 	previous := lease.previousWindow.Load()
 	if previous == 0 || previousApplicationWindow(target) == previous || !quiet() {
@@ -294,7 +320,7 @@ func waitForActivation(matches func() bool, guard func() error, timeout time.Dur
 			return nil
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("the target did not become the foreground window in time")
+			return errForegroundTimeout
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
@@ -331,7 +357,8 @@ func (b *windowsBackend) overlayRegions() []protocol.Rect {
 	}
 	var regions []protocol.Rect
 	for i, r := range b.overlay.regions {
-		if visible, _, _ := procIsWindowVisible.Call(b.overlay.windows[i]); visible == 0 {
+		hwnd := b.overlay.windows[i]
+		if visible, _, _ := procIsWindowVisible.Call(hwnd); visible == 0 || overlayExcludedFromCapture(hwnd) {
 			continue
 		}
 		regions = append(regions, protocol.Rect{X: int(r.Left), Y: int(r.Top), W: int(r.Right - r.Left), H: int(r.Bottom - r.Top)})

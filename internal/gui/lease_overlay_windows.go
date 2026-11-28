@@ -14,21 +14,28 @@ import (
 )
 
 var (
-	procEnumDisplayMonitors = user32DLL.NewProc("EnumDisplayMonitors")
-	procGetMonitorInfoW     = user32DLL.NewProc("GetMonitorInfoW")
-	procGetDpiForWindow     = user32DLL.NewProc("GetDpiForWindow")
-	procSetWindowPos        = user32DLL.NewProc("SetWindowPos")
-	procSetWindowRgn        = user32DLL.NewProc("SetWindowRgn")
-	procUpdateLayeredWindow = user32DLL.NewProc("UpdateLayeredWindow")
-	procCreateDIBSection    = gdi32DLL.NewProc("CreateDIBSection")
-	procCreateRoundRectRgn  = gdi32DLL.NewProc("CreateRoundRectRgn")
-	procCreateFontW         = gdi32DLL.NewProc("CreateFontW")
-	procGetTextExtent       = gdi32DLL.NewProc("GetTextExtentPoint32W")
-	procEllipse             = gdi32DLL.NewProc("Ellipse")
+	procEnumDisplayMonitors      = user32DLL.NewProc("EnumDisplayMonitors")
+	procGetMonitorInfoW          = user32DLL.NewProc("GetMonitorInfoW")
+	procGetDpiForWindow          = user32DLL.NewProc("GetDpiForWindow")
+	procSetWindowPos             = user32DLL.NewProc("SetWindowPos")
+	procSetWindowRgn             = user32DLL.NewProc("SetWindowRgn")
+	procSetWindowDisplayAffinity = user32DLL.NewProc("SetWindowDisplayAffinity")
+	procGetWindowDisplayAffinity = user32DLL.NewProc("GetWindowDisplayAffinity")
+	procUpdateLayeredWindow      = user32DLL.NewProc("UpdateLayeredWindow")
+	procCreateDIBSection         = gdi32DLL.NewProc("CreateDIBSection")
+	procCreateRoundRectRgn       = gdi32DLL.NewProc("CreateRoundRectRgn")
+	procCreateFontW              = gdi32DLL.NewProc("CreateFontW")
+	procGetTextExtent            = gdi32DLL.NewProc("GetTextExtentPoint32W")
+	procEllipse                  = gdi32DLL.NewProc("Ellipse")
 )
 
 const leaseOverlayStyle = wsExTopmost | wsExToolWindow | wsExLayered | wsExNoActivate | wsExTransparent
 const leaseOverlayClassName = "InfiniRemoteLeaseOverlay"
+const excludeFromCapture = 0x11 // WDA_EXCLUDEFROMCAPTURE
+
+var supportsCaptureExclusion = sync.OnceValue(func() bool {
+	return windows.RtlGetVersion().BuildNumber >= 19041
+})
 
 type monitorInfo struct {
 	Size             uint32
@@ -38,7 +45,6 @@ type monitorInfo struct {
 
 type leaseOverlay struct {
 	windows []uintptr
-	glows   map[uintptr]bool
 	buttons map[uintptr]winRect
 	banner  uintptr
 	regions []winRect
@@ -87,7 +93,7 @@ func createLeaseOverlay(onUserEnd func()) (*leaseOverlay, error) {
 	if ok == 0 || len(monitors) == 0 {
 		return nil, fmt.Errorf("enumerate displays for lease overlay: %v", err)
 	}
-	overlay := &leaseOverlay{glows: make(map[uintptr]bool), buttons: make(map[uintptr]winRect)}
+	overlay := &leaseOverlay{buttons: make(map[uintptr]winRect)}
 	for _, monitor := range monitors {
 		banner, bounds, scale, err := createLeaseBanner(monitor)
 		if err != nil {
@@ -107,7 +113,6 @@ func createLeaseOverlay(onUserEnd func()) (*leaseOverlay, error) {
 			}
 			overlay.windows = append(overlay.windows, hwnd)
 			overlay.regions = append(overlay.regions, strip)
-			overlay.glows[hwnd] = true
 		}
 		button, buttonBounds, err := createLeaseEndButton(banner, bounds, scale, onUserEnd)
 		if err != nil {
@@ -138,7 +143,21 @@ func createLeaseOverlayWindow(rect winRect, style, owner uintptr) (uintptr, erro
 	if hwnd == 0 {
 		return 0, fmt.Errorf("create lease overlay window: %w", err)
 	}
+	// The notice is for the person at the desktop. Export its state as
+	// metadata and keep application content clear in captured images.
+	if supportsCaptureExclusion() {
+		procSetWindowDisplayAffinity.Call(hwnd, excludeFromCapture)
+	}
 	return hwnd, nil
+}
+
+func overlayExcludedFromCapture(hwnd uintptr) bool {
+	if !supportsCaptureExclusion() {
+		return false
+	}
+	var affinity uint32
+	ok, _, _ := procGetWindowDisplayAffinity.Call(hwnd, uintptr(unsafe.Pointer(&affinity)))
+	return ok != 0 && affinity == excludeFromCapture
 }
 
 func (o *leaseOverlay) refresh(force bool) {
@@ -149,6 +168,7 @@ func (o *leaseOverlay) refresh(force bool) {
 	if !force && visible == o.visible && active == o.active && seconds == o.seconds {
 		return
 	}
+	visibilityChanged := visible != o.visible
 	o.visible, o.active, o.seconds = visible, active, seconds
 	for _, hwnd := range o.windows {
 		if saved, ok := leaseBanners.Load(hwnd); ok {
@@ -157,10 +177,12 @@ func (o *leaseOverlay) refresh(force bool) {
 			leaseBanners.Store(hwnd, content)
 			procInvalidateRect.Call(hwnd, 0, 0)
 		}
-		if visible && (active || !o.glows[hwnd]) {
-			procShowWindow.Call(hwnd, swShowNoActivate)
-		} else {
-			procShowWindow.Call(hwnd, 0)
+		if visibilityChanged {
+			if visible {
+				procShowWindow.Call(hwnd, swShowNoActivate)
+			} else {
+				procShowWindow.Call(hwnd, 0)
+			}
 		}
 	}
 }

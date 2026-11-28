@@ -16,7 +16,6 @@ import (
 	"sync"
 	"syscall"
 	"time"
-	"unicode/utf16"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -610,7 +609,7 @@ func (b *windowsBackend) validatePoint(target uintptr, x, y int) (uintptr, error
 	return hit, nil
 }
 
-func (b *windowsBackend) ActCoordinate(snap *StoredSnapshot, screenX, screenY int, params protocol.GUIActParams, checkLease func() error) error {
+func (b *windowsBackend) ActCoordinate(snap *StoredSnapshot, screenX, screenY int, params protocol.GUIActParams, progress *textInputProgress, checkLease func() error) error {
 	b.mu.Lock()
 	lease := b.hookState
 	b.mu.Unlock()
@@ -696,7 +695,7 @@ func (b *windowsBackend) ActCoordinate(snap *StoredSnapshot, screenX, screenY in
 			}
 			time.Sleep(25 * time.Millisecond)
 		}
-		err := sendUnicodeText(params.Text, func() error {
+		err := typeDesktopText(target, params.Text, lease.expires, progress, func() error {
 			if err := guard(); err != nil {
 				return err
 			}
@@ -1059,6 +1058,15 @@ func sendInputs(inputs []winInput) error {
 	if len(inputs) == 0 {
 		return nil
 	}
+	for i := range inputs {
+		if inputs[i].Type == inputMouse {
+			mouse := (*mouseInput)(unsafe.Pointer(&inputs[i].Data[0]))
+			mouse.DwExtraInfo = desktopInputMarker
+		} else {
+			keyboard := (*keybdInput)(unsafe.Pointer(&inputs[i].Data[0]))
+			keyboard.DwExtraInfo = desktopInputMarker
+		}
+	}
 	sent, _, err := procSendInput.Call(uintptr(len(inputs)), uintptr(unsafe.Pointer(&inputs[0])), unsafe.Sizeof(inputs[0]))
 	if sent == 0 {
 		return protocol.NewError(protocol.ErrCapabilityUnavailable, false, protocol.SideEffectNone,
@@ -1071,23 +1079,12 @@ func sendInputs(inputs []winInput) error {
 	return nil
 }
 
-func sendUnicodeText(text string, check func() error) error {
-	runes := []rune(text)
-	units := utf16.Encode(runes)
+func sendUnicodeText(units []uint16, progress *textInputProgress, check func() error) error {
 	unitsDelivered := 0
-	report := func(err error) error {
-		if unitsDelivered == 0 {
-			return err
-		}
-		return partialGUIError(err, "text input did not complete", map[string]any{
-			"utf16_units_delivered": unitsDelivered,
-			"text_runes_delivered":  completedTextRunes(units[:unitsDelivered]),
-			"text_runes_requested":  len(runes),
-		})
-	}
+	defer func() { progress.injected = completedTextRunes(units[:unitsDelivered]) }()
 	for unitsDelivered < len(units) {
 		if err := check(); err != nil {
-			return report(err)
+			return err
 		}
 		end := min(len(units), unitsDelivered+8)
 		if end < len(units) && units[end-1] >= 0xd800 && units[end-1] <= 0xdbff {
@@ -1104,9 +1101,13 @@ func sendUnicodeText(text string, check func() error) error {
 					unitsDelivered += (int(events) + 1) / 2
 				}
 			}
-			return report(err)
+			return err
 		}
+		pause := time.Duration(end-unitsDelivered) * 3 * time.Millisecond
 		unitsDelivered = end
+		if unitsDelivered < len(units) {
+			time.Sleep(pause)
+		}
 	}
 	return nil
 }

@@ -640,7 +640,8 @@ func cmdForward(cfg globalConfig, args []string) error {
 
 func cmdGUI(cfg globalConfig, args []string) error {
 	if len(args) < 2 {
-		return fmt.Errorf("usage: rw gui <status|begin|end|observe|act|wait|lease-acquire|lease-release> <host> ...")
+		return protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone,
+			"missing GUI action or host", "Use rw gui <status|begin|end|observe|act|wait|lease-acquire|lease-release> <host> ...", nil)
 	}
 	action, host, rest := args[0], args[1], args[2:]
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -740,9 +741,12 @@ func cmdGUI(cfg globalConfig, args []string) error {
 		if err := sess.Call(ctx, "gui.act", p, &out); err != nil {
 			return err
 		}
-		display := fmt.Sprintf("[OK] delivered=%v mechanism=%s real_input=%v", out.Delivered, out.Mechanism, out.UsedRealInput)
-		if out.TextRunesDelivered != nil {
-			display += fmt.Sprintf(" text_runes_delivered=%d", *out.TextRunesDelivered)
+		display := fmt.Sprintf("delivered=%v mechanism=%s real_input=%v", out.Delivered, out.Mechanism, out.UsedRealInput)
+		if out.TextRunesInjected != nil {
+			display += fmt.Sprintf(" text_runes_injected=%d", *out.TextRunesInjected)
+		}
+		if out.TextRunesConfirmed != nil {
+			display += fmt.Sprintf(" text_runes_confirmed=%d", *out.TextRunesConfirmed)
 		}
 		return outputData(cfg, out, display)
 	case "wait":

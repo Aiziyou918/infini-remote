@@ -45,7 +45,7 @@ func (s *stubBackend) ValidateInput(snap *StoredSnapshot, screenX, screenY int, 
 	})
 }
 
-func (s *stubBackend) ActCoordinate(snap *StoredSnapshot, screenX, screenY int, params protocol.GUIActParams, _ func() error) error {
+func (s *stubBackend) ActCoordinate(snap *StoredSnapshot, screenX, screenY int, params protocol.GUIActParams, _ *textInputProgress, _ func() error) error {
 	return s.ValidateInput(snap, screenX, screenY, params)
 }
 

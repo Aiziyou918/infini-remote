@@ -33,6 +33,7 @@ var (
 	clsidCUIAutomation8   = windows.GUID{Data1: 0xe22ad333, Data2: 0xb25f, Data3: 0x460c, Data4: [8]byte{0x83, 0xd0, 0x05, 0x81, 0x10, 0x73, 0x95, 0xc9}}
 	iidIUIAutomation2     = windows.GUID{Data1: 0x34723aff, Data2: 0x0c9d, Data3: 0x49d0, Data4: [8]byte{0x98, 0x96, 0x7a, 0xb5, 0x2d, 0xf8, 0xcd, 0x8a}}
 	iidUIAutomationValue  = windows.GUID{Data1: 0xa94cd8b1, Data2: 0x0844, Data3: 0x4cd6, Data4: [8]byte{0x9d, 0x2d, 0x64, 0x05, 0x37, 0xab, 0x39, 0xe9}}
+	iidUIAutomationText   = windows.GUID{Data1: 0x32eba289, Data2: 0x3583, Data3: 0x42c9, Data4: [8]byte{0x9c, 0x59, 0x3b, 0x6d, 0x9a, 0x1e, 0x9b, 0x6a}}
 	iidUIAutomationInvoke = windows.GUID{Data1: 0xfb377fbe, Data2: 0x8ea6, Data3: 0x46d5, Data4: [8]byte{0x9c, 0x73, 0x64, 0x99, 0x64, 0x2d, 0x30, 0x59}}
 )
 
@@ -41,6 +42,7 @@ const (
 	comRelease = 2
 
 	uiaElementFromHandle     = 6
+	uiaGetFocusedElement     = 8
 	uiaControlViewWalker     = 14
 	uiaSetConnectionTimeout  = 61
 	uiaSetTransactionTimeout = 63
@@ -50,18 +52,22 @@ const (
 	uiaCurrentControlType  = 21
 	uiaCurrentName         = 23
 	uiaCurrentEnabled      = 28
+	uiaCurrentAutomationID = 29
 	uiaCurrentClassName    = 30
 	uiaCurrentPassword     = 35
 	uiaCurrentWindowHandle = 36
 	uiaCurrentOffscreen    = 38
 	uiaCurrentBounds       = 43
 
+	uiaParent          = 3
 	uiaFirstChild      = 4
 	uiaNextSibling     = 6
 	uiaInvoke          = 3
 	uiaSetValue        = 3
 	uiaCurrentValue    = 4
 	uiaCurrentReadOnly = 5
+	uiaDocumentRange   = 7
+	uiaRangeGetText    = 12
 )
 
 type uiaObject struct{ vtable *[64]uintptr }
@@ -75,6 +81,22 @@ func (o *uiaObject) call(slot int, args ...uintptr) uintptr {
 func uiaFailed(hresult uintptr) bool { return int32(hresult) < 0 }
 
 func withUIAutomation(rootHWND uintptr, use func(walker, root *uiaObject)) error {
+	return withUIAutomationClient(func(client *uiaObject) error {
+		var root, walker *uiaObject
+		if hr := client.call(uiaElementFromHandle, rootHWND, uintptr(unsafe.Pointer(&root))); uiaFailed(hr) || root == nil {
+			return fmt.Errorf("find UI Automation root: 0x%08x", uint32(hr))
+		}
+		defer root.call(comRelease)
+		if hr := client.call(uiaControlViewWalker, uintptr(unsafe.Pointer(&walker))); uiaFailed(hr) || walker == nil {
+			return fmt.Errorf("get UI Automation control view: 0x%08x", uint32(hr))
+		}
+		defer walker.call(comRelease)
+		use(walker, root)
+		return nil
+	})
+}
+
+func withUIAutomationClient(use func(client *uiaObject) error) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	hr, _, _ := procCoInitializeEx.Call(0, 0) // COINIT_MULTITHREADED
@@ -94,17 +116,7 @@ func withUIAutomation(rootHWND uintptr, use func(walker, root *uiaObject)) error
 	defer client.call(comRelease)
 	client.call(uiaSetConnectionTimeout, 300)
 	client.call(uiaSetTransactionTimeout, 300)
-	var root, walker *uiaObject
-	if hr := client.call(uiaElementFromHandle, rootHWND, uintptr(unsafe.Pointer(&root))); uiaFailed(hr) || root == nil {
-		return fmt.Errorf("find UI Automation root: 0x%08x", uint32(hr))
-	}
-	defer root.call(comRelease)
-	if hr := client.call(uiaControlViewWalker, uintptr(unsafe.Pointer(&walker))); uiaFailed(hr) || walker == nil {
-		return fmt.Errorf("get UI Automation control view: 0x%08x", uint32(hr))
-	}
-	defer walker.call(comRelease)
-	use(walker, root)
-	return nil
+	return use(client)
 }
 
 func walkUIAutomation(walker, root *uiaObject, visit func(*uiaObject) bool) {

@@ -25,7 +25,7 @@ Linux 调用方通过 `rw` 的 CLI 或 MCP 入口发起请求，`rwd serve` 把�
 
 **有人在场时不抢输入。** AI 开始使用桌面时，屏幕上就显示使用提示，直到这次任务的桌面操作全部结束；期间人可以照常操作。被控端优先调用控件接口，不动键鼠。必须使用真实键鼠时，租约只覆盖执行动作的短暂时间，AI 观察和思考期间不占用桌面。worker 先在不抢焦点的情况下重新截取目标窗口、核对画面，等最近一两秒没有真人输入，再取得租约：使用提示切换到操作状态，记下当前的前台窗口和鼠标位置，激活目标窗口并执行动作；完成后恢复原样，提示回到平时状态。底层输入钩子区分注入输入与真人输入，检测到真人输入即停止并让出控制，旧引用随之失效。无人值守要求会话保持活动、不锁屏。完整原则见[需求与价值](requirements.md#桌面操作原则)。[低级鼠标钩子数据](https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-msllhookstruct)
 
-首次观察即开始一次桌面使用，调用方也可以提前调用 `gui.use_begin`。屏幕上方的平时提示会保留到本次使用结束。短租约期间，屏幕边缘增加青紫光晕，提示卡显示“AI 正在操作桌面”和停止方式。提示除「结束」按钮外都可点击穿透，窗口全屏时隐藏，且不抢占焦点。整桌面截图可包含提示图层，窗口专用截图优先捕获目标窗口本身。截图结果包含 `usage_id` 和租约状态。
+首次观察即开始一次桌面使用，调用方也可以提前调用 `gui.use_begin`。顶部提示与屏幕边缘的青紫光晕会一起保留到本次使用结束。短租约期间，提示卡改为显示“AI 正在操作桌面”和停止方式。提示除「结束」按钮外都可点击穿透，前台全屏时一并隐藏，且不抢占焦点。Windows 提示层配置为从桌面画面捕获中排除，观察结果通过 `usage_id`、`overlay_visible` 和 `lease_active` 报告状态。[Microsoft 窗口显示关联](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowdisplayaffinity)
 
 调用方结束任务时调用 `gui.use_end`，可附带 `usage_id`，以免结束新的使用。桌面操作闲置两分钟后，worker 自动结束使用。真人点击提示上的「结束」时，后续桌面调用需要显式开始一次新的使用，旧画面引用和使用编号随即作废。MCP 通过 `remote_gui_lease` 的 `begin_use` 和 `end_use` 调用这两个方法。
 
@@ -35,13 +35,15 @@ Linux 调用方通过 `rw` 的 CLI 或 MCP 入口发起请求，`rwd serve` 把�
 
 控件写入会回读活跃值，并返回 `save_verification_required`。应用的未保存标记和关闭提示取决于应用自身，涉及持久化时还应验证文件已保存。
 
-键盘输入文本的结果和部分完成的错误明细包含 `text_runes_delivered`，用于从已发送的字符继续。
+键盘文本分段注入，`text_runes_injected` 表示系统接受的字符数。能从目标控件读回并匹配输入前缀时，结果或错误明细提供 `text_runes_confirmed`。兼容字段 `text_runes_delivered` 同样表示这个已确认数。后续输入从已确认的进度继续，没有确认数时先重新观察目标控件。
+
+目标完全被前台窗口遮挡而 Windows 拒绝直接激活时，worker 可在同一租约内点击唯一匹配的任务栏按钮。点击前核对控件归属、位置和画面，点击后确认实际前台。自动隐藏或合并的按钮无法核对时，调用方可用控件接口，或请使用者切换窗口。
 
 ## 首个验证与后续平台
 
 1. **控件路径。** 在已登录的 Windows 会话准备一份记事本临时文档。Linux AI 从快照取得编辑区编号，请 Windows 写入一个唯一的中文标记，再从返回的截图或控件值确认内容只出现一次。整个过程从 Linux 工具调用完成。
 2. **坐标路径。** 在 Windows 画图的空白画布上，AI 从缩小后的截图选择一个像素，请求落笔。核对返回的新截图在预期位置出现笔迹。再将画图窗口移动，重发基于旧位置的点击，核对被控端拒绝且桌面没有额外笔迹。
 3. **回控与恢复。** 将 noVNC 置于待点击位置上方，验证请求没有把点击送入 noVNC。另在动作投递后中断连接，核对重连后可以观察结果，相同请求不会再次执行。
-4. **租约与让出。** AI 执行真实键鼠动作期间，在 Windows 上移动真实鼠标，核对 AI 立即停止、光晕消失、提示回到平时状态，基于旧快照的后续动作被拒绝。另在有人持续操作时发起动作，核对 worker 等到桌面空闲才激活目标窗口，动作完成后前台窗口和鼠标位置恢复原样。再核对使用提示从首次观察一直显示到任务结束，期间人可以照常操作，点击「结束」后 AI 的后续桌面操作被拒绝。
+4. **租约与让出。** AI 执行真实键鼠动作期间，在 Windows 上移动真实鼠标，核对 AI 立即停止、提示文字回到平时状态且光晕持续，基于旧快照的后续动作被拒绝。另在有人持续操作时发起动作，核对 worker 等到桌面空闲才激活目标窗口，动作完成后前台窗口和鼠标位置恢复原样。再核对提示和光晕从首次观察一直显示到任务结束，期间人可以照常操作，点击「结束」后 AI 的后续桌面操作被拒绝。
 
 通过这四项即可判断 Linux → Windows 第一版是否值得推进。Linux 目标端可评估 AT-SPI 控件信息及 Wayland 的截屏、输入授权，macOS 可评估 ScreenCaptureKit 和 Accessibility。三平台共用观察、动作和结果的契约，分别验证平台权限和应用覆盖范围。独立键鼠可以作为今后单独评估的能力。[Linux AT-SPI](https://gnome.pages.gitlab.gnome.org/at-spi2-core/libatspi/) · [Wayland 桌面授权接口](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.RemoteDesktop.html) · [Apple 窗口截图示例](https://developer.apple.com/documentation/screencapturekit/capturing-screen-content-in-macos) · [macOS 辅助功能授权](https://support.apple.com/guide/mac-help/allow-accessibility-apps-to-access-your-mac-mh43185/mac)

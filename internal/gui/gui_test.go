@@ -78,7 +78,7 @@ func (m *mockGUIBackend) ValidateInput(snap *StoredSnapshot, screenX, screenY in
 	return nil
 }
 
-func (m *mockGUIBackend) ActCoordinate(snap *StoredSnapshot, screenX, screenY int, params protocol.GUIActParams, checkLease func() error) error {
+func (m *mockGUIBackend) ActCoordinate(snap *StoredSnapshot, screenX, screenY int, params protocol.GUIActParams, _ *textInputProgress, checkLease func() error) error {
 	if err := checkLease(); err != nil {
 		return err
 	}

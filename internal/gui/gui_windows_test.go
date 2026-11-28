@@ -10,6 +10,7 @@ import (
 	"image/png"
 	"runtime"
 	"slices"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -70,9 +71,9 @@ func TestWindowsRealGUIBackendObserveAndLeaseMonitor(t *testing.T) {
 	backend.mu.Lock()
 	overlay := backend.overlay
 	backend.mu.Unlock()
-	for hwnd := range overlay.glows {
-		if visible, _, _ := procIsWindowVisible.Call(hwnd); visible != 0 {
-			t.Fatal("the glow appeared before the lease")
+	for _, hwnd := range overlay.windows {
+		if visible, _, _ := procIsWindowVisible.Call(hwnd); visible == 0 {
+			t.Fatal("the notice or glow was hidden before the lease")
 		}
 	}
 	if err := b.WaitForIdle(func() error { return nil }); err != nil {
@@ -162,6 +163,11 @@ func TestWindowsRealGUIBackendObserveAndLeaseMonitor(t *testing.T) {
 	if !b.OverlayVisible() || backend.monitor != nil {
 		t.Fatal("the notice should outlive the lease and its input hooks")
 	}
+	for _, hwnd := range overlay.windows {
+		if visible, _, _ := procIsWindowVisible.Call(hwnd); visible == 0 {
+			t.Fatal("releasing the lease hid part of the persistent use overlay")
+		}
+	}
 	for hwnd, rect := range overlay.buttons {
 		x, y := (rect.Left+rect.Right)/2, (rect.Top+rect.Bottom)/2
 		if !backend.pointOnUsageButton(int(x), int(y)) {
@@ -192,6 +198,11 @@ func TestWindowsInputMonitoringFailsClosed(t *testing.T) {
 	state.lastSeen.Store(0xfffffff0)
 	state.lastPhysical.Store(0xfffffff0)
 	monitor := &desktopInputMonitor{state: state}
+	if !isWorkerInput(llmhfInjected, llmhfInjected, desktopInputMarker) ||
+		isWorkerInput(llmhfInjected, llmhfInjected, 0) ||
+		isWorkerInput(0, llmhfInjected, desktopInputMarker) {
+		t.Fatal("non-worker desktop input must count as user input")
+	}
 	monitor.observe(0x10, true, "injected")
 	if state.lastPhysical.Load() != 0xfffffff0 || !monitor.confirms(0x10, true) {
 		t.Fatal("injected input was counted as physical or left unexplained")
@@ -227,6 +238,40 @@ func TestWindowsForegroundProtectionAndTextProgress(t *testing.T) {
 	}
 	// Probe the optional OS API without reading titles or issuing media commands.
 	_ = foregroundVideoPlaying()
+}
+
+func TestWindowsTextReadbackReportsOnlyVerifiedPrefix(t *testing.T) {
+	for _, test := range []struct {
+		before, after, want string
+		count               int
+		ok                  bool
+	}{
+		{"", "123", "12345", 3, true},
+		{"prefix tail", "prefix 🙂中tail", "🙂中文字", 2, true},
+		{"tail", "12Xtail", "12345", 0, false},
+		{"existing", "existing", "existing", 0, false},
+		{"", "", "12345", 0, true},
+	} {
+		count, ok := confirmedTextPrefix([]rune(test.before), []rune(test.after), []rune(test.want))
+		if ok != test.ok || (ok && count != test.count) {
+			t.Errorf("matched progress = %d/%v, want %d/%v for %+v", count, ok, test.count, test.ok, test)
+		}
+	}
+}
+
+func TestWindowsTaskbarMatchesOnlyUnambiguousWindows(t *testing.T) {
+	appID := "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"
+	title := "notes.txt - Notepad"
+	if !taskbarButtonMatches("Notepad, 1 running window", "Appid: "+appID, title, appID, true, true) ||
+		!taskbarButtonMatches(title+" - 1 running window", "", title, "", true, true) {
+		t.Fatal("a unique app ID or title did not identify its taskbar button")
+	}
+	if taskbarButtonMatches("Notepad, 2 running windows", "Appid: "+appID, title, appID, true, false) ||
+		taskbarButtonMatches("Notepad, 2 running windows", "Appid: "+appID, title, appID, true, true) ||
+		taskbarButtonMatches("unrelated "+title, "", title, "", true, true) ||
+		taskbarButtonMatches(title, "", title, "", false, true) {
+		t.Fatal("an ambiguous or unrelated taskbar button was accepted")
+	}
 }
 
 func TestWindowsGlowFallsOffIntoTransparentInterior(t *testing.T) {
@@ -294,9 +339,12 @@ func TestWindowsLeaseRestoresForegroundAndStacking(t *testing.T) {
 	type testWindows struct {
 		hwnd [3]uintptr
 		tid  uint32
+		edit uintptr
 	}
 	started := make(chan testWindows, 1)
 	done := make(chan struct{})
+	focused := make(chan struct{}, 1)
+	const wmFocusTestEdit = 0x8070
 	go func() {
 		defer close(done)
 		runtime.LockOSThread()
@@ -305,8 +353,15 @@ func TestWindowsLeaseRestoresForegroundAndStacking(t *testing.T) {
 		for i := range fixture.hwnd {
 			label := windows.StringToUTF16Ptr("Infini Remote focus test")
 			class := windows.StringToUTF16Ptr("Static")
-			hwnd, _, _ := procCreateWindowExW.Call(wsExToolWindow, uintptr(unsafe.Pointer(class)),
-				uintptr(unsafe.Pointer(label)), wsPopup, uintptr(40+i*30), uintptr(80+i*30), 150, 65, 0, 0, 0, 0)
+			style := uintptr(wsExToolWindow)
+			x, y, width, height := 40+i*30, 80+i*30, 150, 65
+			if i == 0 {
+				style = 0x00040000 // WS_EX_APPWINDOW
+			} else if i == 2 {
+				x, y, width, height = 30, 70, 240, 130
+			}
+			hwnd, _, _ := procCreateWindowExW.Call(style, uintptr(unsafe.Pointer(class)),
+				uintptr(unsafe.Pointer(label)), wsPopup, uintptr(x), uintptr(y), uintptr(width), uintptr(height), 0, 0, 0, 0)
 			if hwnd == 0 {
 				started <- testWindows{}
 				return
@@ -315,6 +370,10 @@ func TestWindowsLeaseRestoresForegroundAndStacking(t *testing.T) {
 			defer procDestroyWindow.Call(hwnd)
 			procShowWindow.Call(hwnd, swShowNoActivate)
 		}
+		editClass := windows.StringToUTF16Ptr("Edit")
+		empty := windows.StringToUTF16Ptr("")
+		fixture.edit, _, _ = procCreateWindowExW.Call(0, uintptr(unsafe.Pointer(editClass)), uintptr(unsafe.Pointer(empty)),
+			0x50000080, 5, 5, 120, 26, fixture.hwnd[0], 0, 0, 0)
 		started <- fixture
 		var msg winMsg
 		for {
@@ -322,6 +381,12 @@ func TestWindowsLeaseRestoresForegroundAndStacking(t *testing.T) {
 			if int32(value) <= 0 {
 				return
 			}
+			if msg.Hwnd == 0 && msg.Message == wmFocusTestEdit {
+				user32DLL.NewProc("SetFocus").Call(fixture.edit)
+				focused <- struct{}{}
+				continue
+			}
+			procTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
 			procDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
 		}
 	}()
@@ -361,6 +426,9 @@ func TestWindowsLeaseRestoresForegroundAndStacking(t *testing.T) {
 	if originalPrevious != fixture.hwnd[1] {
 		t.Fatalf("unexpected original z-order: %x", originalPrevious)
 	}
+	if !windowCoveredByForeground(target, front) {
+		t.Fatal("the fixture should be completely covered by its foreground window")
+	}
 	if err := backend.StartLeaseMonitor(func(string) {}, time.Now().Add(3*time.Second)); err != nil {
 		t.Fatal(err)
 	}
@@ -371,7 +439,54 @@ func TestWindowsLeaseRestoresForegroundAndStacking(t *testing.T) {
 	if err != nil || !activated {
 		t.Fatalf("could not activate the target window: activated=%v err=%v", activated, err)
 	}
+	procPostThreadMessageW.Call(uintptr(fixture.tid), wmFocusTestEdit, 0, 0)
+	select {
+	case <-focused:
+	case <-time.After(time.Second):
+		t.Fatal("the test edit control did not get a focus request")
+	}
+	if fixture.edit == 0 {
+		t.Fatal("the test edit control could not be created")
+	}
+	guard := func() error {
+		if err := quiet(); err != nil {
+			return err
+		}
+		if reason := lease.yieldReason.Load(); reason != nil {
+			return errors.New(*reason)
+		}
+		return backend.validateForeground(target)
+	}
+	text := strings.Repeat("1234567890", 50)
+	var full textInputProgress
+	if err := typeDesktopText(target, text, lease.expires, &full, guard); err != nil ||
+		full.injected != len(text) || full.confirmed == nil || *full.confirmed != len(text) {
+		raw, _ := desktopLastInput()
+		yield := ""
+		if reason := lease.yieldReason.Load(); reason != nil {
+			yield = *reason
+		}
+		t.Fatalf("the complete text was not verified: injected=%d confirmed=%v err=%v hook=%d physical=%d system=%d yield=%s", full.injected, full.confirmed, err,
+			monitor.state.lastSeen.Load(), monitor.state.lastPhysical.Load(), raw, yield)
+	}
+	var part textInputProgress
+	calls := 0
+	err = typeDesktopText(target, "abcdefghijklmnopqrst", lease.expires, &part, func() error {
+		calls++
+		if calls > 1 {
+			return desktopBusy()
+		}
+		return guard()
+	})
+	value := getControlTextSafe(fixture.edit)
+	if err == nil || part.injected != 8 || part.confirmed == nil || *part.confirmed != 8 || value != text+"abcdefgh" {
+		t.Fatalf("partial progress and the edit value differ: injected=%d confirmed=%v value length=%d err=%v", part.injected, part.confirmed, len(value), err)
+	}
 	if reason := backend.StopLeaseMonitor(); reason != "" {
+		if reason == "input_monitor_unverified" {
+			input, _ := desktopLastInput()
+			t.Fatalf("the input monitor desynchronized after typing: hook %d system %d", monitor.state.lastSeen.Load(), input)
+		}
 		t.Skipf("desktop input interrupted the test: %s", reason)
 	}
 	if err := waitForActivation(func() bool {
@@ -379,6 +494,31 @@ func TestWindowsLeaseRestoresForegroundAndStacking(t *testing.T) {
 	}, func() error { return nil }, 500*time.Millisecond); err != nil {
 		t.Fatalf("the desktop lease did not restore focus and z-order: %v", err)
 	}
+	t.Run("taskbar fallback", func(t *testing.T) {
+		if _, ok := findTaskbarButton(target); !ok {
+			t.Skip("the interactive shell did not expose the fixture's taskbar button")
+		}
+		if err := backend.WaitForIdle(func() error { return nil }); err != nil {
+			t.Skipf("desktop is in use: %v", err)
+		}
+		monitor = backend.monitor
+		if err := backend.StartLeaseMonitor(func(string) {}, time.Now().Add(3*time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		backend.mu.Lock()
+		taskbarLease := backend.hookState
+		backend.mu.Unlock()
+		taskbarLease.activated.Store(target)
+		taskbarLease.previousWindow.Store(originalPrevious)
+		t.Cleanup(func() { backend.StopLeaseMonitor() })
+		clicked, err := backend.tryTaskbarActivate(target, front, taskbarLease, quiet)
+		if err != nil || !clicked {
+			t.Fatalf("the identified taskbar button could not be clicked: %v", err)
+		}
+		if err := waitForActivation(func() bool { return currentForeground() == target }, quiet, 350*time.Millisecond); err != nil {
+			t.Fatalf("the verified taskbar button did not activate its window: %v", err)
+		}
+	})
 }
 
 func TestWindowsKeyChordRejectsUnknownNames(t *testing.T) {

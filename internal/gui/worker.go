@@ -50,7 +50,7 @@ type Backend interface {
 	ValidateSnapshotStillValid(snap *StoredSnapshot) error
 	ActControl(snap *StoredSnapshot, ctrl *StoredControl, params protocol.GUIActParams) (string, error)
 	ValidateInput(snap *StoredSnapshot, screenX, screenY int, params protocol.GUIActParams) error
-	ActCoordinate(snap *StoredSnapshot, screenX, screenY int, params protocol.GUIActParams, checkLease func() error) error
+	ActCoordinate(snap *StoredSnapshot, screenX, screenY int, params protocol.GUIActParams, progress *textInputProgress, checkLease func() error) error
 	WaitForIdle(checkUse func() error) error
 	StartUsage(onUserEnd func()) error
 	StopUsage()
@@ -58,6 +58,11 @@ type Backend interface {
 	StartLeaseMonitor(onHumanYield func(reason string), expiresAt time.Time) error
 	StopLeaseMonitor() string // Physical input observed before teardown, if any.
 	Close()
+}
+
+type textInputProgress struct {
+	injected  int
+	confirmed *int
 }
 
 // StoredSnapshot is cached by the GUI worker until replaced, expired, or invalidated by human yield/session change.
@@ -429,6 +434,7 @@ func (w *Worker) captureForUsage(params protocol.GUIObserveParams, usageID strin
 		return nil, nil, protocol.StaleGUIRefError("desktop session changed during capture", nil)
 	}
 	leaseActive := w.leaseActive
+	overlayVisible := w.backend.OverlayVisible()
 	humanYielded := w.humanYielded
 
 	snapID := "snap-" + uuid.NewString()[:8]
@@ -463,22 +469,23 @@ func (w *Worker) captureForUsage(params protocol.GUIObserveParams, usageID strin
 	}
 
 	res := &protocol.GUIObserveResult{
-		UsageID:      usageID,
-		SnapshotID:   snapID,
-		SessionEpoch: epoch,
-		ImageWidth:   capSnap.ImageWidth,
-		ImageHeight:  capSnap.ImageHeight,
-		ScreenBounds: capSnap.ScreenBounds,
-		WindowTitle:  capSnap.WindowTitle,
-		WindowBounds: capSnap.WindowBounds,
-		DPIScale:     capSnap.DPIScale,
-		ImageMime:    capSnap.ImageMime,
-		ImageToken:   imgToken,
-		ImageSHA256:  imgHash,
-		ImageSize:    int64(len(capSnap.ImageBytes)),
-		Controls:     pubControls,
-		LeaseActive:  leaseActive,
-		HumanYielded: humanYielded,
+		UsageID:        usageID,
+		SnapshotID:     snapID,
+		SessionEpoch:   epoch,
+		ImageWidth:     capSnap.ImageWidth,
+		ImageHeight:    capSnap.ImageHeight,
+		ScreenBounds:   capSnap.ScreenBounds,
+		WindowTitle:    capSnap.WindowTitle,
+		WindowBounds:   capSnap.WindowBounds,
+		DPIScale:       capSnap.DPIScale,
+		ImageMime:      capSnap.ImageMime,
+		ImageToken:     imgToken,
+		ImageSHA256:    imgHash,
+		ImageSize:      int64(len(capSnap.ImageBytes)),
+		Controls:       pubControls,
+		LeaseActive:    leaseActive,
+		OverlayVisible: overlayVisible,
+		HumanYielded:   humanYielded,
 	}
 	if params.InlineImage && len(capSnap.ImageBytes) > 0 {
 		res.ImageBase64 = base64.StdEncoding.EncodeToString(capSnap.ImageBytes)
@@ -535,7 +542,7 @@ func (w *Worker) Act(params protocol.GUIActParams) (*protocol.GUIActResult, []by
 		}
 		mechanism, err := w.backend.ActControl(snap, ctrl, params)
 		if err == nil {
-			return w.finishAct(params, mechanism, false, usageID)
+			return w.finishAct(params, mechanism, false, usageID, textInputProgress{})
 		}
 		var rpcErr *protocol.RPCError
 		if params.Action == "set_text" || !params.AllowRealInput || !errors.As(err, &rpcErr) ||
@@ -592,7 +599,8 @@ func (w *Worker) Act(params protocol.GUIActParams) (*protocol.GUIActResult, []by
 		}
 		return nil
 	}
-	if err := w.backend.ActCoordinate(snap, screenX, screenY, input, checkLease); err != nil {
+	var progress textInputProgress
+	if err := w.backend.ActCoordinate(snap, screenX, screenY, input, &progress, checkLease); err != nil {
 		var rpcErr *protocol.RPCError
 		humanYield := errors.As(err, &rpcErr) && rpcErr.Details["human_yielded"] == true
 		if acquired && !humanYield {
@@ -607,10 +615,10 @@ func (w *Worker) Act(params protocol.GUIActParams) (*protocol.GUIActResult, []by
 	if acquired && duration <= 0 {
 		w.endLease(generation, "")
 	}
-	return w.finishAct(params, mechanism, true, usageID)
+	return w.finishAct(params, mechanism, true, usageID, progress)
 }
 
-func (w *Worker) finishAct(params protocol.GUIActParams, mech string, usedReal bool, usageID string) (*protocol.GUIActResult, []byte, error) {
+func (w *Worker) finishAct(params protocol.GUIActParams, mech string, usedReal bool, usageID string, progress textInputProgress) (*protocol.GUIActResult, []byte, error) {
 	w.mu.Lock()
 	yielded := w.humanYielded
 	w.mu.Unlock()
@@ -623,8 +631,10 @@ func (w *Worker) finishAct(params protocol.GUIActParams, mech string, usedReal b
 		SaveVerificationRequired: !usedReal && (params.Action == "set_text" || params.Action == "type"),
 	}
 	if usedReal && params.Action == "type" {
-		count := utf8.RuneCountInString(params.Text)
-		res.TextRunesDelivered = &count
+		res.TextRunesInjected = &progress.injected
+		res.TextRunesConfirmed = progress.confirmed
+		res.TextRunesDelivered = progress.confirmed
+		res.Delivered = progress.confirmed != nil && *progress.confirmed == utf8.RuneCountInString(params.Text)
 	}
 	var rawImg []byte
 	if params.ObserveAfter && !yielded {
