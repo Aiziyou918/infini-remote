@@ -259,6 +259,57 @@ func TestWindowsTextReadbackReportsOnlyVerifiedPrefix(t *testing.T) {
 	}
 }
 
+func TestWindowsTextReadbackWaitsForLateCompletion(t *testing.T) {
+	for _, size := range []int{300, 1000} {
+		full := strings.Repeat("7", size)
+		started := time.Now()
+		confirmed, verification := confirmTypedText(func() (string, bool) {
+			if time.Since(started) < 425*time.Millisecond {
+				return full[:size/2], true
+			}
+			return full, true
+		}, "", []rune(full), 1100*time.Millisecond, 75*time.Millisecond)
+		if verification != protocol.GUITextSettled || confirmed == nil || *confirmed != size {
+			t.Fatalf("late input of %d characters was not confirmed: %v %v", size, confirmed, verification)
+		}
+	}
+	confirmed, verification := confirmTypedText(func() (string, bool) {
+		return "123", true
+	}, "", []rune("12345"), 90*time.Millisecond, 25*time.Millisecond)
+	if verification != protocol.GUITextPending || confirmed == nil || *confirmed != 3 {
+		t.Fatalf("an incomplete observation was announced as settled: %v %v", confirmed, verification)
+	}
+}
+
+func TestWindowsPointWaitsForDelayedStacking(t *testing.T) {
+	covering := protocol.StaleGUIRefError("occluded", map[string]any{"occluding_window": "test window"})
+	attempts := 0
+	hit, err := waitForVisiblePoint(func() (uintptr, error) {
+		attempts++
+		if attempts < 3 {
+			return 0, covering
+		}
+		return 71, nil
+	}, func() error { return nil }, 200*time.Millisecond)
+	if err != nil || hit != 71 || attempts != 3 {
+		t.Fatalf("the point was not rechecked after stacking changed: %x, %v (%d attempts)", hit, err, attempts)
+	}
+	interrupted := errors.New("human input")
+	attempts = 0
+	_, err = waitForVisiblePoint(func() (uintptr, error) {
+		attempts++
+		return 0, covering
+	}, func() error {
+		if attempts > 0 {
+			return interrupted
+		}
+		return nil
+	}, 200*time.Millisecond)
+	if !errors.Is(err, interrupted) || attempts != 1 {
+		t.Fatalf("the retry ignored a lease interruption: %v (%d attempts)", err, attempts)
+	}
+}
+
 func TestWindowsTaskbarMatchesOnlyUnambiguousWindows(t *testing.T) {
 	appID := "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"
 	title := "notes.txt - Notepad"
@@ -345,6 +396,7 @@ func TestWindowsLeaseRestoresForegroundAndStacking(t *testing.T) {
 	done := make(chan struct{})
 	focused := make(chan struct{}, 1)
 	const wmFocusTestEdit = 0x8070
+	const targetTitle = "Infini Remote focus target"
 	go func() {
 		defer close(done)
 		runtime.LockOSThread()
@@ -357,6 +409,7 @@ func TestWindowsLeaseRestoresForegroundAndStacking(t *testing.T) {
 			x, y, width, height := 40+i*30, 80+i*30, 150, 65
 			if i == 0 {
 				style = 0x00040000 // WS_EX_APPWINDOW
+				label = windows.StringToUTF16Ptr(targetTitle)
 			} else if i == 2 {
 				x, y, width, height = 30, 70, 240, 130
 			}
@@ -429,70 +482,91 @@ func TestWindowsLeaseRestoresForegroundAndStacking(t *testing.T) {
 	if !windowCoveredByForeground(target, front) {
 		t.Fatal("the fixture should be completely covered by its foreground window")
 	}
-	if err := backend.StartLeaseMonitor(func(string) {}, time.Now().Add(3*time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	backend.mu.Lock()
-	lease := backend.hookState
-	backend.mu.Unlock()
-	activated, err := backend.activateDesktopTarget(target, lease, quiet)
-	if err != nil || !activated {
-		t.Fatalf("could not activate the target window: activated=%v err=%v", activated, err)
-	}
-	procPostThreadMessageW.Call(uintptr(fixture.tid), wmFocusTestEdit, 0, 0)
-	select {
-	case <-focused:
-	case <-time.After(time.Second):
-		t.Fatal("the test edit control did not get a focus request")
-	}
 	if fixture.edit == 0 {
 		t.Fatal("the test edit control could not be created")
 	}
-	guard := func() error {
-		if err := quiet(); err != nil {
-			return err
+	startTyping := func() (*desktopLease, func() error) {
+		t.Helper()
+		if err := backend.WaitForIdle(func() error { return nil }); err != nil {
+			t.Skipf("desktop is in use: %v", err)
 		}
-		if reason := lease.yieldReason.Load(); reason != nil {
-			return errors.New(*reason)
+		monitor = backend.monitor
+		if err := backend.StartLeaseMonitor(func(string) {}, time.Now().Add(3*time.Second)); err != nil {
+			t.Fatal(err)
 		}
-		return backend.validateForeground(target)
+		lease, guard := backend.inputLeaseGuard(func() error { return nil })
+		if activated, err := backend.activateDesktopTarget(target, lease, guard); err != nil || !activated {
+			t.Fatalf("could not activate the target window: activated=%v err=%v", activated, err)
+		}
+		procPostThreadMessageW.Call(uintptr(fixture.tid), wmFocusTestEdit, 0, 0)
+		select {
+		case <-focused:
+		case <-time.After(time.Second):
+			t.Fatal("the test edit control did not get a focus request")
+		}
+		return lease, func() error {
+			if err := guard(); err != nil {
+				return err
+			}
+			return backend.validateForeground(target)
+		}
 	}
-	text := strings.Repeat("1234567890", 50)
-	var full textInputProgress
-	if err := typeDesktopText(target, text, lease.expires, &full, guard); err != nil ||
-		full.injected != len(text) || full.confirmed == nil || *full.confirmed != len(text) {
-		raw, _ := desktopLastInput()
-		yield := ""
-		if reason := lease.yieldReason.Load(); reason != nil {
-			yield = *reason
+	var releaseReason string
+	release := func() { releaseReason = backend.StopLeaseMonitor() }
+	verifyRestored := func() {
+		t.Helper()
+		if releaseReason != "" {
+			if releaseReason == "input_monitor_unverified" {
+				t.Fatal("the input monitor desynchronized after typing")
+			}
+			t.Skipf("the user took back the desktop during the test: %s", releaseReason)
 		}
-		t.Fatalf("the complete text was not verified: injected=%d confirmed=%v err=%v hook=%d physical=%d system=%d yield=%s", full.injected, full.confirmed, err,
-			monitor.state.lastSeen.Load(), monitor.state.lastPhysical.Load(), raw, yield)
+		if err := waitForActivation(func() bool {
+			return currentForeground() == front && previousApplicationWindow(target) == originalPrevious
+		}, func() error { return nil }, 500*time.Millisecond); err != nil {
+			t.Fatalf("the desktop lease did not restore focus and z-order: %v", err)
+		}
 	}
-	var part textInputProgress
+	var text string
+	for _, repeats := range []int{30, 100} {
+		lease, guard := startTyping()
+		chunk := strings.Repeat("1234567890", repeats)
+		full := textInputProgress{release: release}
+		err := typeDesktopText(target, chunk, lease.expires, &full, guard)
+		if releaseReason != "" && releaseReason != "input_monitor_unverified" {
+			t.Skipf("the user took back the desktop during the test: %s", releaseReason)
+		}
+		if err != nil || full.injected != len(chunk) || full.confirmed == nil || *full.confirmed != len(chunk) ||
+			full.verification != protocol.GUITextSettled {
+			t.Fatalf("text of length %d was not verified: injected=%d confirmed=%v verification=%s err=%v",
+				len(chunk), full.injected, full.confirmed, full.verification, err)
+		}
+		text += chunk
+		verifyRestored()
+	}
+	lease, guard := startTyping()
+	part := textInputProgress{release: release}
 	calls := 0
-	err = typeDesktopText(target, "abcdefghijklmnopqrst", lease.expires, &part, func() error {
+	err := typeDesktopText(target, "abcdefghijklmnopqrst", lease.expires, &part, func() error {
 		calls++
 		if calls > 1 {
 			return desktopBusy()
 		}
 		return guard()
 	})
-	value := getControlTextSafe(fixture.edit)
+	value, _ := getControlTextBounded(fixture.edit, maxObservedControlValue)
 	if err == nil || part.injected != 8 || part.confirmed == nil || *part.confirmed != 8 || value != text+"abcdefgh" {
 		t.Fatalf("partial progress and the edit value differ: injected=%d confirmed=%v value length=%d err=%v", part.injected, part.confirmed, len(value), err)
 	}
-	if reason := backend.StopLeaseMonitor(); reason != "" {
-		if reason == "input_monitor_unverified" {
-			input, _ := desktopLastInput()
-			t.Fatalf("the input monitor desynchronized after typing: hook %d system %d", monitor.state.lastSeen.Load(), input)
-		}
-		t.Skipf("desktop input interrupted the test: %s", reason)
+	verifyRestored()
+	fresh, err := backend.Observe(protocol.GUIObserveParams{WindowTitle: targetTitle, IncludeControls: true})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if err := waitForActivation(func() bool {
-		return currentForeground() == front && previousApplicationWindow(target) == originalPrevious
-	}, func() error { return nil }, 500*time.Millisecond); err != nil {
-		t.Fatalf("the desktop lease did not restore focus and z-order: %v", err)
+	if !slices.ContainsFunc(fresh.Controls, func(control StoredControl) bool {
+		return control.Handle == fixture.edit && control.Public.Value == value && !control.Public.ValueTruncated
+	}) {
+		t.Fatal("a fresh observation did not expose the complete edit value for recovery")
 	}
 	t.Run("taskbar fallback", func(t *testing.T) {
 		if _, ok := findTaskbarButton(target); !ok {
@@ -517,6 +591,41 @@ func TestWindowsLeaseRestoresForegroundAndStacking(t *testing.T) {
 		}
 		if err := waitForActivation(func() bool { return currentForeground() == target }, quiet, 350*time.Millisecond); err != nil {
 			t.Fatalf("the verified taskbar button did not activate its window: %v", err)
+		}
+	})
+	t.Run("restore minimized window", func(t *testing.T) {
+		if accepted, _, _ := procShowWindowAsync.Call(target, 7); accepted == 0 { // SW_SHOWMINNOACTIVE
+			t.Fatal("Windows did not minimize the owned test window")
+		}
+		if err := waitForActivation(func() bool { return isWindowMinimized(target) }, func() error { return nil }, 350*time.Millisecond); err != nil {
+			t.Fatal(err)
+		}
+		captured, err := backend.Observe(protocol.GUIObserveParams{WindowTitle: targetTitle, IncludeControls: true})
+		if err != nil || !captured.WindowMinimized || captured.WindowBounds != nil || len(captured.ImageBytes) != 0 {
+			t.Fatalf("minimized observation should be metadata only: %+v %v", captured, err)
+		}
+		snapshot := &StoredSnapshot{Captured: captured}
+		action := protocol.GUIActParams{Action: "restore"}
+		if _, err := backend.ActControl(snapshot, nil, action, nil); err == nil || !isWindowMinimized(target) {
+			t.Fatalf("the control restored without a lease: %v", err)
+		}
+		if err := backend.WaitForIdle(func() error { return nil }); err != nil {
+			t.Skipf("desktop is in use: %v", err)
+		}
+		monitor = backend.monitor
+		if err := backend.StartLeaseMonitor(func(string) {}, time.Now().Add(3*time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { backend.StopLeaseMonitor() })
+		foreground := currentForeground()
+		if mechanism, err := backend.ActControl(snapshot, nil, action, quiet); err != nil || mechanism != "window_api" {
+			t.Fatalf("the minimized window could not be restored under the lease: %s %v", mechanism, err)
+		}
+		if reason := backend.StopLeaseMonitor(); reason != "" {
+			t.Skipf("desktop input interrupted the test: %s", reason)
+		}
+		if isWindowMinimized(target) || currentForeground() != foreground {
+			t.Fatal("restoring the test window left the user foreground changed")
 		}
 	})
 }
@@ -604,14 +713,14 @@ func TestWindowsNativeAutomationAndForegroundGuard(t *testing.T) {
 	if edit == nil {
 		t.Fatalf("UI Automation did not enumerate the test Edit: %+v", controls)
 	}
-	mechanism, err := backend.ActControl(snapshot, edit, protocol.GUIActParams{Action: "set_text", Text: "中文 UIA"})
+	mechanism, err := backend.ActControl(snapshot, edit, protocol.GUIActParams{Action: "set_text", Text: "中文 UIA"}, nil)
 	if err != nil || mechanism != "ui_automation" || getControlTextSafe(fixtureWindow.edit) != "中文 UIA" {
 		t.Fatalf("UI Automation set and readback failed: %s, %v", mechanism, err)
 	}
 	var rpcErr *protocol.RPCError
 	labelBounds, _ := windowRect(fixtureWindow.label)
 	label := &StoredControl{Handle: fixtureWindow.label, Public: protocol.GUIControl{Class: "Static", Name: "initial", Bounds: controlImageBounds(snapshot.Captured, labelBounds)}}
-	_, err = backend.ActControl(snapshot, label, protocol.GUIActParams{Action: "set_text", Text: "wrong target"})
+	_, err = backend.ActControl(snapshot, label, protocol.GUIActParams{Action: "set_text", Text: "wrong target"}, nil)
 	if !errors.As(err, &rpcErr) || rpcErr.Code != protocol.ErrCapabilityUnavailable || getControlTextSafe(fixtureWindow.label) != "initial" {
 		t.Fatalf("unsupported control accepted a text write: %v", err)
 	}

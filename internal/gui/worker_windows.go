@@ -317,6 +317,13 @@ func (b *windowsBackend) Observe(params protocol.GUIObserveParams) (*CapturedSna
 	var winTitle string
 	var winBounds *protocol.Rect
 	captureRect := protocol.Rect{X: vx, Y: vy, W: vw, H: vh}
+	screenBounds := captureRect
+	dpi := 96.0
+	if procGetDpiForSystem.Find() == nil {
+		if d, _, _ := procGetDpiForSystem.Call(); d > 0 {
+			dpi = float64(d)
+		}
+	}
 
 	if params.WindowTitle != "" {
 		hwnd, title, rect, found := findWindowByTitle(params.WindowTitle)
@@ -325,6 +332,13 @@ func (b *windowsBackend) Observe(params protocol.GUIObserveParams) (*CapturedSna
 		}
 		targetHwnd = hwnd
 		winTitle = title
+		if isWindowMinimized(hwnd) {
+			return &CapturedSnapshot{
+				ScreenBounds: screenBounds, WindowHandle: hwnd, ForegroundWindow: foreground,
+				WindowTitle: title, WindowMinimized: true, WindowProcessID: windowsProcessID(hwnd),
+				DPIScale: dpi / 96.0,
+			}, nil
+		}
 		winBounds = &rect
 		captureRect = rect
 	} else if foreground != 0 {
@@ -366,13 +380,6 @@ func (b *windowsBackend) Observe(params protocol.GUIObserveParams) (*CapturedSna
 		}
 	}
 
-	dpi := 96.0
-	if procGetDpiForSystem.Find() == nil {
-		if d, _, _ := procGetDpiForSystem.Call(); d > 0 {
-			dpi = float64(d)
-		}
-	}
-
 	var controls []StoredControl
 	if params.IncludeControls {
 		enumRoot := targetHwnd
@@ -399,8 +406,9 @@ func (b *windowsBackend) Observe(params protocol.GUIObserveParams) (*CapturedSna
 		ImageMime:        mime,
 		ImageWidth:       img.Bounds().Dx(),
 		ImageHeight:      img.Bounds().Dy(),
-		ScreenBounds:     protocol.Rect{X: vx, Y: vy, W: vw, H: vh},
+		ScreenBounds:     screenBounds,
 		WindowHandle:     targetHwnd,
+		WindowProcessID:  windowsProcessID(targetHwnd),
 		ForegroundWindow: foreground,
 		OverlayRegions:   overlayRegions,
 		WindowTitle:      winTitle,
@@ -415,6 +423,16 @@ func (b *windowsBackend) ValidateSnapshotStillValid(snap *StoredSnapshot) error 
 		ok, _, _ := procIsWindow.Call(snap.Captured.WindowHandle)
 		if ok == 0 {
 			return protocol.StaleGUIRefError("target window no longer exists", map[string]any{"window_title": snap.Captured.WindowTitle})
+		}
+		if snap.Captured.WindowProcessID != 0 && windowsProcessID(snap.Captured.WindowHandle) != snap.Captured.WindowProcessID {
+			return protocol.StaleGUIRefError("the observed window identity changed", nil)
+		}
+		minimized := isWindowMinimized(snap.Captured.WindowHandle)
+		if minimized != snap.Captured.WindowMinimized {
+			return protocol.StaleGUIRefError("the target window's minimized state changed since observation", map[string]any{"window_minimized": minimized})
+		}
+		if minimized {
+			return nil
 		}
 		var wr winRect
 		r1, _, _ := procGetWindowRect.Call(snap.Captured.WindowHandle, uintptr(unsafe.Pointer(&wr)))
@@ -432,12 +450,12 @@ func (b *windowsBackend) ValidateSnapshotStillValid(snap *StoredSnapshot) error 
 	return nil
 }
 
-func (b *windowsBackend) ActControl(snap *StoredSnapshot, ctrl *StoredControl, params protocol.GUIActParams) (string, error) {
+func (b *windowsBackend) actControl(snap *StoredSnapshot, ctrl *StoredControl, params protocol.GUIActParams, beforeCall func() error) (string, error) {
 	if len(ctrl.uiaID) > 0 {
 		if err := b.checkUIPI(snapshotTarget(snap)); err != nil {
 			return "", err
 		}
-		mechanism, err := actAutomationControl(snap, ctrl, params)
+		mechanism, err := actAutomationControl(snap, ctrl, params, beforeCall)
 		var rpcErr *protocol.RPCError
 		if ctrl.Handle == 0 || !errors.As(err, &rpcErr) || rpcErr.Code != protocol.ErrCapabilityUnavailable {
 			return mechanism, err
@@ -469,6 +487,9 @@ func (b *windowsBackend) ActControl(snap *StoredSnapshot, ctrl *StoredControl, p
 			return "", protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, "text contains a NUL character", "", nil)
 		}
 		var result uintptr
+		if err := beforeCall(); err != nil {
+			return "", err
+		}
 		r, _, _ := procSendMessageTimeoutW.Call(ctrl.Handle, wmSetText, 0, uintptr(unsafe.Pointer(&u16[0])), smtoAbortIfHung, 2000, uintptr(unsafe.Pointer(&result)))
 		if r == 0 {
 			return "", protocol.OutcomeUnknownError("timed out or failed delivering text to the control", nil)
@@ -485,6 +506,9 @@ func (b *windowsBackend) ActControl(snap *StoredSnapshot, ctrl *StoredControl, p
 		return "control_api", nil
 	case "invoke", "click":
 		if class == "button" || strings.HasPrefix(class, "windowsforms10.button.") {
+			if err := beforeCall(); err != nil {
+				return "", err
+			}
 			var result uintptr
 			if r, _, _ := procSendMessageTimeoutW.Call(ctrl.Handle, bmClick, 0, 0, smtoAbortIfHung, 2000, uintptr(unsafe.Pointer(&result))); r != 0 {
 				return "control_api", nil
@@ -598,33 +622,21 @@ func (b *windowsBackend) validatePoint(target uintptr, x, y int) (uintptr, error
 	if hit == 0 {
 		return 0, protocol.StaleGUIRefError("no visible window at the target coordinate", nil)
 	}
-	if err := b.checkUIPI(hit); err != nil {
-		return 0, err
-	}
 	if target != 0 && hit != rootWindow(target) {
 		return 0, protocol.StaleGUIRefError("target coordinate is occluded by another window", map[string]any{
 			"occluding_window": getWindowText(hit), "screen_x": x, "screen_y": y,
 		})
 	}
+	if err := b.checkUIPI(hit); err != nil {
+		return 0, err
+	}
 	return hit, nil
 }
 
 func (b *windowsBackend) ActCoordinate(snap *StoredSnapshot, screenX, screenY int, params protocol.GUIActParams, progress *textInputProgress, checkLease func() error) error {
-	b.mu.Lock()
-	lease := b.hookState
-	b.mu.Unlock()
-	guard := func() error {
-		if lease != nil && (!lease.input.check() || lease.yieldReason.Load() != nil ||
-			lease.initialInput != lease.input.state.lastPhysical.Load()) {
-			return protocol.StaleGUIRefError("physical input or an unverified input monitor interrupted the desktop lease", map[string]any{"human_yielded": true})
-		}
-		return checkLease()
-	}
+	lease, guard := b.inputLeaseGuard(checkLease)
 	if err := guard(); err != nil {
 		return err
-	}
-	if lease == nil {
-		return protocol.StaleGUIRefError("the desktop lease has ended", nil)
 	}
 	if err := b.ValidateSnapshotStillValid(snap); err != nil {
 		return err
@@ -650,7 +662,14 @@ func (b *windowsBackend) ActCoordinate(snap *StoredSnapshot, screenX, screenY in
 	}
 	pointed := params.X != nil && params.Y != nil && params.Action != "key"
 	if pointed {
-		hit, err := b.validatePoint(snap.Captured.WindowHandle, screenX, screenY)
+		checkPoint := func() (uintptr, error) { return b.validatePoint(snap.Captured.WindowHandle, screenX, screenY) }
+		var hit uintptr
+		var err error
+		if activated {
+			hit, err = waitForVisiblePoint(checkPoint, guard, 220*time.Millisecond)
+		} else {
+			hit, err = checkPoint()
+		}
 		if err != nil {
 			return partial(err)
 		}
@@ -666,6 +685,9 @@ func (b *windowsBackend) ActCoordinate(snap *StoredSnapshot, screenX, screenY in
 		}
 		if activated {
 			if err := b.verifyPointImage(snap, *params.X, *params.Y); err != nil {
+				return partial(err)
+			}
+			if _, err := checkPoint(); err != nil {
 				return partial(err)
 			}
 		}
@@ -720,6 +742,9 @@ func (b *windowsBackend) ActCoordinate(snap *StoredSnapshot, screenX, screenY in
 func partialGUIError(err error, description string, details map[string]any) error {
 	if err == nil {
 		return nil
+	}
+	if details == nil {
+		details = make(map[string]any)
 	}
 	var rpcErr *protocol.RPCError
 	details["partial"] = true
@@ -856,19 +881,33 @@ func enumerateControls(rootHwnd uintptr, origin protocol.Rect, imgW, imgH int) [
 			return 1
 		}
 		cls := getClassName(hwnd)
+		role := inferWinRole(cls)
+		if role == "edit" {
+			const gwlStyle = ^uintptr(15) // -16
+			const esPassword = 0x20
+			style, _, _ := procGetWindowLongPtrW.Call(hwnd, gwlStyle)
+			if style&esPassword != 0 {
+				return 1
+			}
+		}
 		name := getControlTextSafe(hwnd)
+		value, valueTruncated := name, false
+		if role == "edit" {
+			value, valueTruncated = getControlTextBounded(hwnd, maxObservedControlValue)
+		}
 		en, _, _ := procIsWindowEnabled.Call(hwnd)
 		idx++
 		ctrls = append(ctrls, StoredControl{
 			Handle: hwnd,
 			Public: protocol.GUIControl{
-				Ref:     fmt.Sprintf("c%d", idx),
-				Name:    name,
-				Role:    inferWinRole(cls),
-				Class:   cls,
-				Value:   name,
-				Bounds:  controlImageBounds(layout, wr),
-				Enabled: en != 0,
+				Ref:            fmt.Sprintf("c%d", idx),
+				Name:           name,
+				Role:           role,
+				Class:          cls,
+				Value:          value,
+				ValueTruncated: valueTruncated,
+				Bounds:         controlImageBounds(layout, wr),
+				Enabled:        en != 0,
 			},
 		})
 		return 1
@@ -877,22 +916,28 @@ func enumerateControls(rootHwnd uintptr, origin protocol.Rect, imgW, imgH int) [
 	return ctrls
 }
 
+const maxObservedControlValue = 4096
+
 func getControlTextSafe(hwnd uintptr) string {
+	value, _ := getControlTextBounded(hwnd, 512)
+	return value
+}
+
+func getControlTextBounded(hwnd uintptr, limit uintptr) (string, bool) {
 	var length uintptr
 	r1, _, _ := procSendMessageTimeoutW.Call(hwnd, wmGetTextLength, 0, 0, smtoAbortIfHung, 200, uintptr(unsafe.Pointer(&length)))
 	if r1 == 0 || length == 0 {
-		return getWindowText(hwnd)
+		return getWindowText(hwnd), false
 	}
-	if length > 512 {
-		length = 512
-	}
+	truncated := length > limit
+	length = min(length, limit)
 	buf := make([]uint16, length+1)
 	var copied uintptr
 	r2, _, _ := procSendMessageTimeoutW.Call(hwnd, wmGetText, length+1, uintptr(unsafe.Pointer(&buf[0])), smtoAbortIfHung, 200, uintptr(unsafe.Pointer(&copied)))
 	if r2 == 0 {
-		return ""
+		return "", false
 	}
-	return windows.UTF16ToString(buf)
+	return windows.UTF16ToString(buf), truncated
 }
 
 func inferWinRole(cls string) string {
@@ -1094,6 +1139,7 @@ func sendUnicodeText(units []uint16, progress *textInputProgress, check func() e
 		for _, unit := range units[unitsDelivered:end] {
 			inputs = append(inputs, keyboardInput(0, unit, keyEventUnicode), keyboardInput(0, unit, keyEventUnicode|keyEventKeyUp))
 		}
+		nextBatch := time.Now().Add(time.Duration(end-unitsDelivered) * 2 * time.Millisecond)
 		if err := sendInputs(inputs); err != nil {
 			var rpcErr *protocol.RPCError
 			if errors.As(err, &rpcErr) {
@@ -1103,10 +1149,9 @@ func sendUnicodeText(units []uint16, progress *textInputProgress, check func() e
 			}
 			return err
 		}
-		pause := time.Duration(end-unitsDelivered) * 3 * time.Millisecond
 		unitsDelivered = end
 		if unitsDelivered < len(units) {
-			time.Sleep(pause)
+			time.Sleep(time.Until(nextBatch))
 		}
 	}
 	return nil

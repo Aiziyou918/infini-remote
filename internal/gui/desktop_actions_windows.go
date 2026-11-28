@@ -113,13 +113,7 @@ type foregroundFailure struct {
 var errForegroundTimeout = errors.New("the target did not become the foreground window in time")
 
 func (b *windowsBackend) desktopActivationAllowed(target uintptr) error {
-	if visible, _, _ := procIsWindowVisible.Call(target); visible == 0 {
-		return protocol.StaleGUIRefError("the target window is no longer visible", nil)
-	}
-	if minimized, _, _ := procIsIconic.Call(target); minimized != 0 {
-		return protocol.StaleGUIRefError("the target window is minimized", nil)
-	}
-	if err := onCurrentVirtualDesktop(target); err != nil {
+	if err := desktopTargetAvailable(target, false); err != nil {
 		return err
 	}
 	fg, _, _ := procGetForegroundWindow.Call()
@@ -133,6 +127,25 @@ func (b *windowsBackend) desktopActivationAllowed(target uintptr) error {
 		return protocol.NewError(protocol.ErrCapabilityUnavailable, false, protocol.SideEffectNone,
 			"Windows recently denied foreground activation", "Wait for the desktop state to change, ask the user to bring the target forward, or use a control action.", nil)
 	}
+	return b.foregroundPermission(fg)
+}
+
+func desktopTargetAvailable(target uintptr, allowMinimized bool) error {
+	if visible, _, _ := procIsWindowVisible.Call(target); visible == 0 {
+		return protocol.StaleGUIRefError("the target window is no longer visible", nil)
+	}
+	if !allowMinimized && isWindowMinimized(target) {
+		return protocol.StaleGUIRefError("the target window is minimized", map[string]any{"window_minimized": true})
+	}
+	return onCurrentVirtualDesktop(target)
+}
+
+func isWindowMinimized(hwnd uintptr) bool {
+	minimized, _, _ := procIsIconic.Call(hwnd)
+	return minimized != 0
+}
+
+func (b *windowsBackend) foregroundPermission(fg uintptr) error {
 	fullscreen := foregroundFillsMonitor(fg)
 	status := desktopNotificationState()
 	idle := b.inputState.physicalIdle()
@@ -264,10 +277,13 @@ func previousApplicationWindow(hwnd uintptr) uintptr {
 func (b *windowsBackend) restoreDesktopFocus(lease *desktopLease, quiet func() bool) {
 	target := lease.activated.Load()
 	fg, _, _ := procGetForegroundWindow.Call()
-	if target == 0 || target == rootWindow(lease.initialWindow) || rootWindow(fg) != target || !quiet() {
+	rootForeground, original := rootWindow(fg), rootWindow(lease.initialWindow)
+	protected := lease.protectedControl.Load()
+	if target == 0 || (!protected && (target == original || rootForeground != target)) || !quiet() {
 		return
 	}
-	if exists, _, _ := procIsWindow.Call(lease.initialWindow); exists != 0 {
+	if exists, _, _ := procIsWindow.Call(lease.initialWindow); exists != 0 && rootForeground != original &&
+		(rootForeground == target || (protected && windowRelatedTo(rootForeground, target))) {
 		restoring := func() error {
 			if !quiet() {
 				return desktopBusy()
@@ -295,7 +311,7 @@ func (b *windowsBackend) restoreDesktopFocus(lease *desktopLease, quiet func() b
 		}
 	}
 	previous := lease.previousWindow.Load()
-	if previous == 0 || previousApplicationWindow(target) == previous || !quiet() {
+	if target == original || previous == 0 || previousApplicationWindow(target) == previous || !quiet() {
 		return
 	}
 	if exists, _, _ := procIsWindow.Call(previous); exists == 0 {
@@ -308,6 +324,23 @@ func (b *windowsBackend) restoreDesktopFocus(lease *desktopLease, quiet func() b
 		const restoreFlags = 0x0001 | 0x0002 | 0x0010 | 0x0200 | 0x4000 // size, position, activation, owner order, async
 		procSetWindowPos.Call(target, previous, 0, 0, 0, 0, restoreFlags)
 	}
+}
+
+func windowRelatedTo(candidate, target uintptr) bool {
+	if candidate == 0 || target == 0 {
+		return false
+	}
+	pid := windowsProcessID(target)
+	if pid != 0 && windowsProcessID(candidate) == pid {
+		return true
+	}
+	for hwnd, depth := candidate, 0; hwnd != 0 && depth < 24; depth++ {
+		if hwnd == target {
+			return true
+		}
+		hwnd, _, _ = procGetWindow.Call(hwnd, 4) // GW_OWNER
+	}
+	return false
 }
 
 func waitForActivation(matches func() bool, guard func() error, timeout time.Duration) error {
@@ -324,6 +357,25 @@ func waitForActivation(matches func() bool, guard func() error, timeout time.Dur
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
+}
+
+func waitForVisiblePoint(check func() (uintptr, error), guard func() error, timeout time.Duration) (uintptr, error) {
+	var hit uintptr
+	var pointErr error
+	err := waitForActivation(func() bool {
+		hit, pointErr = check()
+		var rpcErr *protocol.RPCError
+		if errors.As(pointErr, &rpcErr) {
+			if _, occluded := rpcErr.Details["occluding_window"]; occluded {
+				return false
+			}
+		}
+		return true
+	}, guard, timeout)
+	if err != nil && !errors.Is(err, errForegroundTimeout) {
+		return 0, err
+	}
+	return hit, pointErr
 }
 
 func captureOrigin(snapshot *CapturedSnapshot) protocol.Rect {

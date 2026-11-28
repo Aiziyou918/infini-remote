@@ -31,6 +31,8 @@ type CapturedSnapshot struct {
 	OverlayRegions   []protocol.Rect
 	WindowTitle      string
 	WindowBounds     *protocol.Rect
+	WindowMinimized  bool
+	WindowProcessID  uint32
 	DPIScale         float64
 	Controls         []StoredControl
 }
@@ -48,7 +50,8 @@ type Backend interface {
 	Available() (bool, string)
 	Observe(params protocol.GUIObserveParams) (*CapturedSnapshot, error)
 	ValidateSnapshotStillValid(snap *StoredSnapshot) error
-	ActControl(snap *StoredSnapshot, ctrl *StoredControl, params protocol.GUIActParams) (string, error)
+	ValidateControl(snap *StoredSnapshot, params protocol.GUIActParams) error
+	ActControl(snap *StoredSnapshot, ctrl *StoredControl, params protocol.GUIActParams, checkLease func() error) (string, error)
 	ValidateInput(snap *StoredSnapshot, screenX, screenY int, params protocol.GUIActParams) error
 	ActCoordinate(snap *StoredSnapshot, screenX, screenY int, params protocol.GUIActParams, progress *textInputProgress, checkLease func() error) error
 	WaitForIdle(checkUse func() error) error
@@ -61,8 +64,10 @@ type Backend interface {
 }
 
 type textInputProgress struct {
-	injected  int
-	confirmed *int
+	injected     int
+	confirmed    *int
+	verification protocol.GUITextVerification
+	release      func()
 }
 
 // StoredSnapshot is cached by the GUI worker until replaced, expired, or invalidated by human yield/session change.
@@ -438,8 +443,11 @@ func (w *Worker) captureForUsage(params protocol.GUIObserveParams, usageID strin
 	humanYielded := w.humanYielded
 
 	snapID := "snap-" + uuid.NewString()[:8]
-	imgToken := "img-" + uuid.NewString()[:8]
-	imgHash := platform.SHA256Hex(capSnap.ImageBytes)
+	var imgToken, imgHash string
+	if len(capSnap.ImageBytes) != 0 {
+		imgToken = "img-" + uuid.NewString()[:8]
+		imgHash = platform.SHA256Hex(capSnap.ImageBytes)
+	}
 
 	if len(w.snapshots) >= 16 {
 		// Evict oldest snapshot.
@@ -469,23 +477,24 @@ func (w *Worker) captureForUsage(params protocol.GUIObserveParams, usageID strin
 	}
 
 	res := &protocol.GUIObserveResult{
-		UsageID:        usageID,
-		SnapshotID:     snapID,
-		SessionEpoch:   epoch,
-		ImageWidth:     capSnap.ImageWidth,
-		ImageHeight:    capSnap.ImageHeight,
-		ScreenBounds:   capSnap.ScreenBounds,
-		WindowTitle:    capSnap.WindowTitle,
-		WindowBounds:   capSnap.WindowBounds,
-		DPIScale:       capSnap.DPIScale,
-		ImageMime:      capSnap.ImageMime,
-		ImageToken:     imgToken,
-		ImageSHA256:    imgHash,
-		ImageSize:      int64(len(capSnap.ImageBytes)),
-		Controls:       pubControls,
-		LeaseActive:    leaseActive,
-		OverlayVisible: overlayVisible,
-		HumanYielded:   humanYielded,
+		UsageID:         usageID,
+		SnapshotID:      snapID,
+		SessionEpoch:    epoch,
+		ImageWidth:      capSnap.ImageWidth,
+		ImageHeight:     capSnap.ImageHeight,
+		ScreenBounds:    capSnap.ScreenBounds,
+		WindowTitle:     capSnap.WindowTitle,
+		WindowBounds:    capSnap.WindowBounds,
+		WindowMinimized: capSnap.WindowMinimized,
+		DPIScale:        capSnap.DPIScale,
+		ImageMime:       capSnap.ImageMime,
+		ImageToken:      imgToken,
+		ImageSHA256:     imgHash,
+		ImageSize:       int64(len(capSnap.ImageBytes)),
+		Controls:        pubControls,
+		LeaseActive:     leaseActive,
+		OverlayVisible:  overlayVisible,
+		HumanYielded:    humanYielded,
 	}
 	if params.InlineImage && len(capSnap.ImageBytes) > 0 {
 		res.ImageBase64 = base64.StdEncoding.EncodeToString(capSnap.ImageBytes)
@@ -525,8 +534,16 @@ func (w *Worker) Act(params protocol.GUIActParams) (*protocol.GUIActResult, []by
 		return nil, nil, err
 	}
 
+	windowAction := params.Action == "restore" || params.Action == "maximize"
+	if windowAction && (params.ControlRef != "" || params.X != nil || params.Y != nil || snap.Captured.WindowHandle == 0) {
+		return nil, nil, protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone,
+			"restore and maximize require a window-scoped snapshot without a control or coordinates", "Observe the target window by title.", nil)
+	}
+	if snap.Captured.WindowMinimized && !windowAction {
+		return nil, nil, protocol.StaleGUIRefError("the target window is minimized", map[string]any{"window_minimized": true})
+	}
 	input := params
-	if params.ControlRef != "" {
+	if params.ControlRef != "" || windowAction {
 		var ctrl *StoredControl
 		for i := range snap.Captured.Controls {
 			if snap.Captured.Controls[i].Public.Ref == params.ControlRef {
@@ -534,18 +551,33 @@ func (w *Worker) Act(params protocol.GUIActParams) (*protocol.GUIActResult, []by
 				break
 			}
 		}
-		if ctrl == nil {
+		if ctrl == nil && !windowAction {
 			return nil, nil, protocol.StaleGUIRefError("control_ref not found in snapshot", map[string]any{"control_ref": params.ControlRef})
 		}
 		if w.SessionEpoch() != epoch {
 			return nil, nil, protocol.StaleGUIRefError("desktop session changed before the control action", nil)
 		}
-		mechanism, err := w.backend.ActControl(snap, ctrl, params)
+		var mechanism string
+		var err error
+		if windowAction || params.Action == "click" || params.Action == "invoke" {
+			validate := func() error { return w.backend.ValidateControl(snap, params) }
+			if err := validate(); err != nil {
+				return nil, nil, err
+			}
+			generation, _, checkLease, leaseErr := w.startActionLease(snap, usageID, params.LeaseDurationMs, validate)
+			if leaseErr != nil {
+				return nil, nil, leaseErr
+			}
+			mechanism, err = w.backend.ActControl(snap, ctrl, params, checkLease)
+			w.endLease(generation, "")
+		} else {
+			mechanism, err = w.backend.ActControl(snap, ctrl, params, nil)
+		}
 		if err == nil {
 			return w.finishAct(params, mechanism, false, usageID, textInputProgress{})
 		}
 		var rpcErr *protocol.RPCError
-		if params.Action == "set_text" || !params.AllowRealInput || !errors.As(err, &rpcErr) ||
+		if windowAction || params.Action == "set_text" || !params.AllowRealInput || !errors.As(err, &rpcErr) ||
 			rpcErr.Code != protocol.ErrCapabilityUnavailable || rpcErr.SideEffectState != protocol.SideEffectNone {
 			return nil, nil, err
 		}
@@ -576,30 +608,16 @@ func (w *Worker) Act(params protocol.GUIActParams) (*protocol.GUIActResult, []by
 	if input.Action == "focus" && duration <= 0 {
 		duration = 2000 // Give the caller a short window for its follow-up action.
 	}
-	generation, acquired, err := w.acquireLease(protocol.GUILeaseParams{DurationMs: duration, UsageID: usageID}, func() error {
-		if w.SessionEpoch() != snap.SessionEpoch {
-			return protocol.StaleGUIRefError("desktop session changed while waiting for the user", nil)
-		}
-		if err := w.backend.ValidateSnapshotStillValid(snap); err != nil {
-			return err
-		}
+	generation, acquired, checkLease, err := w.startActionLease(snap, usageID, duration, func() error {
 		return w.backend.ValidateInput(snap, screenX, screenY, input)
 	})
 	if err != nil {
 		return nil, nil, err
 	}
-	checkLease := func() error {
-		w.mu.Lock()
-		defer w.mu.Unlock()
-		if w.usageBlocked || w.usageID != usageID {
-			return desktopUsageEnded()
-		}
-		if !w.leaseActive || w.leaseGeneration != generation || w.sessionEpoch != snap.SessionEpoch || !time.Now().Before(w.leaseExpiresAt) {
-			return protocol.StaleGUIRefError("desktop lease or snapshot is no longer active for this action", nil)
-		}
-		return nil
-	}
 	var progress textInputProgress
+	if input.Action == "type" {
+		progress.release = func() { w.endLease(generation, "") }
+	}
 	if err := w.backend.ActCoordinate(snap, screenX, screenY, input, &progress, checkLease); err != nil {
 		var rpcErr *protocol.RPCError
 		humanYield := errors.As(err, &rpcErr) && rpcErr.Details["human_yielded"] == true
@@ -618,6 +636,33 @@ func (w *Worker) Act(params protocol.GUIActParams) (*protocol.GUIActResult, []by
 	return w.finishAct(params, mechanism, true, usageID, progress)
 }
 
+func (w *Worker) startActionLease(snap *StoredSnapshot, usageID string, duration int64, validate func() error) (uint64, bool, func() error, error) {
+	generation, acquired, err := w.acquireLease(protocol.GUILeaseParams{DurationMs: duration, UsageID: usageID}, func() error {
+		if w.SessionEpoch() != snap.SessionEpoch {
+			return protocol.StaleGUIRefError("desktop session changed while waiting for the user", nil)
+		}
+		if err := w.backend.ValidateSnapshotStillValid(snap); err != nil {
+			return err
+		}
+		return validate()
+	})
+	if err != nil {
+		return 0, false, nil, err
+	}
+	checkLease := func() error {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if w.usageBlocked || w.usageID != usageID {
+			return desktopUsageEnded()
+		}
+		if !w.leaseActive || w.leaseGeneration != generation || w.sessionEpoch != snap.SessionEpoch || !time.Now().Before(w.leaseExpiresAt) {
+			return protocol.StaleGUIRefError("desktop lease or snapshot is no longer active for this action", nil)
+		}
+		return nil
+	}
+	return generation, acquired, checkLease, nil
+}
+
 func (w *Worker) finishAct(params protocol.GUIActParams, mech string, usedReal bool, usageID string, progress textInputProgress) (*protocol.GUIActResult, []byte, error) {
 	w.mu.Lock()
 	yielded := w.humanYielded
@@ -634,7 +679,9 @@ func (w *Worker) finishAct(params protocol.GUIActParams, mech string, usedReal b
 		res.TextRunesInjected = &progress.injected
 		res.TextRunesConfirmed = progress.confirmed
 		res.TextRunesDelivered = progress.confirmed
-		res.Delivered = progress.confirmed != nil && *progress.confirmed == utf8.RuneCountInString(params.Text)
+		res.TextVerification = progress.verification
+		res.Delivered = progress.verification == protocol.GUITextSettled &&
+			progress.confirmed != nil && *progress.confirmed == utf8.RuneCountInString(params.Text)
 	}
 	var rawImg []byte
 	if params.ObserveAfter && !yielded {

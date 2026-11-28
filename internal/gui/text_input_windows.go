@@ -3,6 +3,7 @@
 package gui
 
 import (
+	"errors"
 	"slices"
 	"strings"
 	"time"
@@ -14,15 +15,25 @@ import (
 )
 
 const maxTextReadback = 65536
-const textSettleBudget = 350 * time.Millisecond
+const (
+	textInputDrain      = 150 * time.Millisecond
+	textReadbackTimeout = 2500 * time.Millisecond
+	textReadbackQuiet   = 300 * time.Millisecond
+	textResumeHint      = "Re-observe the current control value before resuming. Readback counts describe an observation, and pending input may still reach the control."
+)
 
 func typeDesktopText(target uintptr, text string, expires time.Time, progress *textInputProgress, guard func() error) error {
 	want := []rune(text)
 	if len(want) == 0 {
 		zero := 0
 		progress.confirmed = &zero
+		progress.verification = protocol.GUITextSettled
+		if progress.release != nil {
+			progress.release()
+		}
 		return nil
 	}
+	progress.verification = protocol.GUITextUnavailable
 	var sendErr error
 	withFocusedTextReader(target, func(read func() (string, bool)) {
 		var before string
@@ -30,10 +41,8 @@ func typeDesktopText(target uintptr, text string, expires time.Time, progress *t
 		if read != nil && !strings.ContainsRune(text, '\r') {
 			before, known = read()
 		}
-		deadline := expires
-		if known {
-			deadline = deadline.Add(-min(textSettleBudget, max(0, time.Until(deadline)/3)))
-		}
+		drain := min(textInputDrain, max(0, time.Until(expires)/3))
+		deadline := expires.Add(-drain)
 		sendErr = sendUnicodeText(utf16.Encode(want), progress, func() error {
 			if err := guard(); err != nil {
 				return err
@@ -43,51 +52,76 @@ func typeDesktopText(target uintptr, text string, expires time.Time, progress *t
 			}
 			return nil
 		})
+		if progress.release != nil {
+			// Let already queued events reach the edit once. The monitor can still
+			// yield immediately during this pause. Readback itself uses no lease.
+			if sendErr == nil && progress.injected > 0 {
+				time.Sleep(min(drain, max(0, time.Until(expires))))
+			}
+			progress.release()
+		}
 		if known && progress.injected > 0 {
-			progress.confirmed = confirmTypedText(read, before, want[:progress.injected])
+			progress.confirmed, progress.verification = confirmTypedText(read, before, want[:progress.injected], textReadbackTimeout, textReadbackQuiet)
 		}
 	})
-	if sendErr == nil && (progress.confirmed == nil || *progress.confirmed == len(want)) {
+	if sendErr == nil && progress.verification != protocol.GUITextPending {
 		return nil
 	}
 	if progress.injected == 0 {
 		return sendErr
 	}
-	details := map[string]any{"text_runes_injected": progress.injected, "text_runes_requested": len(want)}
+	details := map[string]any{
+		"text_runes_injected": progress.injected, "text_runes_requested": len(want),
+		"text_verification": progress.verification,
+	}
 	if progress.confirmed != nil {
 		details["text_runes_confirmed"] = *progress.confirmed
 		details["text_runes_delivered"] = *progress.confirmed
 	}
 	if sendErr != nil {
-		return partialGUIError(sendErr, "text input did not complete", details)
+		err := partialGUIError(sendErr, "text input did not complete", details)
+		var rpcErr *protocol.RPCError
+		if errors.As(err, &rpcErr) {
+			rpcErr.RecoveryHint = textResumeHint
+		}
+		return err
 	}
 	details["partial"] = true
 	return protocol.NewError(protocol.ErrOutcomeUnknown, false, protocol.SideEffectApplied,
-		"the verified text differs from the requested text",
-		"Observe the target and use only the confirmed count when resuming.", details)
+		"the control did not settle on the submitted text before the readback deadline", textResumeHint, details)
 }
 
-func confirmTypedText(read func() (string, bool), before string, wanted []rune) *int {
-	deadline := time.Now().Add(textSettleBudget)
+func confirmTypedText(read func() (string, bool), before string, wanted []rune, timeout, quiet time.Duration) (*int, protocol.GUITextVerification) {
+	deadline := time.Now().Add(timeout)
 	baseline := []rune(normalizeControlText(before))
 	var confirmed *int
+	var lastText string
+	var stableSince time.Time
 	for {
 		if after, ok := read(); ok {
-			if count, matched := confirmedTextPrefix(baseline, []rune(normalizeControlText(after)), wanted); matched {
+			after = normalizeControlText(after)
+			now := time.Now()
+			if stableSince.IsZero() || after != lastText {
+				lastText, stableSince = after, now
+			}
+			if count, matched := confirmedTextPrefix(baseline, []rune(after), wanted); matched {
 				confirmed = &count
-				if count == len(wanted) {
-					break
+				if count == len(wanted) && now.Sub(stableSince) >= quiet {
+					return confirmed, protocol.GUITextSettled
 				}
 			} else {
 				confirmed = nil
 			}
+		} else {
+			stableSince = time.Time{}
+			confirmed = nil
 		}
 		if !time.Now().Before(deadline) {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	return confirmed
+	return confirmed, protocol.GUITextPending
 }
 
 // Infer a progress count only when the inserted text is the corresponding prefix.

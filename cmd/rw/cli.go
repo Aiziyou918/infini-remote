@@ -705,12 +705,18 @@ func cmdGUI(cfg globalConfig, args []string) error {
 				_ = os.WriteFile(*outFile, b, 0644)
 			}
 		}
-		return outputData(cfg, out, fmt.Sprintf("snapshot=%s epoch=%s usage=%s %dx%d controls=%d", out.SnapshotID, out.SessionEpoch, out.UsageID, out.ImageWidth, out.ImageHeight, len(out.Controls)))
+		display := fmt.Sprintf("snapshot=%s epoch=%s usage=%s", out.SnapshotID, out.SessionEpoch, out.UsageID)
+		if out.WindowMinimized {
+			display += " window_minimized=true"
+		} else {
+			display += fmt.Sprintf(" %dx%d controls=%d", out.ImageWidth, out.ImageHeight, len(out.Controls))
+		}
+		return outputData(cfg, out, display)
 	case "act":
 		fs := flag.NewFlagSet("gui act", flag.ContinueOnError)
 		snap := fs.String("snapshot", "", "snapshot_id")
 		epoch := fs.String("epoch", "", "session_epoch")
-		act := fs.String("action", "click", "action name")
+		act := fs.String("action", "click", "action name, such as click, invoke, type, restore, or maximize")
 		ctrl := fs.String("control", "", "control ref")
 		x := fs.Int("x", -1, "image x")
 		y := fs.Int("y", -1, "image y")
@@ -747,6 +753,9 @@ func cmdGUI(cfg globalConfig, args []string) error {
 		}
 		if out.TextRunesConfirmed != nil {
 			display += fmt.Sprintf(" text_runes_confirmed=%d", *out.TextRunesConfirmed)
+		}
+		if out.TextVerification != "" {
+			display += fmt.Sprintf(" text_verification=%s", out.TextVerification)
 		}
 		return outputData(cfg, out, display)
 	case "wait":

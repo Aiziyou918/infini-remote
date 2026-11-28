@@ -31,7 +31,9 @@ func (s *stubBackend) Observe(params protocol.GUIObserveParams) (*CapturedSnapsh
 
 func (s *stubBackend) ValidateSnapshotStillValid(snap *StoredSnapshot) error { return nil }
 
-func (s *stubBackend) ActControl(snap *StoredSnapshot, ctrl *StoredControl, params protocol.GUIActParams) (string, error) {
+func (s *stubBackend) ValidateControl(*StoredSnapshot, protocol.GUIActParams) error { return nil }
+
+func (s *stubBackend) ActControl(snap *StoredSnapshot, ctrl *StoredControl, params protocol.GUIActParams, _ func() error) (string, error) {
 	return "", protocol.CapabilityUnavailableError("gui_input", protocol.CapabilityStatus{
 		State:  protocol.CapUnsupported,
 		Reason: "desktop control input not implemented on " + runtime.GOOS,

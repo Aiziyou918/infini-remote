@@ -186,19 +186,25 @@ func (o *uiaObject) getBool(slot int) (value bool, ok bool) {
 }
 
 func (o *uiaObject) getString(slot, maxLength int) (string, bool) {
+	value, _, ok := o.getBoundedString(slot, maxLength)
+	return value, ok
+}
+
+func (o *uiaObject) getBoundedString(slot, maxLength int) (string, bool, bool) {
 	var value *uint16
 	if uiaFailed(o.call(slot, uintptr(unsafe.Pointer(&value)))) {
-		return "", false
+		return "", false, false
 	}
 	if value == nil {
-		return "", true
+		return "", false, true
 	}
 	defer procSysFreeString.Call(uintptr(unsafe.Pointer(value)))
 	length, _, _ := procSysStringLen.Call(uintptr(unsafe.Pointer(value)))
-	if maxLength >= 0 {
-		length = min(length, uintptr(maxLength))
+	truncated := maxLength >= 0 && length > uintptr(maxLength)
+	if truncated {
+		length = uintptr(maxLength)
 	}
-	return windows.UTF16ToString(unsafe.Slice(value, int(length))), true
+	return windows.UTF16ToString(unsafe.Slice(value, int(length))), truncated, true
 }
 
 func automationControls(hwnd uintptr, origin protocol.Rect, width, height int) []StoredControl {
@@ -221,8 +227,9 @@ func automationControls(hwnd uintptr, origin protocol.Rect, width, height int) [
 				invoke.call(comRelease)
 			}
 			var text string
+			var valueTruncated bool
 			if value != nil {
-				text, _ = value.getString(uiaCurrentValue, 512)
+				text, valueTruncated, _ = value.getBoundedString(uiaCurrentValue, maxObservedControlValue)
 				value.call(comRelease)
 			}
 			id := element.runtimeID()
@@ -246,7 +253,8 @@ func automationControls(hwnd uintptr, origin protocol.Rect, width, height int) [
 				Handle: native, uiaID: id,
 				Public: protocol.GUIControl{
 					Ref: fmt.Sprintf("uia%d", len(controls)+1), Name: name, Role: role, Class: class, Value: text, Enabled: enabled,
-					Bounds: controlImageBounds(layout, bounds),
+					ValueTruncated: valueTruncated,
+					Bounds:         controlImageBounds(layout, bounds),
 				},
 			})
 			return len(controls) == 80
@@ -255,7 +263,7 @@ func automationControls(hwnd uintptr, origin protocol.Rect, width, height int) [
 	return controls
 }
 
-func actAutomationControl(snap *StoredSnapshot, ctrl *StoredControl, params protocol.GUIActParams) (string, error) {
+func actAutomationControl(snap *StoredSnapshot, ctrl *StoredControl, params protocol.GUIActParams, beforeCall func() error) (string, error) {
 	var result error
 	found := false
 	err := withUIAutomation(snapshotTarget(snap), func(walker, root *uiaObject) {
@@ -271,7 +279,7 @@ func actAutomationControl(snap *StoredSnapshot, ctrl *StoredControl, params prot
 				result = protocol.StaleGUIRefError("UI Automation control name or position changed since observation", map[string]any{"control_ref": ctrl.Public.Ref})
 				return true
 			}
-			result = invokeAutomationPattern(element, params)
+			result = invokeAutomationPattern(element, params, beforeCall)
 			return true
 		})
 	})
@@ -287,7 +295,7 @@ func actAutomationControl(snap *StoredSnapshot, ctrl *StoredControl, params prot
 	return "ui_automation", nil
 }
 
-func invokeAutomationPattern(element *uiaObject, params protocol.GUIActParams) error {
+func invokeAutomationPattern(element *uiaObject, params protocol.GUIActParams, beforeCall func() error) error {
 	if enabled, _ := element.getBool(uiaCurrentEnabled); !enabled {
 		return controlUnavailable("the UI Automation control is disabled")
 	}
@@ -298,6 +306,9 @@ func invokeAutomationPattern(element *uiaObject, params protocol.GUIActParams) e
 			return controlUnavailable("the control does not expose UI Automation Invoke")
 		}
 		defer invoke.call(comRelease)
+		if err := beforeCall(); err != nil {
+			return err
+		}
 		if hr := invoke.call(uiaInvoke); uiaFailed(hr) {
 			return protocol.OutcomeUnknownError(fmt.Sprintf("UI Automation Invoke failed (0x%08x)", uint32(hr)), nil)
 		}
@@ -324,6 +335,9 @@ func invokeAutomationPattern(element *uiaObject, params protocol.GUIActParams) e
 			return controlUnavailable(fmt.Sprintf("allocate UI Automation text value: %v", err))
 		}
 		defer procSysFreeString.Call(bstr)
+		if err := beforeCall(); err != nil {
+			return err
+		}
 		if hr := value.call(uiaSetValue, bstr); uiaFailed(hr) {
 			return protocol.OutcomeUnknownError(fmt.Sprintf("UI Automation SetValue failed (0x%08x)", uint32(hr)), nil)
 		}

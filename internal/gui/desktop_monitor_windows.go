@@ -36,17 +36,18 @@ func desktopInputHeld() bool {
 }
 
 type desktopLease struct {
-	input          *desktopInputMonitor
-	expires        time.Time
-	onYield        func(string)
-	yieldReason    atomic.Pointer[string]
-	activated      atomic.Uintptr
-	previousWindow atomic.Uintptr
-	pointerUsed    atomic.Bool
-	initialWindow  uintptr
-	initialPointer winPoint
-	pointerKnown   bool
-	initialInput   uint32
+	input            *desktopInputMonitor
+	expires          time.Time
+	onYield          func(string)
+	yieldReason      atomic.Pointer[string]
+	activated        atomic.Uintptr
+	previousWindow   atomic.Uintptr
+	protectedControl atomic.Bool
+	pointerUsed      atomic.Bool
+	initialWindow    uintptr
+	initialPointer   winPoint
+	pointerKnown     bool
+	initialInput     uint32
 }
 
 func (l *desktopLease) yield(reason string) {

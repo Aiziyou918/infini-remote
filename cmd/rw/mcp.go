@@ -699,7 +699,7 @@ func mcpToolDefinitions() []map[string]any {
 		{"name": "remote_gui_observe", "description": "Capture a desktop or window and show the desktop-use notice. Pass usage_id to continue a specific use.", "inputSchema": obj(map[string]any{
 			"host": str, "usage_id": str, "window_title": str, "include_controls": bl, "max_width": num, "format": str,
 		}, "host")},
-		{"name": "remote_gui_act", "description": "Perform control or coordinate GUI action with shared-desktop lease and human-input yield.", "inputSchema": obj(map[string]any{
+		{"name": "remote_gui_act", "description": "Perform GUI actions with shared-desktop protection. Restore or maximize a window-scoped snapshot. Re-observe the control before resuming partial or unverified keyboard input.", "inputSchema": obj(map[string]any{
 			"host": str, "request_id": str, "snapshot_id": str, "session_epoch": str, "action": str, "control_ref": str, "x": num, "y": num, "text": str, "keys": str, "allow_real_input": bl, "observe_after": bl, "lease_duration_ms": num,
 		}, "host", "snapshot_id", "action")},
 		{"name": "remote_gui_lease", "description": "Begin or end desktop use, get status, or manage a short keyboard/mouse lease. Call end_use with the usage_id when the desktop part of the task is complete. After a user ends use, begin_use is required for a new task.", "inputSchema": obj(map[string]any{

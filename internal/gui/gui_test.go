@@ -3,6 +3,7 @@ package gui
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -12,22 +13,27 @@ import (
 )
 
 type mockGUIBackend struct {
-	windowMoved  bool
-	occluded     bool
-	controlText  string
-	lastClickX   int
-	lastClickY   int
-	onHumanYield func(string)
-	leaseStopped bool
-	leaseStarts  int
-	recentInput  bool
-	onUsageEnd   func()
-	usageVisible atomic.Bool
+	windowMoved     bool
+	occluded        bool
+	controlText     string
+	lastClickX      int
+	lastClickY      int
+	onHumanYield    func(string)
+	leaseStopped    bool
+	leaseStarts     int
+	recentInput     bool
+	onUsageEnd      func()
+	usageVisible    atomic.Bool
+	windowMinimized bool
+	invocations     int
 }
 
 func (m *mockGUIBackend) Name() string              { return "mock_gui" }
 func (m *mockGUIBackend) Available() (bool, string) { return true, "mock desktop active" }
 func (m *mockGUIBackend) Observe(params protocol.GUIObserveParams) (*CapturedSnapshot, error) {
+	if m.windowMinimized {
+		return &CapturedSnapshot{WindowHandle: 42, WindowTitle: "Notepad - Test", WindowMinimized: true}, nil
+	}
 	wb := &protocol.Rect{X: 100, Y: 200, W: 800, H: 600}
 	return &CapturedSnapshot{
 		ImageBytes:   []byte("fake-png-bytes"),
@@ -63,12 +69,70 @@ func (m *mockGUIBackend) ValidateSnapshotStillValid(snap *StoredSnapshot) error 
 	return nil
 }
 
-func (m *mockGUIBackend) ActControl(snap *StoredSnapshot, ctrl *StoredControl, params protocol.GUIActParams) (string, error) {
+func (m *mockGUIBackend) ValidateControl(*StoredSnapshot, protocol.GUIActParams) error { return nil }
+
+func (m *mockGUIBackend) ActControl(snap *StoredSnapshot, ctrl *StoredControl, params protocol.GUIActParams, checkLease func() error) (string, error) {
+	if checkLease != nil {
+		if err := checkLease(); err != nil {
+			return "", err
+		}
+	}
 	if params.Action == "set_text" {
 		m.controlText = params.Text
 		return "control_api", nil
 	}
+	m.invocations++
+	if params.Action == "restore" {
+		m.windowMinimized = false
+		return "window_api", nil
+	}
 	return "control_api", nil
+}
+
+func TestWindowAndInvokeActionsRequireQuietDesktop(t *testing.T) {
+	backend := &mockGUIBackend{recentInput: true}
+	worker := NewWorker(backend, nil)
+	t.Cleanup(func() { worker.endUsage("", false) })
+	observe := func() *protocol.GUIObserveResult {
+		t.Helper()
+		result, _, err := worker.Observe(protocol.GUIObserveParams{WindowTitle: "Notepad", IncludeControls: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	snap := observe()
+	// A direct editable-value write uses no shared desktop lease.
+	if _, _, err := worker.Act(protocol.GUIActParams{SnapshotID: snap.SnapshotID, ControlRef: "c1", Action: "set_text", Text: "value"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := worker.Act(protocol.GUIActParams{SnapshotID: snap.SnapshotID, ControlRef: "c1", Action: "invoke", AllowRealInput: true}); err == nil ||
+		backend.invocations != 0 || backend.leaseStarts != 0 {
+		t.Fatalf("busy desktop invoked a control or attempted physical fallback: %v", err)
+	}
+	backend.windowMinimized = true
+	snap = observe()
+	if !snap.WindowMinimized || snap.ImageToken != "" || snap.ImageSize != 0 {
+		t.Fatalf("minimized observation did not report metadata only: %+v", snap)
+	}
+	if _, _, err := worker.Act(protocol.GUIActParams{SnapshotID: snap.SnapshotID, Action: "restore"}); err == nil || !backend.windowMinimized {
+		t.Fatalf("busy desktop restored a minimized window: %v", err)
+	}
+	x, y := 0, 0
+	if _, _, err := worker.Act(protocol.GUIActParams{SnapshotID: snap.SnapshotID, Action: "click", X: &x, Y: &y}); err == nil ||
+		!strings.Contains(err.Error(), "minimized") {
+		t.Fatalf("minimized coordinate action did not explain the window state: %v", err)
+	}
+	backend.recentInput = false
+	if result, _, err := worker.Act(protocol.GUIActParams{SnapshotID: snap.SnapshotID, Action: "restore"}); err != nil || result.UsedRealInput ||
+		result.Mechanism != "window_api" || backend.windowMinimized || worker.Status().Active || backend.leaseStarts != 1 {
+		t.Fatalf("quiet desktop restore did not use and release its protected lease: %+v, %v", result, err)
+	}
+	snap = observe()
+	if result, _, err := worker.Act(protocol.GUIActParams{SnapshotID: snap.SnapshotID, ControlRef: "c1", Action: "invoke"}); err != nil || result.UsedRealInput ||
+		worker.Status().Active || backend.leaseStarts != 2 || backend.invocations != 2 {
+		t.Fatalf("quiet invocation did not use and release its protected lease: %+v, %v", result, err)
+	}
 }
 
 func (m *mockGUIBackend) ValidateInput(snap *StoredSnapshot, screenX, screenY int, params protocol.GUIActParams) error {

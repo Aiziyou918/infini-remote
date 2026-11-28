@@ -348,13 +348,14 @@ type Rect struct {
 }
 
 type GUIControl struct {
-	Ref     string `json:"ref"`
-	Name    string `json:"name"`
-	Role    string `json:"role"`
-	Class   string `json:"class,omitempty"`
-	Value   string `json:"value,omitempty"`
-	Bounds  Rect   `json:"bounds"`
-	Enabled bool   `json:"enabled"`
+	Ref            string `json:"ref"`
+	Name           string `json:"name"`
+	Role           string `json:"role"`
+	Class          string `json:"class,omitempty"`
+	Value          string `json:"value,omitempty"`
+	ValueTruncated bool   `json:"value_truncated,omitempty"`
+	Bounds         Rect   `json:"bounds"`
+	Enabled        bool   `json:"enabled"`
 }
 
 type GUIObserveParams struct {
@@ -367,31 +368,32 @@ type GUIObserveParams struct {
 }
 
 type GUIObserveResult struct {
-	UsageID        string       `json:"usage_id,omitempty"`
-	SnapshotID     string       `json:"snapshot_id"`
-	SessionEpoch   string       `json:"session_epoch"`
-	ImageWidth     int          `json:"image_width"`
-	ImageHeight    int          `json:"image_height"`
-	ScreenBounds   Rect         `json:"screen_bounds"`
-	WindowTitle    string       `json:"window_title,omitempty"`
-	WindowBounds   *Rect        `json:"window_bounds,omitempty"`
-	DPIScale       float64      `json:"dpi_scale"`
-	ImageMime      string       `json:"image_mime"`
-	ImageToken     string       `json:"image_token,omitempty"`
-	ImageSHA256    string       `json:"image_sha256,omitempty"`
-	ImageSize      int64        `json:"image_size,omitempty"`
-	ImageBase64    string       `json:"image_base64,omitempty"`
-	Controls       []GUIControl `json:"controls,omitempty"`
-	LeaseActive    bool         `json:"lease_active"`
-	OverlayVisible bool         `json:"overlay_visible"`
-	HumanYielded   bool         `json:"human_yielded,omitempty"`
+	UsageID         string       `json:"usage_id,omitempty"`
+	SnapshotID      string       `json:"snapshot_id"`
+	SessionEpoch    string       `json:"session_epoch"`
+	ImageWidth      int          `json:"image_width"`
+	ImageHeight     int          `json:"image_height"`
+	ScreenBounds    Rect         `json:"screen_bounds"`
+	WindowTitle     string       `json:"window_title,omitempty"`
+	WindowBounds    *Rect        `json:"window_bounds,omitempty"`
+	WindowMinimized bool         `json:"window_minimized,omitempty"`
+	DPIScale        float64      `json:"dpi_scale"`
+	ImageMime       string       `json:"image_mime"`
+	ImageToken      string       `json:"image_token,omitempty"`
+	ImageSHA256     string       `json:"image_sha256,omitempty"`
+	ImageSize       int64        `json:"image_size,omitempty"`
+	ImageBase64     string       `json:"image_base64,omitempty"`
+	Controls        []GUIControl `json:"controls,omitempty"`
+	LeaseActive     bool         `json:"lease_active"`
+	OverlayVisible  bool         `json:"overlay_visible"`
+	HumanYielded    bool         `json:"human_yielded,omitempty"`
 }
 
 type GUIActParams struct {
 	RequestID       string `json:"request_id"`
 	SnapshotID      string `json:"snapshot_id"`
 	SessionEpoch    string `json:"session_epoch"`
-	Action          string `json:"action"` // click, double_click, right_click, type, set_text, invoke, key, scroll, move, focus
+	Action          string `json:"action"` // click, double_click, right_click, type, set_text, invoke, key, scroll, move, focus, restore, maximize
 	ControlRef      string `json:"control_ref,omitempty"`
 	X               *int   `json:"x,omitempty"`
 	Y               *int   `json:"y,omitempty"`
@@ -404,16 +406,25 @@ type GUIActParams struct {
 }
 
 type GUIActResult struct {
-	Delivered                bool              `json:"delivered"`
-	Mechanism                string            `json:"mechanism"` // control_api, ui_automation, send_input, window_api
-	UsedRealInput            bool              `json:"used_real_input"`
-	HumanYielded             bool              `json:"human_yielded,omitempty"`
-	SaveVerificationRequired bool              `json:"save_verification_required,omitempty"`
-	TextRunesDelivered       *int              `json:"text_runes_delivered,omitempty"`
-	TextRunesInjected        *int              `json:"text_runes_injected,omitempty"`
-	TextRunesConfirmed       *int              `json:"text_runes_confirmed,omitempty"`
-	ObservedAfter            *GUIObserveResult `json:"observed_after,omitempty"`
+	Delivered                bool                `json:"delivered"`
+	Mechanism                string              `json:"mechanism"` // control_api, ui_automation, send_input, window_api
+	UsedRealInput            bool                `json:"used_real_input"`
+	HumanYielded             bool                `json:"human_yielded,omitempty"`
+	SaveVerificationRequired bool                `json:"save_verification_required,omitempty"`
+	TextRunesDelivered       *int                `json:"text_runes_delivered,omitempty"`
+	TextRunesInjected        *int                `json:"text_runes_injected,omitempty"`
+	TextRunesConfirmed       *int                `json:"text_runes_confirmed,omitempty"`
+	TextVerification         GUITextVerification `json:"text_verification,omitempty"`
+	ObservedAfter            *GUIObserveResult   `json:"observed_after,omitempty"`
 }
+
+type GUITextVerification string
+
+const (
+	GUITextSettled     GUITextVerification = "settled"
+	GUITextPending     GUITextVerification = "pending"
+	GUITextUnavailable GUITextVerification = "unavailable"
+)
 
 type GUIWaitParams struct {
 	UsageID     string `json:"usage_id,omitempty"`

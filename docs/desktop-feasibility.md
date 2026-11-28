@@ -35,7 +35,9 @@ Linux 调用方通过 `rw` 的 CLI 或 MCP 入口发起请求，`rwd serve` 把�
 
 控件写入会回读活跃值，并返回 `save_verification_required`。应用的未保存标记和关闭提示取决于应用自身，涉及持久化时还应验证文件已保存。
 
-键盘文本分段注入，`text_runes_injected` 表示系统接受的字符数。能从目标控件读回并匹配输入前缀时，结果或错误明细提供 `text_runes_confirmed`。兼容字段 `text_runes_delivered` 同样表示这个已确认数。后续输入从已确认的进度继续，没有确认数时先重新观察目标控件。
+键盘文本分段注入，`text_runes_injected` 表示系统接受的字符数。提交输入后先交还桌面，随后在最多 2.5 秒内只读核对。读回值与已注入的文字匹配并持续稳定 300 毫秒时，`text_verification` 为 `settled`。超时或结果仍可能变化时为 `pending`，没有可读控件时为 `unavailable`。结果或错误明细中的 `text_runes_confirmed` 与兼容字段 `text_runes_delivered` 都是一次观察的匹配前缀长度。部分完成、让出或核对超时后，先重新读取当前控件值，再决定是否续写。观察结果里的 `value_truncated` 表示返回的控件值只是一部分。
+
+按钮调用、窗口还原和最大化可能打开窗口或切换前台。这些动作要先等桌面空闲，使用短租约，并在结束时尝试恢复原前台和叠放顺序。按标题观察最小化窗口时返回 `window_minimized: true`，没有截图和坐标。可对这次窗口快照调用 `gui.act` 的 `restore` 或 `maximize`，动作完成后重新观察。[Microsoft Invoke 模式](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-implementinginvoke)
 
 目标完全被前台窗口遮挡而 Windows 拒绝直接激活时，worker 可在同一租约内点击唯一匹配的任务栏按钮。点击前核对控件归属、位置和画面，点击后确认实际前台。自动隐藏或合并的按钮无法核对时，调用方可用控件接口，或请使用者切换窗口。
 
