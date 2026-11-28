@@ -55,17 +55,33 @@ func TestWindowsRealGUIBackendObserveAndLeaseMonitor(t *testing.T) {
 
 	// 2. Verify WH_MOUSE_LL + WH_KEYBOARD_LL + topmost overlay banner start and tear down cleanly.
 	t.Cleanup(b.Close)
-	if err := b.WaitForIdle(); err != nil {
+	ended := make(chan struct{}, 1)
+	if err := b.StartUsage(func() { ended <- struct{}{} }); err != nil {
+		t.Fatalf("StartUsage failed: %v", err)
+	}
+	if !b.OverlayVisible() {
+		fg, _, _ := procGetForegroundWindow.Call()
+		if desktopOverlayObscuresForeground(fg) {
+			t.Skip("the foreground application suppresses the overlay")
+		}
+		t.Fatal("the desktop-use notice did not appear before the lease")
+	}
+	backend := b.(*windowsBackend)
+	backend.mu.Lock()
+	overlay := backend.overlay
+	backend.mu.Unlock()
+	for hwnd := range overlay.glows {
+		if visible, _, _ := procIsWindowVisible.Call(hwnd); visible != 0 {
+			t.Fatal("the glow appeared before the lease")
+		}
+	}
+	if err := b.WaitForIdle(func() error { return nil }); err != nil {
 		t.Skipf("desktop is in use: %v", err)
 	}
 	if err := b.StartLeaseMonitor(func(reason string) {}, time.Now().Add(3*time.Second)); err != nil {
 		t.Fatalf("StartLeaseMonitor failed: %v", err)
 	}
 	t.Cleanup(func() { b.StopLeaseMonitor() })
-	backend := b.(*windowsBackend)
-	backend.mu.Lock()
-	overlay := backend.overlay
-	backend.mu.Unlock()
 	if overlay == nil || len(overlay.windows) < 5 {
 		t.Fatal("the upper status and display glow were not created")
 	}
@@ -110,12 +126,107 @@ func TestWindowsRealGUIBackendObserveAndLeaseMonitor(t *testing.T) {
 	if used > 500*time.Millisecond {
 		t.Fatalf("lease monitor consumed %s of CPU while waiting for messages", used)
 	}
-	b.StopLeaseMonitor()
+
+	// Inject a short cursor move without clicking, then verify the lease restores it.
+	backend.mu.Lock()
+	lease := backend.hookState
+	backend.mu.Unlock()
+	if lease == nil || lease.yieldReason.Load() != nil {
+		t.Skip("the user took back the desktop during the test")
+	}
+	if !lease.pointerKnown {
+		t.Fatal("the lease did not save the cursor position")
+	}
+	original := lease.initialPointer
+	moveX := int(original.X) + 12
+	right := int(int32(callMetric(smXVirtualScreen))) + int(int32(callMetric(smCXVirtualScreen)))
+	if moveX >= right {
+		moveX = int(original.X) - 12
+	}
+	lease.pointerUsed.Store(true)
+	if err := sendMouseAbsolute(moveX, int(original.Y), 0, 0); err != nil {
+		t.Fatalf("test cursor move failed: %v", err)
+	}
+	cursor := func() winPoint {
+		var p winPoint
+		procGetCursorPos.Call(uintptr(unsafe.Pointer(&p)))
+		return p
+	}
+	time.Sleep(35 * time.Millisecond)
+	if reason := b.StopLeaseMonitor(); reason != "" {
+		t.Fatalf("the input monitor rejected the injected cursor move: %s", reason)
+	}
+	if got := cursor(); got.X < original.X-1 || got.X > original.X+1 || got.Y < original.Y-1 || got.Y > original.Y+1 {
+		t.Fatalf("the initial cursor position was not restored: before=%v after=%v", original, got)
+	}
+	if !b.OverlayVisible() || backend.monitor != nil {
+		t.Fatal("the notice should outlive the lease and its input hooks")
+	}
+	for hwnd, rect := range overlay.buttons {
+		x, y := (rect.Left+rect.Right)/2, (rect.Top+rect.Bottom)/2
+		if !backend.pointOnUsageButton(int(x), int(y)) {
+			t.Fatal("the local end button has no reserved hit area")
+		}
+		hit, _, _ := procWindowFromPoint.Call(uintptr(uint32(x)) | (uintptr(uint32(y)) << 32))
+		if hit != hwnd {
+			t.Fatalf("the local end button is not clickable: hit=%x button=%x", hit, hwnd)
+		}
+		procSendMessageW.Call(hwnd, 0x0202, 0, 0) // WM_LBUTTONUP; no desktop input injection.
+		break
+	}
+	select {
+	case <-ended:
+	case <-time.After(time.Second):
+		t.Fatal("the local end button did not report its action")
+	}
+	b.StopUsage()
 	for _, hwnd := range overlay.windows {
 		if exists, _, _ := procIsWindow.Call(hwnd); exists != 0 {
 			t.Fatal("a lease overlay survived teardown")
 		}
 	}
+}
+
+func TestWindowsInputMonitoringFailsClosed(t *testing.T) {
+	state := &desktopInputState{}
+	state.lastSeen.Store(0xfffffff0)
+	state.lastPhysical.Store(0xfffffff0)
+	monitor := &desktopInputMonitor{state: state}
+	monitor.observe(0x10, true, "injected")
+	if state.lastPhysical.Load() != 0xfffffff0 || !monitor.confirms(0x10, true) {
+		t.Fatal("injected input was counted as physical or left unexplained")
+	}
+	if monitor.confirms(0x11, true) || monitor.confirms(0x10, false) {
+		t.Fatal("new or unavailable system input was accepted without a hook event")
+	}
+	reasons := make(chan string, 1)
+	monitor.lease.Store(&desktopLease{onYield: func(reason string) { reasons <- reason }})
+	monitor.observe(0x11, false, "physical")
+	if state.lastPhysical.Load() != 0x11 || !monitor.confirms(0x11, true) {
+		t.Fatal("physical input was not recorded")
+	}
+	select {
+	case reason := <-reasons:
+		if reason != "physical" {
+			t.Fatalf("unexpected yield: %s", reason)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("physical input did not yield the lease")
+	}
+}
+
+func TestWindowsForegroundProtectionAndTextProgress(t *testing.T) {
+	if foregroundSwitchBlock(notificationBusy, true, false, 0) == "" ||
+		foregroundSwitchBlock(notificationBusy, true, false, 24*time.Hour) != "" ||
+		foregroundSwitchBlock(notificationPresenting, true, false, 24*time.Hour) == "" ||
+		foregroundSwitchBlock(0, false, true, 24*time.Hour) == "" {
+		t.Fatal("fullscreen inactivity must only override the ordinary fullscreen guard")
+	}
+	if n := completedTextRunes([]uint16{'A', 0xd83d, 0xde42, 0x4f60, 0xd83d}); n != 3 {
+		t.Fatalf("reported %d complete runes", n)
+	}
+	// Probe the optional OS API without reading titles or issuing media commands.
+	_ = foregroundVideoPlaying()
 }
 
 func TestWindowsGlowFallsOffIntoTransparentInterior(t *testing.T) {
@@ -161,6 +272,112 @@ func TestWindowsInputRevalidatesImagesAndWaitsForFocus(t *testing.T) {
 	interrupted := errors.New("human input")
 	if err := waitForActivation(func() bool { return false }, func() error { return interrupted }, time.Second); !errors.Is(err, interrupted) {
 		t.Fatalf("activation ignored human input: %v", err)
+	}
+}
+
+func TestWindowsLeaseRestoresForegroundAndStacking(t *testing.T) {
+	backend := NewPlatformBackend().(*windowsBackend)
+	if avail, reason := backend.Available(); !avail {
+		t.Skipf("interactive desktop unavailable: %s", reason)
+	}
+	previous, _, _ := procGetForegroundWindow.Call()
+	if previous == 0 || desktopOverlayObscuresForeground(previous) || foregroundVideoPlaying() {
+		t.Skip("the foreground cannot be interrupted for the test")
+	}
+	t.Cleanup(backend.Close)
+	if err := backend.WaitForIdle(func() error { return nil }); err != nil {
+		t.Skipf("desktop is in use: %v", err)
+	}
+	if err := backend.StartUsage(nil); err != nil {
+		t.Fatal(err)
+	}
+	type testWindows struct {
+		hwnd [3]uintptr
+		tid  uint32
+	}
+	started := make(chan testWindows, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		fixture := testWindows{tid: windows.GetCurrentThreadId()}
+		for i := range fixture.hwnd {
+			label := windows.StringToUTF16Ptr("Infini Remote focus test")
+			class := windows.StringToUTF16Ptr("Static")
+			hwnd, _, _ := procCreateWindowExW.Call(wsExToolWindow, uintptr(unsafe.Pointer(class)),
+				uintptr(unsafe.Pointer(label)), wsPopup, uintptr(40+i*30), uintptr(80+i*30), 150, 65, 0, 0, 0, 0)
+			if hwnd == 0 {
+				started <- testWindows{}
+				return
+			}
+			fixture.hwnd[i] = hwnd
+			defer procDestroyWindow.Call(hwnd)
+			procShowWindow.Call(hwnd, swShowNoActivate)
+		}
+		started <- fixture
+		var msg winMsg
+		for {
+			value, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
+			if int32(value) <= 0 {
+				return
+			}
+			procDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
+		}
+	}()
+	fixture := <-started
+	if fixture.tid == 0 {
+		t.Fatal("the owned test windows could not be created")
+	}
+	target, front := fixture.hwnd[0], fixture.hwnd[2]
+	currentForeground := func() uintptr {
+		hwnd, _, _ := procGetForegroundWindow.Call()
+		return rootWindow(hwnd)
+	}
+	monitor := backend.monitor
+	quiet := func() error {
+		if !monitor.check() || monitor.state.physicalIdle() < humanInputCooldown {
+			return desktopBusy()
+		}
+		return nil
+	}
+	defer func() {
+		fg := currentForeground()
+		if slices.Contains(fixture.hwnd[:], fg) && fg != rootWindow(previous) {
+			if lastInput, ok := desktopLastInput(); ok && desktopIdleSince(lastInput) >= humanInputCooldown {
+				_, _ = requestForegroundWindow(previous, fg, func() error { return nil })
+			}
+		}
+		procPostThreadMessageW.Call(uintptr(fixture.tid), wmQuit, 0, 0)
+		<-done
+	}()
+	if _, err := requestForegroundWindow(front, previous, quiet); err != nil {
+		t.Skipf("test could not select its own foreground: %v", err)
+	}
+	if err := waitForActivation(func() bool { return currentForeground() == front }, quiet, 500*time.Millisecond); err != nil {
+		t.Skipf("Windows did not grant focus to the test fixture: %v", err)
+	}
+	originalPrevious := previousApplicationWindow(target)
+	if originalPrevious != fixture.hwnd[1] {
+		t.Fatalf("unexpected original z-order: %x", originalPrevious)
+	}
+	if err := backend.StartLeaseMonitor(func(string) {}, time.Now().Add(3*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	backend.mu.Lock()
+	lease := backend.hookState
+	backend.mu.Unlock()
+	activated, err := backend.activateDesktopTarget(target, lease, quiet)
+	if err != nil || !activated {
+		t.Fatalf("could not activate the target window: activated=%v err=%v", activated, err)
+	}
+	if reason := backend.StopLeaseMonitor(); reason != "" {
+		t.Skipf("desktop input interrupted the test: %s", reason)
+	}
+	if err := waitForActivation(func() bool {
+		return currentForeground() == front && previousApplicationWindow(target) == originalPrevious
+	}, func() error { return nil }, 500*time.Millisecond); err != nil {
+		t.Fatalf("the desktop lease did not restore focus and z-order: %v", err)
 	}
 }
 

@@ -584,9 +584,12 @@ func (m *MCPServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 
 	case "remote_gui_lease":
 		action := strArg(args, "action")
-		methods := map[string]string{"status": "gui.status", "acquire": "gui.lease_acquire", "release": "gui.lease_release"}
+		methods := map[string]string{
+			"status": "gui.status", "acquire": "gui.lease_acquire", "release": "gui.lease_release",
+			"begin_use": "gui.use_begin", "end_use": "gui.use_end",
+		}
 		if methods[action] == "" {
-			return mcpErr(protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, "action must be status, acquire, or release", "", nil))
+			return mcpErr(protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, "action must be status, acquire, release, begin_use, or end_use", "", nil))
 		}
 		var p protocol.GUILeaseParams
 		if err := json.Unmarshal(rawArgs, &p); err != nil {
@@ -693,17 +696,17 @@ func mcpToolDefinitions() []map[string]any {
 		{"name": "remote_forward", "description": "Open, list, or close local-to-remote TCP port forwards over the existing multiplexed connection.", "inputSchema": obj(map[string]any{
 			"host": str, "action": str, "listen_addr": str, "remote_addr": str, "forward_id": str,
 		}, "action")},
-		{"name": "remote_gui_observe", "description": "Capture desktop/window screenshot and interactive controls on a target host.", "inputSchema": obj(map[string]any{
-			"host": str, "window_title": str, "include_controls": bl, "max_width": num, "format": str,
+		{"name": "remote_gui_observe", "description": "Capture a desktop or window and show the desktop-use notice. Pass usage_id to continue a specific use.", "inputSchema": obj(map[string]any{
+			"host": str, "usage_id": str, "window_title": str, "include_controls": bl, "max_width": num, "format": str,
 		}, "host")},
 		{"name": "remote_gui_act", "description": "Perform control or coordinate GUI action with shared-desktop lease and human-input yield.", "inputSchema": obj(map[string]any{
 			"host": str, "request_id": str, "snapshot_id": str, "session_epoch": str, "action": str, "control_ref": str, "x": num, "y": num, "text": str, "keys": str, "allow_real_input": bl, "observe_after": bl, "lease_duration_ms": num,
 		}, "host", "snapshot_id", "action")},
-		{"name": "remote_gui_lease", "description": "Query, release, or explicitly reserve up to three seconds of shared desktop use. An action can automatically acquire a lease when the desktop is quiet.", "inputSchema": obj(map[string]any{
-			"host": str, "action": map[string]any{"type": "string", "enum": []string{"status", "acquire", "release"}}, "duration_ms": num, "reason": str,
+		{"name": "remote_gui_lease", "description": "Begin or end desktop use, get status, or manage a short keyboard/mouse lease. Call end_use with the usage_id when the desktop part of the task is complete. After a user ends use, begin_use is required for a new task.", "inputSchema": obj(map[string]any{
+			"host": str, "usage_id": str, "action": map[string]any{"type": "string", "enum": []string{"status", "acquire", "release", "begin_use", "end_use"}}, "duration_ms": num, "reason": str,
 		}, "host", "action")},
 		{"name": "remote_gui_wait", "description": "Wait for a window title or control name to appear on a target desktop.", "inputSchema": obj(map[string]any{
-			"host": str, "window_title": str, "control_name": str, "timeout_ms": num,
+			"host": str, "usage_id": str, "window_title": str, "control_name": str, "timeout_ms": num,
 		}, "host")},
 	}
 }

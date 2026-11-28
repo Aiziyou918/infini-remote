@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 
@@ -50,7 +51,10 @@ type Backend interface {
 	ActControl(snap *StoredSnapshot, ctrl *StoredControl, params protocol.GUIActParams) (string, error)
 	ValidateInput(snap *StoredSnapshot, screenX, screenY int, params protocol.GUIActParams) error
 	ActCoordinate(snap *StoredSnapshot, screenX, screenY int, params protocol.GUIActParams, checkLease func() error) error
-	WaitForIdle() error
+	WaitForIdle(checkUse func() error) error
+	StartUsage(onUserEnd func()) error
+	StopUsage()
+	OverlayVisible() bool
 	StartLeaseMonitor(onHumanYield func(reason string), expiresAt time.Time) error
 	StopLeaseMonitor() string // Physical input observed before teardown, if any.
 	Close()
@@ -82,7 +86,11 @@ type Worker struct {
 	leaseExpiresAt  time.Time
 	humanYielded    bool
 	yieldReason     string
-	overlayVisible  bool
+	usageID         string
+	usageBlocked    bool
+	usageTimer      *time.Timer
+	usageDeadline   time.Time
+	usageTimeout    time.Duration
 }
 
 func NewWorker(backend Backend, ipc platform.LocalIPC) *Worker {
@@ -97,6 +105,7 @@ func NewWorker(backend Backend, ipc platform.LocalIPC) *Worker {
 		ipc:          ipc,
 		sessionEpoch: uuid.NewString(),
 		snapshots:    make(map[string]*StoredSnapshot),
+		usageTimeout: desktopUsageTimeout,
 	}
 }
 
@@ -125,7 +134,6 @@ func (w *Worker) stopLease(generation uint64, humanReason string) {
 		return
 	}
 	w.leaseActive = false
-	w.overlayVisible = false
 	w.leaseExpiresAt = time.Time{}
 	w.leaseTimer.Stop()
 	w.mu.Unlock()
@@ -154,6 +162,7 @@ func (w *Worker) Serve(ctx context.Context, endpoint string, managed bool) error
 	defer ln.Close()
 	defer w.backend.Close()
 	defer w.endLease(0, "")
+	defer w.endUsage("", false)
 
 	go func() {
 		<-ctx.Done()
@@ -218,6 +227,19 @@ func (w *Worker) dispatch(ctx context.Context, method string, raw json.RawMessag
 		return w.AcquireLease(p)
 	case "gui.lease_release":
 		return w.ReleaseLease(), nil
+	case "gui.use_begin", "gui.use_end":
+		var p protocol.GUILeaseParams
+		if err := json.Unmarshal(raw, &p); len(raw) > 0 && err != nil {
+			return nil, protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, err.Error(), "", nil)
+		}
+		if method == "gui.use_begin" {
+			if _, err := w.useDesktop("", true); err != nil {
+				return nil, err
+			}
+		} else {
+			w.endUsage(p.UsageID, false)
+		}
+		return w.Status(), nil
 	case "gui.observe":
 		var p protocol.GUIObserveParams
 		if len(raw) > 0 {
@@ -260,18 +282,25 @@ func (w *Worker) Status() *protocol.GUILeaseStatus {
 		exp = &t
 	}
 	return &protocol.GUILeaseStatus{
-		Active:         w.leaseActive,
-		SessionEpoch:   w.sessionEpoch,
-		ExpiresAt:      exp,
-		HumanYielded:   w.humanYielded,
-		YieldReason:    w.yieldReason,
-		EmergencyKey:   "Move the physical mouse or press any physical key",
-		OverlayVisible: w.overlayVisible,
+		UsageID:          w.usageID,
+		UsageEndedByUser: w.usageBlocked,
+		Active:           w.leaseActive,
+		SessionEpoch:     w.sessionEpoch,
+		ExpiresAt:        exp,
+		HumanYielded:     w.humanYielded,
+		YieldReason:      w.yieldReason,
+		EmergencyKey:     "Move the physical mouse or press any physical key",
+		OverlayVisible:   w.backend.OverlayVisible(),
 	}
 }
 
 func (w *Worker) AcquireLease(params protocol.GUILeaseParams) (*protocol.GUILeaseStatus, error) {
-	_, _, err := w.acquireLease(params, nil)
+	id, err := w.useDesktop(params.UsageID, false)
+	if err != nil {
+		return nil, err
+	}
+	params.UsageID = id
+	_, _, err = w.acquireLease(params, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -283,7 +312,11 @@ func (w *Worker) acquireLease(params protocol.GUILeaseParams, preflight func() e
 	defer w.leaseMu.Unlock()
 	w.mu.Lock()
 	active, current := w.leaseActive, w.leaseGeneration
+	usageAllowed := w.usageID != "" && !w.usageBlocked && (params.UsageID == "" || params.UsageID == w.usageID)
 	w.mu.Unlock()
+	if !usageAllowed {
+		return 0, false, desktopUsageEnded()
+	}
 	if active {
 		return current, false, nil
 	}
@@ -293,7 +326,15 @@ func (w *Worker) acquireLease(params protocol.GUILeaseParams, preflight func() e
 			Reason: reason,
 		})
 	}
-	if err := w.backend.WaitForIdle(); err != nil {
+	checkUse := func() error {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if w.usageBlocked {
+			return desktopUsageEnded()
+		}
+		return nil
+	}
+	if err := w.backend.WaitForIdle(checkUse); err != nil {
 		var rpcErr *protocol.RPCError
 		if errors.As(err, &rpcErr) {
 			return 0, false, err
@@ -302,10 +343,18 @@ func (w *Worker) acquireLease(params protocol.GUILeaseParams, preflight func() e
 			State: protocol.CapPermissionRequired, Reason: err.Error(),
 		})
 	}
+	defer func() {
+		if err != nil {
+			w.backend.StopLeaseMonitor()
+		}
+	}()
 	if preflight != nil {
 		if err := preflight(); err != nil {
 			return 0, false, err
 		}
+	}
+	if err := checkUse(); err != nil {
+		return 0, false, err
 	}
 	durationMs := params.DurationMs
 	if durationMs <= 0 {
@@ -332,7 +381,6 @@ func (w *Worker) acquireLease(params protocol.GUILeaseParams, preflight func() e
 	w.leaseTimer = time.AfterFunc(time.Until(expiresAt), func() { w.endLease(generation, "") })
 	w.humanYielded = false
 	w.yieldReason = ""
-	w.overlayVisible = true
 	w.mu.Unlock()
 
 	return generation, true, nil
@@ -350,7 +398,21 @@ func (w *Worker) Observe(params protocol.GUIObserveParams) (*protocol.GUIObserve
 			Reason: reason,
 		})
 	}
-	captureEpoch := w.SessionEpoch()
+	usageID, err := w.useDesktop(params.UsageID, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	return w.captureForUsage(params, usageID)
+}
+
+func (w *Worker) captureForUsage(params protocol.GUIObserveParams, usageID string) (*protocol.GUIObserveResult, []byte, error) {
+	w.mu.Lock()
+	captureEpoch := w.sessionEpoch
+	stopped := w.usageID != usageID || w.usageBlocked
+	w.mu.Unlock()
+	if stopped {
+		return nil, nil, desktopUsageEnded()
+	}
 	capSnap, err := w.backend.Observe(params)
 	if err != nil {
 		return nil, nil, err
@@ -358,6 +420,10 @@ func (w *Worker) Observe(params protocol.GUIObserveParams) (*protocol.GUIObserve
 
 	w.mu.Lock()
 	epoch := w.sessionEpoch
+	if w.usageID != usageID || w.usageBlocked {
+		w.mu.Unlock()
+		return nil, nil, desktopUsageEnded()
+	}
 	if epoch != captureEpoch {
 		w.mu.Unlock()
 		return nil, nil, protocol.StaleGUIRefError("desktop session changed during capture", nil)
@@ -397,6 +463,7 @@ func (w *Worker) Observe(params protocol.GUIObserveParams) (*protocol.GUIObserve
 	}
 
 	res := &protocol.GUIObserveResult{
+		UsageID:      usageID,
 		SnapshotID:   snapID,
 		SessionEpoch: epoch,
 		ImageWidth:   capSnap.ImageWidth,
@@ -431,7 +498,11 @@ func (w *Worker) Act(params protocol.GUIActParams) (*protocol.GUIActResult, []by
 	w.mu.Lock()
 	epoch := w.sessionEpoch
 	snap := w.snapshots[params.SnapshotID]
+	usageID, blocked := w.usageID, w.usageBlocked
 	w.mu.Unlock()
+	if blocked {
+		return nil, nil, desktopUsageEnded()
+	}
 	if params.SessionEpoch != "" && params.SessionEpoch != epoch {
 		return nil, nil, protocol.StaleGUIRefError("session_epoch mismatch", map[string]any{
 			"provided_epoch": params.SessionEpoch, "current_epoch": epoch,
@@ -439,6 +510,9 @@ func (w *Worker) Act(params protocol.GUIActParams) (*protocol.GUIActResult, []by
 	}
 	if snap == nil {
 		return nil, nil, protocol.StaleGUIRefError("snapshot_id expired or invalidated", map[string]any{"snapshot_id": params.SnapshotID})
+	}
+	if _, err := w.useDesktop(usageID, false); err != nil {
+		return nil, nil, err
 	}
 	if err := w.backend.ValidateSnapshotStillValid(snap); err != nil {
 		return nil, nil, err
@@ -461,7 +535,7 @@ func (w *Worker) Act(params protocol.GUIActParams) (*protocol.GUIActResult, []by
 		}
 		mechanism, err := w.backend.ActControl(snap, ctrl, params)
 		if err == nil {
-			return w.finishAct(params, mechanism, false)
+			return w.finishAct(params, mechanism, false, usageID)
 		}
 		var rpcErr *protocol.RPCError
 		if params.Action == "set_text" || !params.AllowRealInput || !errors.As(err, &rpcErr) ||
@@ -495,7 +569,7 @@ func (w *Worker) Act(params protocol.GUIActParams) (*protocol.GUIActResult, []by
 	if input.Action == "focus" && duration <= 0 {
 		duration = 2000 // Give the caller a short window for its follow-up action.
 	}
-	generation, acquired, err := w.acquireLease(protocol.GUILeaseParams{DurationMs: duration}, func() error {
+	generation, acquired, err := w.acquireLease(protocol.GUILeaseParams{DurationMs: duration, UsageID: usageID}, func() error {
 		if w.SessionEpoch() != snap.SessionEpoch {
 			return protocol.StaleGUIRefError("desktop session changed while waiting for the user", nil)
 		}
@@ -510,6 +584,9 @@ func (w *Worker) Act(params protocol.GUIActParams) (*protocol.GUIActResult, []by
 	checkLease := func() error {
 		w.mu.Lock()
 		defer w.mu.Unlock()
+		if w.usageBlocked || w.usageID != usageID {
+			return desktopUsageEnded()
+		}
 		if !w.leaseActive || w.leaseGeneration != generation || w.sessionEpoch != snap.SessionEpoch || !time.Now().Before(w.leaseExpiresAt) {
 			return protocol.StaleGUIRefError("desktop lease or snapshot is no longer active for this action", nil)
 		}
@@ -530,10 +607,10 @@ func (w *Worker) Act(params protocol.GUIActParams) (*protocol.GUIActResult, []by
 	if acquired && duration <= 0 {
 		w.endLease(generation, "")
 	}
-	return w.finishAct(params, mechanism, true)
+	return w.finishAct(params, mechanism, true, usageID)
 }
 
-func (w *Worker) finishAct(params protocol.GUIActParams, mech string, usedReal bool) (*protocol.GUIActResult, []byte, error) {
+func (w *Worker) finishAct(params protocol.GUIActParams, mech string, usedReal bool, usageID string) (*protocol.GUIActResult, []byte, error) {
 	w.mu.Lock()
 	yielded := w.humanYielded
 	w.mu.Unlock()
@@ -545,9 +622,13 @@ func (w *Worker) finishAct(params protocol.GUIActParams, mech string, usedReal b
 		HumanYielded:             yielded,
 		SaveVerificationRequired: !usedReal && (params.Action == "set_text" || params.Action == "type"),
 	}
+	if usedReal && params.Action == "type" {
+		count := utf8.RuneCountInString(params.Text)
+		res.TextRunesDelivered = &count
+	}
 	var rawImg []byte
 	if params.ObserveAfter && !yielded {
-		obs, img, err := w.Observe(protocol.GUIObserveParams{IncludeControls: params.ControlRef != ""})
+		obs, img, err := w.Observe(protocol.GUIObserveParams{UsageID: usageID, IncludeControls: params.ControlRef != ""})
 		if err == nil {
 			res.ObservedAfter = obs
 			rawImg = img
@@ -557,6 +638,10 @@ func (w *Worker) finishAct(params protocol.GUIActParams, mech string, usedReal b
 }
 
 func (w *Worker) Wait(ctx context.Context, params protocol.GUIWaitParams) (*protocol.GUIWaitResult, error) {
+	usageID, err := w.useDesktop(params.UsageID, false)
+	if err != nil {
+		return nil, err
+	}
 	timeout := time.Duration(params.TimeoutMs) * time.Millisecond
 	if timeout <= 0 {
 		timeout = 10 * time.Second
@@ -568,10 +653,10 @@ func (w *Worker) Wait(ctx context.Context, params protocol.GUIWaitParams) (*prot
 	deadline := time.Now().Add(timeout)
 
 	for {
-		obs, _, err := w.Observe(protocol.GUIObserveParams{
+		obs, _, err := w.captureForUsage(protocol.GUIObserveParams{
 			WindowTitle:     params.WindowTitle,
 			IncludeControls: params.ControlName != "",
-		})
+		}, usageID)
 		if err == nil {
 			matched := true
 			if params.WindowTitle != "" && !strings.Contains(strings.ToLower(obs.WindowTitle), strings.ToLower(params.WindowTitle)) {
@@ -591,6 +676,12 @@ func (w *Worker) Wait(ctx context.Context, params protocol.GUIWaitParams) (*prot
 			if matched {
 				return &protocol.GUIWaitResult{Matched: true, Snapshot: obs}, nil
 			}
+		}
+		w.mu.Lock()
+		ended := w.usageID != usageID || w.usageBlocked
+		w.mu.Unlock()
+		if ended {
+			return nil, desktopUsageEnded()
 		}
 		if time.Now().After(deadline) || ctx.Err() != nil {
 			return &protocol.GUIWaitResult{Matched: false}, nil

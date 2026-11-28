@@ -3,6 +3,7 @@ package gui
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,6 +21,8 @@ type mockGUIBackend struct {
 	leaseStopped bool
 	leaseStarts  int
 	recentInput  bool
+	onUsageEnd   func()
+	usageVisible atomic.Bool
 }
 
 func (m *mockGUIBackend) Name() string              { return "mock_gui" }
@@ -84,14 +87,22 @@ func (m *mockGUIBackend) ActCoordinate(snap *StoredSnapshot, screenX, screenY in
 	return nil
 }
 
-func (m *mockGUIBackend) WaitForIdle() error {
+func (m *mockGUIBackend) WaitForIdle(checkUse func() error) error {
 	if m.recentInput {
 		return protocol.NewError(protocol.ErrCapabilityUnavailable, true, protocol.SideEffectNone, "desktop busy", "", nil)
 	}
-	return nil
+	return checkUse()
 }
 
 func (m *mockGUIBackend) Close() {}
+
+func (m *mockGUIBackend) StartUsage(onEnd func()) error {
+	m.onUsageEnd = onEnd
+	m.usageVisible.Store(true)
+	return nil
+}
+func (m *mockGUIBackend) StopUsage()           { m.usageVisible.Store(false) }
+func (m *mockGUIBackend) OverlayVisible() bool { return m.usageVisible.Load() }
 
 func (m *mockGUIBackend) StartLeaseMonitor(onHumanYield func(reason string), expiresAt time.Time) error {
 	m.leaseStarts++
@@ -103,6 +114,51 @@ func (m *mockGUIBackend) StartLeaseMonitor(onHumanYield func(reason string), exp
 func (m *mockGUIBackend) StopLeaseMonitor() string {
 	m.leaseStopped = true
 	return ""
+}
+
+func TestDesktopUseCanEndAndExpireIndependentlyOfLease(t *testing.T) {
+	backend := &mockGUIBackend{}
+	worker := NewWorker(backend, nil)
+	t.Cleanup(func() { worker.endUsage("", false) })
+	obs, _, err := worker.Observe(protocol.GUIObserveParams{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if obs.UsageID == "" || !worker.Status().OverlayVisible || worker.Status().Active {
+		t.Fatalf("an observation must display the notice without acquiring a lease: %+v", worker.Status())
+	}
+	backend.onUsageEnd()
+	if status := worker.Status(); status.UsageID != "" || !status.UsageEndedByUser || status.OverlayVisible {
+		t.Fatalf("the user-end signal did not stop desktop use: %+v", status)
+	}
+	if _, _, err := worker.Observe(protocol.GUIObserveParams{}); err == nil {
+		t.Fatal("an implicit observation restarted use after the user ended it")
+	}
+	if _, _, err := worker.Act(protocol.GUIActParams{SnapshotID: obs.SnapshotID, ControlRef: "c1", Action: "set_text"}); err == nil {
+		t.Fatal("an old control reference worked after the user ended use")
+	}
+	worker.usageTimeout = 100 * time.Millisecond
+	restarted, err := worker.useDesktop("", true)
+	if err != nil || restarted == "" || restarted == obs.UsageID {
+		t.Fatalf("explicit begin failed: id=%s err=%v", restarted, err)
+	}
+	if _, _, err := worker.Observe(protocol.GUIObserveParams{UsageID: obs.UsageID}); err == nil {
+		t.Fatal("an ended usage ID worked after a new begin")
+	}
+	worker.endUsage(obs.UsageID, false)
+	if status := worker.Status(); status.UsageID != restarted {
+		t.Fatalf("another usage ID ended the current use: %+v", status)
+	}
+	if _, err := worker.Wait(context.Background(), protocol.GUIWaitParams{
+		UsageID: restarted, WindowTitle: "missing window", TimeoutMs: 1000, PollMs: 10,
+	}); err == nil {
+		t.Fatal("internal capture polling kept an inactive desktop use alive")
+	}
+	worker.leaseMu.Lock()
+	worker.leaseMu.Unlock()
+	if status := worker.Status(); status.UsageID != "" || status.OverlayVisible {
+		t.Fatalf("the inactivity timer did not end use: %+v", status)
+	}
 }
 
 func TestGUIWorkerObserveActStaleOcclusionAndHumanYield(t *testing.T) {
@@ -124,11 +180,15 @@ func TestGUIWorkerObserveActStaleOcclusionAndHumanYield(t *testing.T) {
 	if obsCap.State != protocol.CapAvailable || inpCap.State != protocol.CapAvailable || isoCap.State != protocol.CapUnsupported || epoch == "" {
 		t.Fatalf("unexpected GUI capabilities: obs=%+v inp=%+v iso=%+v epoch=%q", obsCap, inpCap, isoCap, epoch)
 	}
+	use, err := mgr.DesktopUse(ctx, true, protocol.GUILeaseParams{})
+	if err != nil || use.UsageID == "" || use.Active || !use.OverlayVisible {
+		t.Fatalf("explicit desktop use did not begin: status=%+v err=%v", use, err)
+	}
 
 	// 1. Control path (no real mouse/keyboard input).
-	obs, err := mgr.Observe(ctx, protocol.GUIObserveParams{IncludeControls: true})
-	if err != nil {
-		t.Fatalf("Observe: %v", err)
+	obs, err := mgr.Observe(ctx, protocol.GUIObserveParams{UsageID: use.UsageID, IncludeControls: true})
+	if err != nil || obs.UsageID != use.UsageID {
+		t.Fatalf("Observe: result=%+v err=%v", obs, err)
 	}
 	actRes, err := mgr.Act(ctx, protocol.GUIActParams{
 		RequestID:    "gui-1",
@@ -211,12 +271,16 @@ func TestGUIWorkerObserveActStaleOcclusionAndHumanYield(t *testing.T) {
 	if !errors.As(err, &re) || re.Code != protocol.ErrStaleGUIRef {
 		t.Fatalf("expected E_STALE_GUI_REF after human yield, got %v", err)
 	}
+	end, err := mgr.DesktopUse(ctx, false, protocol.GUILeaseParams{UsageID: use.UsageID})
+	if err != nil || end.UsageID != "" || end.OverlayVisible {
+		t.Fatalf("explicit desktop use did not end: status=%+v err=%v", end, err)
+	}
 }
 
 func TestGUILeasePreflightExpiryAndRecovery(t *testing.T) {
 	backend := &mockGUIBackend{occluded: true}
 	worker := NewWorker(backend, nil)
-	t.Cleanup(func() { worker.ReleaseLease() })
+	t.Cleanup(func() { worker.endUsage("", false) })
 	snapshot, _, err := worker.Observe(protocol.GUIObserveParams{})
 	if err != nil {
 		t.Fatal(err)
@@ -242,8 +306,8 @@ func TestGUILeasePreflightExpiryAndRecovery(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if worker.Status().OverlayVisible {
-		t.Fatal("overlay reported visible after expiry")
+	if status := worker.Status(); status.Active || !status.OverlayVisible {
+		t.Fatalf("the idle use notice should remain after lease expiry: %+v", status)
 	}
 	if _, _, err = worker.Act(click); err != nil {
 		t.Fatal(err)

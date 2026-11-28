@@ -243,8 +243,12 @@ type paintStruct struct {
 
 type windowsBackend struct {
 	mu           sync.Mutex
+	usageMu      sync.Mutex
+	usageThread  *desktopOverlayThread
 	monitorMu    sync.Mutex
 	monitor      *desktopInputMonitor
+	inputState   desktopInputState
+	focusFailure foregroundFailure
 	closed       bool
 	hookState    *desktopLease
 	overlay      *leaseOverlay
@@ -572,7 +576,7 @@ func (b *windowsBackend) validateInputTarget(snap *StoredSnapshot, screenX, scre
 		return protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, "unsupported gui action: "+params.Action, "", nil)
 	}
 	if target != 0 {
-		if err := desktopActivationAllowed(rootWindow(target)); err != nil {
+		if err := b.desktopActivationAllowed(rootWindow(target)); err != nil {
 			return err
 		}
 		return b.checkUIPI(target)
@@ -580,11 +584,17 @@ func (b *windowsBackend) validateInputTarget(snap *StoredSnapshot, screenX, scre
 	if params.Action == "key" || (params.Action == "type" && params.X == nil) {
 		return b.validateForeground(snapshotTarget(snap))
 	}
-	_, err := b.validatePoint(0, screenX, screenY)
-	return err
+	hit, err := b.validatePoint(0, screenX, screenY)
+	if err != nil || params.Action == "move" {
+		return err
+	}
+	return b.desktopActivationAllowed(hit)
 }
 
 func (b *windowsBackend) validatePoint(target uintptr, x, y int) (uintptr, error) {
+	if b.pointOnUsageButton(x, y) {
+		return 0, protocol.StaleGUIRefError("the target point is covered by the desktop use end button", nil)
+	}
 	hit := rootWindow(b.windowAt(x, y))
 	if hit == 0 {
 		return 0, protocol.StaleGUIRefError("no visible window at the target coordinate", nil)
@@ -605,8 +615,9 @@ func (b *windowsBackend) ActCoordinate(snap *StoredSnapshot, screenX, screenY in
 	lease := b.hookState
 	b.mu.Unlock()
 	guard := func() error {
-		if lease != nil && lease.yieldReason.Load() != nil {
-			return protocol.StaleGUIRefError("human input interrupted the desktop lease", map[string]any{"human_yielded": true})
+		if lease != nil && (!lease.input.check() || lease.yieldReason.Load() != nil ||
+			lease.initialInput != lease.input.state.lastPhysical.Load()) {
+			return protocol.StaleGUIRefError("physical input or an unverified input monitor interrupted the desktop lease", map[string]any{"human_yielded": true})
 		}
 		return checkLease()
 	}
@@ -646,7 +657,13 @@ func (b *windowsBackend) ActCoordinate(snap *StoredSnapshot, screenX, screenY in
 		}
 		if snap.Captured.WindowHandle == 0 {
 			target = hit
-			lease.activated.Store(hit)
+			if params.Action != "move" {
+				if err := b.desktopActivationAllowed(hit); err != nil {
+					return err
+				}
+				lease.previousWindow.Store(previousApplicationWindow(hit))
+				lease.activated.Store(hit)
+			}
 		}
 		if activated {
 			if err := b.verifyPointImage(snap, *params.X, *params.Y); err != nil {
@@ -1055,33 +1072,53 @@ func sendInputs(inputs []winInput) error {
 }
 
 func sendUnicodeText(text string, check func() error) error {
-	remaining := utf16.Encode([]rune(text))
+	runes := []rune(text)
+	units := utf16.Encode(runes)
 	unitsDelivered := 0
-	for len(remaining) > 0 {
-		if err := check(); err != nil {
-			if unitsDelivered != 0 {
-				return partialGUIError(err, "keyboard input interrupted after sending part of the text", map[string]any{"utf16_units_delivered": unitsDelivered})
-			}
+	report := func(err error) error {
+		if unitsDelivered == 0 {
 			return err
 		}
-		n := min(len(remaining), 32)
-		if n < len(remaining) && remaining[n-1] >= 0xd800 && remaining[n-1] <= 0xdbff {
-			n++
+		return partialGUIError(err, "text input did not complete", map[string]any{
+			"utf16_units_delivered": unitsDelivered,
+			"text_runes_delivered":  completedTextRunes(units[:unitsDelivered]),
+			"text_runes_requested":  len(runes),
+		})
+	}
+	for unitsDelivered < len(units) {
+		if err := check(); err != nil {
+			return report(err)
 		}
-		inputs := make([]winInput, 0, 2*n)
-		for _, unit := range remaining[:n] {
+		end := min(len(units), unitsDelivered+8)
+		if end < len(units) && units[end-1] >= 0xd800 && units[end-1] <= 0xdbff {
+			end++
+		}
+		inputs := make([]winInput, 0, 2*(end-unitsDelivered))
+		for _, unit := range units[unitsDelivered:end] {
 			inputs = append(inputs, keyboardInput(0, unit, keyEventUnicode), keyboardInput(0, unit, keyEventUnicode|keyEventKeyUp))
 		}
 		if err := sendInputs(inputs); err != nil {
-			if unitsDelivered != 0 {
-				return partialGUIError(err, "text input did not complete", map[string]any{"utf16_units_delivered": unitsDelivered})
+			var rpcErr *protocol.RPCError
+			if errors.As(err, &rpcErr) {
+				if events, ok := rpcErr.Details["events_delivered"].(uintptr); ok {
+					unitsDelivered += (int(events) + 1) / 2
+				}
 			}
-			return err
+			return report(err)
 		}
-		remaining = remaining[n:]
-		unitsDelivered += n
+		unitsDelivered = end
 	}
 	return nil
+}
+
+func completedTextRunes(units []uint16) int {
+	count := 0
+	for _, unit := range units {
+		if unit < 0xd800 || unit > 0xdbff {
+			count++
+		}
+	}
+	return count
 }
 
 func parseKeyChord(chord string) ([]uint16, error) {

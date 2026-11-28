@@ -385,6 +385,14 @@ func (s *Server) handleRPC(ctx context.Context, method string, raw json.RawMessa
 	// GUI (R8)
 	case "gui.status":
 		return s.guiMgr.Status(ctx)
+	case "gui.use_begin", "gui.use_end":
+		var p protocol.GUILeaseParams
+		if len(raw) > 0 {
+			if err := decodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+		}
+		return s.guiMgr.DesktopUse(ctx, method == "gui.use_begin", p)
 	case "gui.observe":
 		var p protocol.GUIObserveParams
 		if len(raw) > 0 {

@@ -7,7 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"os"
 	"runtime"
+	"strconv"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -20,6 +23,9 @@ var (
 	procMonitorFromWindow      = user32DLL.NewProc("MonitorFromWindow")
 	procIsIconic               = user32DLL.NewProc("IsIconic")
 	procQueryNotificationState = windows.NewLazySystemDLL("shell32.dll").NewProc("SHQueryUserNotificationState")
+	procAttachThreadInput      = user32DLL.NewProc("AttachThreadInput")
+	procGetWindow              = user32DLL.NewProc("GetWindow")
+	procGetWindowLongPtrW      = user32DLL.NewProc("GetWindowLongPtrW")
 	desktopManagerCLSID        = windows.GUID{Data1: 0xaa509086, Data2: 0x5ca9, Data3: 0x4c25, Data4: [8]byte{0x8f, 0x95, 0x58, 0x9d, 0x3c, 0x07, 0xb4, 0x8a}}
 	desktopManagerIID          = windows.GUID{Data1: 0xa5cd92ff, Data2: 0x29be, Data3: 0x454c, Data4: [8]byte{0x8d, 0x04, 0xd8, 0x28, 0x79, 0xfb, 0x3f, 0x1b}}
 )
@@ -55,7 +61,57 @@ func windowRect(hwnd uintptr) (winRect, bool) {
 	return bounds, r != 0 && bounds.Right > bounds.Left && bounds.Bottom > bounds.Top
 }
 
-func desktopActivationAllowed(target uintptr) error {
+var fullscreenIdleThreshold = sync.OnceValue(func() time.Duration {
+	if seconds, err := strconv.Atoi(os.Getenv("RW_GUI_FULLSCREEN_IDLE_SECONDS")); err == nil && seconds > 0 && seconds <= 86400 {
+		return time.Duration(seconds) * time.Second
+	}
+	return 5 * time.Minute
+})
+
+const (
+	notificationNotPresent = 1
+	notificationBusy       = 2
+	notificationDirect3D   = 3
+	notificationPresenting = 4
+)
+
+func desktopNotificationState() uint32 {
+	var status uint32
+	if hr, _, _ := procQueryNotificationState.Call(uintptr(unsafe.Pointer(&status))); uiaFailed(hr) {
+		return 0
+	}
+	return status
+}
+
+func desktopOverlayObscuresForeground(fg uintptr) bool {
+	switch desktopNotificationState() {
+	case notificationNotPresent, notificationBusy, notificationDirect3D, notificationPresenting:
+		return true
+	}
+	return foregroundFillsMonitor(fg)
+}
+
+func foregroundSwitchBlock(status uint32, fullscreen, video bool, idle time.Duration) string {
+	switch {
+	case status == notificationNotPresent:
+		return "the desktop session is locked or inactive"
+	case status == notificationPresenting || (status == notificationBusy && !fullscreen):
+		return "Windows is in presentation mode"
+	case video:
+		return "Windows reports active video playback"
+	case (status == notificationDirect3D || fullscreen) && idle < fullscreenIdleThreshold():
+		return "the foreground application is full-screen and the user was recently active"
+	default:
+		return ""
+	}
+}
+
+type foregroundFailure struct {
+	target, foreground uintptr
+	retryAfter         time.Time
+}
+
+func (b *windowsBackend) desktopActivationAllowed(target uintptr) error {
 	if visible, _, _ := procIsWindowVisible.Call(target); visible == 0 {
 		return protocol.StaleGUIRefError("the target window is no longer visible", nil)
 	}
@@ -69,11 +125,23 @@ func desktopActivationAllowed(target uintptr) error {
 	if rootWindow(fg) == target {
 		return nil
 	}
-	var status uint32
-	hr, _, _ := procQueryNotificationState.Call(uintptr(unsafe.Pointer(&status)))
-	if !uiaFailed(hr) && (status == 2 || status == 3 || status == 4) || foregroundFillsMonitor(fg) {
-		return protocol.NewError(protocol.ErrCapabilityUnavailable, true, protocol.SideEffectNone,
-			"the current foreground application is full-screen or presenting", "Wait for the user to leave full-screen or presentation mode.", nil)
+	b.mu.Lock()
+	failed := b.focusFailure
+	b.mu.Unlock()
+	if failed.target == target && failed.foreground == rootWindow(fg) && time.Now().Before(failed.retryAfter) {
+		return protocol.NewError(protocol.ErrCapabilityUnavailable, false, protocol.SideEffectNone,
+			"Windows recently denied foreground activation", "Wait for the desktop state to change, ask the user to bring the target forward, or use a control action.", nil)
+	}
+	fullscreen := foregroundFillsMonitor(fg)
+	status := desktopNotificationState()
+	idle := b.inputState.physicalIdle()
+	reason := foregroundSwitchBlock(status, fullscreen, false, idle)
+	if reason == "" && foregroundVideoPlaying() {
+		reason = foregroundSwitchBlock(status, fullscreen, true, idle)
+	}
+	if reason != "" {
+		return protocol.NewError(protocol.ErrCapabilityUnavailable, false, protocol.SideEffectNone,
+			reason, "Wait for the foreground activity to end or use a control action.", nil)
 	}
 	return nil
 }
@@ -98,7 +166,7 @@ func foregroundFillsMonitor(hwnd uintptr) bool {
 
 func (b *windowsBackend) activateDesktopTarget(target uintptr, lease *desktopLease, guard func() error) (bool, error) {
 	target = rootWindow(target)
-	if err := desktopActivationAllowed(target); err != nil {
+	if err := b.desktopActivationAllowed(target); err != nil {
 		return false, err
 	}
 	if err := guard(); err != nil {
@@ -110,7 +178,11 @@ func (b *windowsBackend) activateDesktopTarget(target uintptr, lease *desktopLea
 	}
 
 	lease.activated.Store(target)
-	procSetForegroundWindow.Call(target)
+	lease.previousWindow.Store(previousApplicationWindow(target))
+	requested, err := requestForegroundWindow(target, fg, guard)
+	if err != nil {
+		return false, err
+	}
 	matches := func() bool {
 		fg, _, _ := procGetForegroundWindow.Call()
 		return fg != 0 && rootWindow(fg) == target
@@ -120,10 +192,96 @@ func (b *windowsBackend) activateDesktopTarget(target uintptr, lease *desktopLea
 		details := map[string]any{}
 		if errors.As(err, &rpcErr) && rpcErr.Details["human_yielded"] == true {
 			details["human_yielded"] = true
+		} else {
+			b.mu.Lock()
+			b.focusFailure = foregroundFailure{target: target, foreground: rootWindow(fg), retryAfter: time.Now().Add(15 * time.Second)}
+			b.mu.Unlock()
 		}
-		return false, protocol.OutcomeUnknownError("requested foreground activation could not be confirmed: "+err.Error(), details)
+		details["windows_accepted_request"] = requested
+		return false, protocol.NewError(protocol.ErrOutcomeUnknown, false, protocol.SideEffectUnknown,
+			"Windows did not confirm foreground activation: "+err.Error(),
+			"Observe the desktop again. If Windows denied focus, ask the user to bring the target forward or use a control action.", details)
 	}
 	return true, nil
+}
+
+// Join the foreground input queue only for the activation request; never send
+// modifier keys or change the window manager's foreground locking settings.
+func requestForegroundWindow(target, foreground uintptr, guard func() error) (bool, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	var queue winMsg
+	procPeekMessageW.Call(uintptr(unsafe.Pointer(&queue)), 0, 0, 0, 0)
+	if err := guard(); err != nil {
+		return false, err
+	}
+	if desktopInputHeld() {
+		return false, desktopBusy()
+	}
+	foregroundThread, _, _ := procGetWindowThreadProcessId.Call(foreground, 0)
+	current := uintptr(windows.GetCurrentThreadId())
+	if foregroundThread != 0 && foregroundThread != current {
+		if ok, _, _ := procAttachThreadInput.Call(current, foregroundThread, 1); ok != 0 {
+			defer procAttachThreadInput.Call(current, foregroundThread, 0)
+		}
+	}
+	if err := guard(); err != nil {
+		return false, err
+	}
+	now, _, _ := procGetForegroundWindow.Call()
+	if rootWindow(now) != rootWindow(foreground) && rootWindow(now) != target {
+		return false, protocol.StaleGUIRefError("the foreground window changed before activation", nil)
+	}
+	ok, _, _ := procSetForegroundWindow.Call(target)
+	return ok != 0, nil
+}
+
+func previousApplicationWindow(hwnd uintptr) uintptr {
+	for {
+		hwnd, _, _ = procGetWindow.Call(hwnd, 3) // GW_HWNDPREV
+		if hwnd == 0 {
+			return 0
+		}
+		visible, _, _ := procIsWindowVisible.Call(hwnd)
+		if visible != 0 && getClassName(hwnd) != leaseOverlayClassName {
+			return hwnd
+		}
+	}
+}
+
+func restoreDesktopFocus(lease *desktopLease, quiet func() bool) {
+	target := lease.activated.Load()
+	fg, _, _ := procGetForegroundWindow.Call()
+	if target == 0 || target == rootWindow(lease.initialWindow) || rootWindow(fg) != target || !quiet() {
+		return
+	}
+	if exists, _, _ := procIsWindow.Call(lease.initialWindow); exists != 0 {
+		restoring := func() error {
+			if !quiet() {
+				return desktopBusy()
+			}
+			return nil
+		}
+		_, _ = requestForegroundWindow(lease.initialWindow, fg, restoring)
+		_ = waitForActivation(func() bool {
+			current, _, _ := procGetForegroundWindow.Call()
+			return rootWindow(current) == rootWindow(lease.initialWindow)
+		}, restoring, 120*time.Millisecond)
+	}
+	previous := lease.previousWindow.Load()
+	if previous == 0 || previousApplicationWindow(target) == previous || !quiet() {
+		return
+	}
+	if exists, _, _ := procIsWindow.Call(previous); exists == 0 {
+		return
+	}
+	const gwlExStyle = ^uintptr(19) // -20
+	targetStyle, _, _ := procGetWindowLongPtrW.Call(target, gwlExStyle)
+	previousStyle, _, _ := procGetWindowLongPtrW.Call(previous, gwlExStyle)
+	if targetStyle&wsExTopmost == previousStyle&wsExTopmost {
+		const restoreFlags = 0x0001 | 0x0002 | 0x0010 | 0x0200 | 0x4000 // size, position, activation, owner order, async
+		procSetWindowPos.Call(target, previous, 0, 0, 0, 0, restoreFlags)
+	}
 }
 
 func waitForActivation(matches func() bool, guard func() error, timeout time.Duration) error {
@@ -172,7 +330,10 @@ func (b *windowsBackend) overlayRegions() []protocol.Rect {
 		return nil
 	}
 	var regions []protocol.Rect
-	for _, r := range b.overlay.regions {
+	for i, r := range b.overlay.regions {
+		if visible, _, _ := procIsWindowVisible.Call(b.overlay.windows[i]); visible == 0 {
+			continue
+		}
 		regions = append(regions, protocol.Rect{X: int(r.Left), Y: int(r.Top), W: int(r.Right - r.Left), H: int(r.Bottom - r.Top)})
 	}
 	return regions

@@ -49,7 +49,11 @@ func (s *stubBackend) ActCoordinate(snap *StoredSnapshot, screenX, screenY int, 
 	return s.ValidateInput(snap, screenX, screenY, params)
 }
 
-func (s *stubBackend) WaitForIdle() error { return nil }
+func (s *stubBackend) WaitForIdle(checkUse func() error) error { return checkUse() }
+
+func (s *stubBackend) StartUsage(func()) error { return nil }
+func (s *stubBackend) StopUsage()              {}
+func (s *stubBackend) OverlayVisible() bool    { return false }
 
 func (s *stubBackend) StartLeaseMonitor(onHumanYield func(reason string), expiresAt time.Time) error {
 	return fmt.Errorf("lease monitor unsupported on %s", runtime.GOOS)

@@ -358,6 +358,7 @@ type GUIControl struct {
 }
 
 type GUIObserveParams struct {
+	UsageID         string `json:"usage_id,omitempty"`
 	WindowTitle     string `json:"window_title,omitempty"`
 	IncludeControls bool   `json:"include_controls,omitempty"`
 	MaxWidth        int    `json:"max_width,omitempty"`
@@ -366,6 +367,7 @@ type GUIObserveParams struct {
 }
 
 type GUIObserveResult struct {
+	UsageID      string       `json:"usage_id,omitempty"`
 	SnapshotID   string       `json:"snapshot_id"`
 	SessionEpoch string       `json:"session_epoch"`
 	ImageWidth   int          `json:"image_width"`
@@ -406,10 +408,12 @@ type GUIActResult struct {
 	UsedRealInput            bool              `json:"used_real_input"`
 	HumanYielded             bool              `json:"human_yielded,omitempty"`
 	SaveVerificationRequired bool              `json:"save_verification_required,omitempty"`
+	TextRunesDelivered       *int              `json:"text_runes_delivered,omitempty"`
 	ObservedAfter            *GUIObserveResult `json:"observed_after,omitempty"`
 }
 
 type GUIWaitParams struct {
+	UsageID     string `json:"usage_id,omitempty"`
 	WindowTitle string `json:"window_title,omitempty"`
 	ControlName string `json:"control_name,omitempty"`
 	TimeoutMs   int64  `json:"timeout_ms,omitempty"`
@@ -422,16 +426,19 @@ type GUIWaitResult struct {
 }
 
 type GUILeaseParams struct {
+	UsageID    string `json:"usage_id,omitempty"`
 	DurationMs int64  `json:"duration_ms,omitempty"`
 	Reason     string `json:"reason,omitempty"`
 }
 
 type GUILeaseStatus struct {
-	Active         bool       `json:"active"`
-	SessionEpoch   string     `json:"session_epoch"`
-	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
-	HumanYielded   bool       `json:"human_yielded"`
-	YieldReason    string     `json:"yield_reason,omitempty"`
-	EmergencyKey   string     `json:"emergency_key,omitempty"`
-	OverlayVisible bool       `json:"overlay_visible"`
+	UsageID          string     `json:"usage_id,omitempty"`
+	UsageEndedByUser bool       `json:"usage_ended_by_user,omitempty"`
+	Active           bool       `json:"active"`
+	SessionEpoch     string     `json:"session_epoch"`
+	ExpiresAt        *time.Time `json:"expires_at,omitempty"`
+	HumanYielded     bool       `json:"human_yielded"`
+	YieldReason      string     `json:"yield_reason,omitempty"`
+	EmergencyKey     string     `json:"emergency_key,omitempty"`
+	OverlayVisible   bool       `json:"overlay_visible"`
 }

@@ -640,7 +640,7 @@ func cmdForward(cfg globalConfig, args []string) error {
 
 func cmdGUI(cfg globalConfig, args []string) error {
 	if len(args) < 2 {
-		return fmt.Errorf("usage: rw gui <status|observe|act|wait|lease-acquire|lease-release> <host> ...")
+		return fmt.Errorf("usage: rw gui <status|begin|end|observe|act|wait|lease-acquire|lease-release> <host> ...")
 	}
 	action, host, rest := args[0], args[1], args[2:]
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -657,15 +657,35 @@ func cmdGUI(cfg globalConfig, args []string) error {
 		if err := sess.Call(ctx, "gui.status", nil, &out); err != nil {
 			return err
 		}
-		return outputData(cfg, out, fmt.Sprintf("epoch=%s lease=%v human_yielded=%v", out.SessionEpoch, out.Active, out.HumanYielded))
+		return outputData(cfg, out, fmt.Sprintf("epoch=%s usage=%s lease=%v human_yielded=%v", out.SessionEpoch, out.UsageID, out.Active, out.HumanYielded))
+	case "begin", "end":
+		fs := flag.NewFlagSet("gui "+action, flag.ContinueOnError)
+		id := fs.String("usage-id", "", "end only the matching desktop use")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		method := "gui.use_begin"
+		if action == "end" {
+			method = "gui.use_end"
+		}
+		var out protocol.GUILeaseStatus
+		if err := sess.Call(ctx, method, protocol.GUILeaseParams{UsageID: *id}, &out); err != nil {
+			return err
+		}
+		if action == "end" && out.UsageID == "" {
+			return outputData(cfg, out, "[OK] desktop use ended")
+		}
+		return outputData(cfg, out, fmt.Sprintf("usage=%s", out.UsageID))
 	case "observe":
 		fs := flag.NewFlagSet("gui observe", flag.ContinueOnError)
 		win := fs.String("window", "", "window title substring")
 		ctrls := fs.Bool("controls", true, "include interactive controls")
 		outFile := fs.String("out", "", "save screenshot to local file")
+		usageID := fs.String("usage-id", "", "continue a specific desktop use")
 		_ = fs.Parse(rest)
 		var out protocol.GUIObserveResult
 		if err := sess.Call(ctx, "gui.observe", protocol.GUIObserveParams{
+			UsageID:         *usageID,
 			WindowTitle:     *win,
 			IncludeControls: *ctrls,
 		}, &out); err != nil {
@@ -684,7 +704,7 @@ func cmdGUI(cfg globalConfig, args []string) error {
 				_ = os.WriteFile(*outFile, b, 0644)
 			}
 		}
-		return outputData(cfg, out, fmt.Sprintf("snapshot=%s epoch=%s %dx%d controls=%d", out.SnapshotID, out.SessionEpoch, out.ImageWidth, out.ImageHeight, len(out.Controls)))
+		return outputData(cfg, out, fmt.Sprintf("snapshot=%s epoch=%s usage=%s %dx%d controls=%d", out.SnapshotID, out.SessionEpoch, out.UsageID, out.ImageWidth, out.ImageHeight, len(out.Controls)))
 	case "act":
 		fs := flag.NewFlagSet("gui act", flag.ContinueOnError)
 		snap := fs.String("snapshot", "", "snapshot_id")
@@ -720,7 +740,30 @@ func cmdGUI(cfg globalConfig, args []string) error {
 		if err := sess.Call(ctx, "gui.act", p, &out); err != nil {
 			return err
 		}
-		return outputData(cfg, out, fmt.Sprintf("[OK] delivered=%v mechanism=%s real_input=%v", out.Delivered, out.Mechanism, out.UsedRealInput))
+		display := fmt.Sprintf("[OK] delivered=%v mechanism=%s real_input=%v", out.Delivered, out.Mechanism, out.UsedRealInput)
+		if out.TextRunesDelivered != nil {
+			display += fmt.Sprintf(" text_runes_delivered=%d", *out.TextRunesDelivered)
+		}
+		return outputData(cfg, out, display)
+	case "wait":
+		fs := flag.NewFlagSet("gui wait", flag.ContinueOnError)
+		window := fs.String("window", "", "window title substring")
+		control := fs.String("control", "", "control name substring")
+		timeout := fs.Int64("timeout-ms", 10000, "condition wait in milliseconds")
+		usageID := fs.String("usage-id", "", "continue a specific desktop use")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		var out protocol.GUIWaitResult
+		if err := sess.Call(ctx, "gui.wait", protocol.GUIWaitParams{
+			UsageID: *usageID, WindowTitle: *window, ControlName: *control, TimeoutMs: *timeout,
+		}, &out); err != nil {
+			return err
+		}
+		if out.Snapshot == nil {
+			return outputData(cfg, out, "matched=false")
+		}
+		return outputData(cfg, out, fmt.Sprintf("matched=true snapshot=%s epoch=%s usage=%s", out.Snapshot.SnapshotID, out.Snapshot.SessionEpoch, out.Snapshot.UsageID))
 	case "lease-acquire":
 		var out protocol.GUILeaseStatus
 		if err := sess.Call(ctx, "gui.lease_acquire", protocol.GUILeaseParams{}, &out); err != nil {

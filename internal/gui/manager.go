@@ -199,6 +199,22 @@ func (m *Manager) Status(ctx context.Context) (*protocol.GUILeaseStatus, error) 
 	return &out, nil
 }
 
+func (m *Manager) DesktopUse(ctx context.Context, begin bool, params protocol.GUILeaseParams) (*protocol.GUILeaseStatus, error) {
+	ep, err := platform.GUIWorkerEndpoint(m.stateDir)
+	if err != nil {
+		return nil, protocol.CapabilityUnavailableError("gui_observe", protocol.CapabilityStatus{State: protocol.CapSessionUnavailable, Reason: err.Error()})
+	}
+	method := "gui.use_end"
+	if begin {
+		method = "gui.use_begin"
+	}
+	var out protocol.GUILeaseStatus
+	if err := m.callWorker(ctx, ep, method, params, &out); err != nil {
+		return nil, wrapWorkerConnError("gui_observe", err)
+	}
+	return &out, nil
+}
+
 func (m *Manager) GetImage(token string) ([]byte, string, string, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -212,7 +228,7 @@ func (m *Manager) GetImage(token string) ([]byte, string, string, bool) {
 func (m *Manager) callWorker(ctx context.Context, endpoint, method string, params any, out any) error {
 	var conn net.Conn
 	var err error
-	if method == "gui.observe" && runtime.GOOS == "windows" {
+	if (method == "gui.observe" || method == "gui.use_begin" || method == "gui.wait") && runtime.GOOS == "windows" {
 		conn, err = m.dialWorkerForObserve(ctx, endpoint)
 	} else {
 		conn, err = m.dialWorker(ctx, endpoint)
