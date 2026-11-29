@@ -3,134 +3,13 @@
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <ImageIO/ImageIO.h>
-#import <QuartzCore/QuartzCore.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <math.h>
-#include <stdbool.h>
-#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include "desktop_darwin.h"
-
-extern void irDarwinEndUsage(uintptr_t handle);
-
-static atomic_bool noticeVisible;
-static NSArray<NSPanel *> *usagePanels;
-
-@interface IRUsageButton : NSButton
-@property uintptr_t usageHandle;
-@end
-
-static void hideUsage(void) {
-    atomic_store(&noticeVisible, false);
-    for (NSPanel *panel in usagePanels) {
-        [panel orderOut:nil];
-    }
-    usagePanels = nil;
-}
-
-@implementation IRUsageButton
-- (BOOL)acceptsFirstMouse:(NSEvent *)event {
-    return YES;
-}
-- (void)endUsage:(id)sender {
-    uintptr_t handle = self.usageHandle;
-    hideUsage();
-    irDarwinEndUsage(handle);
-}
-@end
-
-void ir_run_app(void) {
-    @autoreleasepool {
-        [NSApplication sharedApplication];
-        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
-        [NSApp run];
-    }
-}
-
-void ir_stop_app(void) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [NSApp stop:nil];
-        [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined
-                                          location:NSZeroPoint modifierFlags:0 timestamp:0
-                                      windowNumber:0 context:nil subtype:0 data1:0 data2:0]
-                 atStart:NO];
-    });
-}
-
-static NSPanel *noticePanel(NSRect frame) {
-    NSPanel *panel = [[NSPanel alloc] initWithContentRect:frame
-        styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
-        backing:NSBackingStoreBuffered defer:NO];
-    panel.opaque = NO;
-    panel.hasShadow = NO;
-    panel.hidesOnDeactivate = NO;
-    panel.level = NSStatusWindowLevel;
-    panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
-                               NSWindowCollectionBehaviorFullScreenAuxiliary |
-                               NSWindowCollectionBehaviorIgnoresCycle;
-    return panel;
-}
-
-int ir_show_usage(uintptr_t handle) {
-    __block BOOL shown = NO;
-    dispatch_sync(dispatch_get_main_queue(), ^{
-        NSScreen *screen = NSScreen.screens.firstObject;
-        if (screen == nil) {
-            return;
-        }
-
-        NSMutableArray<NSPanel *> *panels = [NSMutableArray array];
-        NSColor *border = [NSColor colorWithSRGBRed:0.24 green:0.76 blue:0.85 alpha:0.90];
-        for (NSScreen *display in NSScreen.screens) {
-            NSPanel *outline = noticePanel(display.frame);
-            outline.backgroundColor = NSColor.clearColor;
-            outline.ignoresMouseEvents = YES;
-            outline.contentView.wantsLayer = YES;
-            outline.contentView.layer.borderWidth = 3;
-            outline.contentView.layer.borderColor = border.CGColor;
-            [panels addObject:outline];
-        }
-
-        NSRect visible = screen.visibleFrame;
-        NSRect frame = NSMakeRect(NSMidX(visible) - 185, NSMaxY(visible) - 52, 370, 44);
-        NSPanel *banner = noticePanel(frame);
-        banner.backgroundColor = [NSColor colorWithSRGBRed:0.10 green:0.16 blue:0.19 alpha:0.98];
-        NSTextField *label = [NSTextField labelWithString:@"Infini Remote is observing this Mac"];
-        label.frame = NSMakeRect(14, 12, 268, 20);
-        label.textColor = NSColor.whiteColor;
-        [banner.contentView addSubview:label];
-        IRUsageButton *button = [[IRUsageButton alloc] initWithFrame:NSMakeRect(288, 9, 68, 26)];
-        button.title = @"End";
-        button.bezelStyle = NSBezelStyleRounded;
-        button.usageHandle = handle;
-        button.target = button;
-        button.action = @selector(endUsage:);
-        [banner.contentView addSubview:button];
-        [panels addObject:banner];
-
-        usagePanels = panels;
-        for (NSPanel *panel in usagePanels) {
-            [panel orderFrontRegardless];
-        }
-        shown = banner.visible;
-        atomic_store(&noticeVisible, shown);
-        if (!shown) {
-            hideUsage();
-        }
-    });
-    return shown;
-}
-
-void ir_hide_usage(void) {
-    dispatch_sync(dispatch_get_main_queue(), ^{ hideUsage(); });
-}
-
-int ir_usage_visible(void) {
-    return atomic_load(&noticeVisible);
-}
 
 enum ir_capture_status ir_screen_status(void) {
     @autoreleasepool {
@@ -158,21 +37,65 @@ static struct ir_capture_result captureFailure(NSString *message) {
 }
 
 API_AVAILABLE(macos(14.0))
+static struct ir_target_window targetWindow(SCWindow *window) {
+    CGRect frame = CGRectIntegral(window.frame);
+    return (struct ir_target_window){
+        .id = window.windowID, .pid = window.owningApplication.processID,
+        .x = (int)frame.origin.x, .y = (int)frame.origin.y,
+        .width = (int)frame.size.width, .height = (int)frame.size.height,
+    };
+}
+
+API_AVAILABLE(macos(14.0))
 static SCWindow *matchingWindow(NSArray<SCWindow *> *windows, NSString *title) {
-    SCWindow *partial = nil;
+    SCWindow *best = nil;
+    int bestMatch = -1;
     for (SCWindow *window in windows) {
-        if (!window.isOnScreen || window.windowLayer != 0 || window.title.length == 0 ||
+        if (window.windowLayer != 0 || window.title.length == 0 ||
             window.owningApplication.processID == getpid()) {
             continue;
         }
-        if ([window.title caseInsensitiveCompare:title] == NSOrderedSame) {
-            return window;
+        BOOL exact = [window.title caseInsensitiveCompare:title] == NSOrderedSame;
+        if (!exact && [window.title rangeOfString:title options:NSCaseInsensitiveSearch].location == NSNotFound) {
+            continue;
         }
-        if (partial == nil && [window.title rangeOfString:title options:NSCaseInsensitiveSearch].location != NSNotFound) {
-            partial = window;
+        int rank = (exact ? 2 : 0) + (window.isOnScreen ? 1 : 0);
+        if (rank <= bestMatch) {
+            continue;
+        }
+        if (!window.isOnScreen && !ir_window_minimized(targetWindow(window), window.title.UTF8String)) {
+            continue;
+        }
+        best = window;
+        bestMatch = rank;
+    }
+    return best;
+}
+
+API_AVAILABLE(macos(14.0))
+static SCWindow *foregroundWindow(NSArray<SCWindow *> *windows, CGRect display) {
+    __block pid_t front;
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        front = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+    });
+    if (front <= 0 || front == getpid()) {
+        return nil;
+    }
+    NSArray *ordered = CFBridgingRelease(CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+    for (NSDictionary *info in ordered) {
+        if ([info[(__bridge NSString *)kCGWindowOwnerPID] intValue] != front ||
+            [info[(__bridge NSString *)kCGWindowLayer] intValue] != 0) {
+            continue;
+        }
+        uint32_t number = [info[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
+        for (SCWindow *window in windows) {
+            if (window.windowID == number && window.title.length != 0 && CGRectIntersectsRect(window.frame, display)) {
+                return window;
+            }
         }
     }
-    return partial;
+    return nil;
 }
 
 API_AVAILABLE(macos(14.0))
@@ -180,7 +103,7 @@ static struct ir_capture_result captureImage(NSString *title, int maxWidth, BOOL
     dispatch_semaphore_t contentReady = dispatch_semaphore_create(0);
     __block SCShareableContent *content;
     __block NSError *contentError;
-    [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:YES
+    [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:title.length == 0
         completionHandler:^(SCShareableContent *result, NSError *error) {
             content = result;
             contentError = error;
@@ -200,6 +123,15 @@ static struct ir_capture_result captureImage(NSString *title, int maxWidth, BOOL
         window = matchingWindow(content.windows, title);
         if (window == nil) {
             return (struct ir_capture_result){.status = IR_CAPTURE_NOT_FOUND};
+        }
+        if (!window.isOnScreen) {
+            struct ir_target_window target = targetWindow(window);
+            return (struct ir_capture_result){
+                .status = IR_CAPTURE_OK, .window_id = target.id, .window_pid = target.pid,
+                .window_x = target.x, .window_y = target.y, .window_width = target.width,
+                .window_height = target.height, .window_minimized = 1,
+                .title = strdup(window.title.UTF8String),
+            };
         }
         filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:window];
         bounds = window.frame;
@@ -222,9 +154,10 @@ static struct ir_capture_result captureImage(NSString *title, int maxWidth, BOOL
         }
         filter = [[SCContentFilter alloc] initWithDisplay:display excludingApplications:excluded exceptingWindows:@[]];
         bounds = display.frame;
+        window = foregroundWindow(content.windows, bounds);
     }
 
-    if (CGRectIsEmpty(bounds) || !atomic_load(&noticeVisible)) {
+    if (CGRectIsEmpty(bounds) || !ir_usage_active()) {
         return (struct ir_capture_result){.status = IR_CAPTURE_NO_SESSION};
     }
     double pixelScale = MAX(1.0, filter.pointPixelScale);
@@ -266,7 +199,7 @@ static struct ir_capture_result captureImage(NSString *title, int maxWidth, BOOL
     if (encoded.length == 0) {
         return captureFailure(captureError.localizedDescription ?: @"ScreenCaptureKit could not encode a screenshot");
     }
-    if (!atomic_load(&noticeVisible) || ir_screen_status() != IR_CAPTURE_OK) {
+    if (!ir_usage_active() || ir_screen_status() != IR_CAPTURE_OK) {
         return (struct ir_capture_result){.status = IR_CAPTURE_NO_SESSION};
     }
 
@@ -276,12 +209,14 @@ static struct ir_capture_result captureImage(NSString *title, int maxWidth, BOOL
     }
     memcpy(data, encoded.bytes, encoded.length);
     NSRect integral = CGRectIntegral(bounds);
+    struct ir_target_window target = window == nil ? (struct ir_target_window){0} : targetWindow(window);
     return (struct ir_capture_result){
         .status = IR_CAPTURE_OK, .data = data, .size = encoded.length,
         .x = (int)integral.origin.x, .y = (int)integral.origin.y,
         .width = (int)integral.size.width, .height = (int)integral.size.height,
         .image_width = width, .image_height = height, .scale = pixelScale,
-        .window_id = window.windowID, .window_pid = window.owningApplication.processID,
+        .window_id = target.id, .window_pid = target.pid,
+        .window_x = target.x, .window_y = target.y, .window_width = target.width, .window_height = target.height,
         .title = window == nil ? NULL : strdup(window.title.UTF8String),
     };
 }

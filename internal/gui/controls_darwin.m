@@ -1,0 +1,455 @@
+//go:build darwin && cgo
+
+#import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include "desktop_darwin.h"
+
+static id axRead(AXUIElementRef element, CFStringRef attribute) {
+    CFTypeRef value = NULL;
+    if (AXUIElementCopyAttributeValue(element, attribute, &value) != kAXErrorSuccess) {
+        return nil;
+    }
+    return CFBridgingRelease(value);
+}
+
+static NSString *textValue(id value) {
+    return [value isKindOfClass:NSString.class] ? value : @"";
+}
+
+static NSArray *axArray(AXUIElementRef element, CFStringRef attribute) {
+    id value = axRead(element, attribute);
+    return [value isKindOfClass:NSArray.class] ? value : nil;
+}
+
+static BOOL axGeometryValue(id value, AXValueType type, void *output) {
+    CFTypeRef ref = (__bridge CFTypeRef)value;
+    return ref != NULL && CFGetTypeID(ref) == AXValueGetTypeID() && AXValueGetValue((AXValueRef)ref, type, output);
+}
+
+static BOOL axFrame(AXUIElementRef element, CGRect *frame) {
+    id position = axRead(element, kAXPositionAttribute);
+    id size = axRead(element, kAXSizeAttribute);
+    if (position == nil || size == nil) {
+        return NO;
+    }
+    return axGeometryValue(position, kAXValueCGPointType, &frame->origin) &&
+           axGeometryValue(size, kAXValueCGSizeType, &frame->size);
+}
+
+static CGRect targetFrame(struct ir_target_window target) {
+    return CGRectMake(target.x, target.y, target.width, target.height);
+}
+
+static BOOL framesMatch(CGRect left, CGRect right) {
+    return fabs(CGRectGetMinX(left)-CGRectGetMinX(right)) <= 2 &&
+           fabs(CGRectGetMinY(left)-CGRectGetMinY(right)) <= 2 &&
+           fabs(CGRectGetMaxX(left)-CGRectGetMaxX(right)) <= 2 &&
+           fabs(CGRectGetMaxY(left)-CGRectGetMaxY(right)) <= 2;
+}
+
+static BOOL windowFrame(NSDictionary *window, CGRect *frame) {
+    NSDictionary *bounds = window[(__bridge NSString *)kCGWindowBounds];
+    return bounds != nil && CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)bounds, frame);
+}
+
+static BOOL windowOwnedByTarget(NSDictionary *window, struct ir_target_window target) {
+    return [window[(__bridge NSString *)kCGWindowNumber] unsignedIntValue] == target.id &&
+           [window[(__bridge NSString *)kCGWindowOwnerPID] intValue] == target.pid &&
+           [window[(__bridge NSString *)kCGWindowLayer] intValue] == 0;
+}
+
+static BOOL windowMatches(NSDictionary *window, struct ir_target_window target) {
+    CGRect bounds;
+    return windowOwnedByTarget(window, target) && windowFrame(window, &bounds) && framesMatch(bounds, targetFrame(target));
+}
+
+static NSDictionary *currentWindow(struct ir_target_window target) {
+    if (target.id == 0 || target.pid <= 0 || target.pid == getpid()) {
+        return nil;
+    }
+    NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, target.id));
+    return windows.firstObject;
+}
+
+int ir_window_valid(struct ir_target_window target) {
+    @autoreleasepool {
+        NSDictionary *window = currentWindow(target);
+        return [window[(__bridge NSString *)kCGWindowIsOnscreen] boolValue] && windowMatches(window, target);
+    }
+}
+
+static BOOL firstNormalWindowMatches(struct ir_target_window target, int x, int y) {
+    @autoreleasepool {
+        NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+        for (NSDictionary *window in windows) {
+            if ([window[(__bridge NSString *)kCGWindowOwnerPID] intValue] == getpid() ||
+                [window[(__bridge NSString *)kCGWindowLayer] intValue] != 0 ||
+                [window[(__bridge NSString *)kCGWindowAlpha] doubleValue] <= 0.01) {
+                continue;
+            }
+            CGRect bounds;
+            if (windowFrame(window, &bounds) && CGRectContainsPoint(bounds, CGPointMake(x, y))) {
+                return windowMatches(window, target);
+            }
+        }
+        return 0;
+    }
+}
+
+int ir_ax_trusted(void) {
+    return AXIsProcessTrusted();
+}
+
+static id axApplication(int pid) {
+    AXUIElementRef application = AXUIElementCreateApplication(pid);
+    AXUIElementSetMessagingTimeout(application, 0.15f);
+    return CFBridgingRelease(application);
+}
+
+static BOOL axWindowMatches(AXUIElementRef element, struct ir_target_window target, NSString *title) {
+    CGRect frame;
+    return [textValue(axRead(element, kAXTitleAttribute)) isEqualToString:title] &&
+           axFrame(element, &frame) && framesMatch(frame, targetFrame(target));
+}
+
+int ir_window_at(struct ir_target_window target, const char *title, int x, int y) {
+    @autoreleasepool {
+        if (!firstNormalWindowMatches(target, x, y)) {
+            return 0;
+        }
+        // WindowServer lists bounding rectangles for click-through system overlays.
+        // Require the Accessibility hit to resolve to the same window as well.
+        AXUIElementRef system = AXUIElementCreateSystemWide();
+        AXUIElementSetMessagingTimeout(system, 0.15f);
+        AXUIElementRef found = NULL;
+        AXError result = AXUIElementCopyElementAtPosition(system, x, y, &found);
+        CFRelease(system);
+        if (result != kAXErrorSuccess || found == NULL) {
+            if (found != NULL) CFRelease(found);
+            return 0;
+        }
+        pid_t pid = 0;
+        AXUIElementGetPid(found, &pid);
+        BOOL matches = NO;
+        if (pid == target.pid) {
+            NSString *name = [NSString stringWithUTF8String:title];
+            id window = axRead(found, kAXWindowAttribute);
+            if (window != nil && CFGetTypeID((__bridge CFTypeRef)window) == AXUIElementGetTypeID()) {
+                matches = axWindowMatches((__bridge AXUIElementRef)window, target, name);
+            } else if ([textValue(axRead(found, kAXRoleAttribute)) isEqualToString:(__bridge NSString *)kAXWindowRole]) {
+                matches = axWindowMatches(found, target, name);
+            }
+        }
+        CFRelease(found);
+        return matches;
+    }
+}
+
+static id axWindow(struct ir_target_window target, NSString *title, BOOL allowMinimized) {
+    NSDictionary *current = currentWindow(target);
+    BOOL visible = [current[(__bridge NSString *)kCGWindowIsOnscreen] boolValue];
+    if (current == nil || (visible ? !windowMatches(current, target) :
+                          (!allowMinimized || !windowOwnedByTarget(current, target)))) {
+        return nil;
+    }
+    id application = axApplication(target.pid);
+    NSArray *windows = axArray((__bridge AXUIElementRef)application, kAXWindowsAttribute);
+    id match = nil;
+    for (id window in windows) {
+        AXUIElementRef element = (__bridge AXUIElementRef)window;
+        if (!axWindowMatches(element, target, title) ||
+            (!visible && ![axRead(element, kAXMinimizedAttribute) boolValue])) {
+            continue;
+        }
+        if (match != nil) {
+            return nil;
+        }
+        match = window;
+    }
+    return match;
+}
+
+int ir_window_minimized(struct ir_target_window target, const char *title) {
+    @autoreleasepool {
+        if (!AXIsProcessTrusted()) {
+            return 0;
+        }
+        id window = axWindow(target, [NSString stringWithUTF8String:title], YES);
+        return window != nil && [axRead((__bridge AXUIElementRef)window, kAXMinimizedAttribute) boolValue];
+    }
+}
+
+int ir_keyboard_target(struct ir_target_window target, const char *title) {
+    @autoreleasepool {
+        if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != target.pid ||
+            !ir_window_valid(target)) {
+            return 0;
+        }
+        id application = axApplication(target.pid);
+        id focused = axRead((__bridge AXUIElementRef)application, kAXFocusedWindowAttribute);
+        return focused != nil && axWindowMatches((__bridge AXUIElementRef)focused, target, [NSString stringWithUTF8String:title]);
+    }
+}
+
+enum ir_action_status ir_focus_target(struct ir_target_window target, const char *title) {
+    @autoreleasepool {
+        id item = axWindow(target, [NSString stringWithUTF8String:title], NO);
+        if (item == nil) {
+            return IR_ACTION_STALE;
+        }
+        if (ir_get_monitor_state() != IR_MONITOR_ACTIVE) {
+            return IR_ACTION_BUSY;
+        }
+        NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:target.pid];
+        if (app == nil) {
+            return IR_ACTION_STALE;
+        }
+        ir_note_activation(target.pid);
+        if (![app activateWithOptions:0]) {
+            return IR_ACTION_UNVERIFIED;
+        }
+        if (ir_get_monitor_state() != IR_MONITOR_ACTIVE) {
+            return IR_ACTION_UNVERIFIED;
+        }
+        return AXUIElementPerformAction((__bridge AXUIElementRef)item, kAXRaiseAction) == kAXErrorSuccess ?
+            IR_ACTION_OK : IR_ACTION_UNVERIFIED;
+    }
+}
+
+static NSString *controlName(AXUIElementRef element) {
+    NSString *name = textValue(axRead(element, kAXTitleAttribute));
+    if (name.length == 0) {
+        name = textValue(axRead(element, kAXDescriptionAttribute));
+    }
+    if (name.length == 0) {
+        name = textValue(axRead(element, kAXPlaceholderValueAttribute));
+    }
+    return name;
+}
+
+static NSDictionary *controlIdentity(AXUIElementRef element) {
+    CGRect frame;
+    if (!axFrame(element, &frame) || CGRectIsEmpty(frame)) {
+        return nil;
+    }
+    CGRect integral = CGRectIntegral(frame);
+    return @{
+        @"name": controlName(element),
+        @"role": textValue(axRead(element, kAXRoleAttribute)),
+        @"subrole": textValue(axRead(element, kAXSubroleAttribute)),
+        @"identifier": textValue(axRead(element, kAXIdentifierAttribute)),
+        @"bounds": @{@"x": @((int)integral.origin.x), @"y": @((int)integral.origin.y),
+                     @"w": @((int)integral.size.width), @"h": @((int)integral.size.height)}
+    };
+}
+
+static BOOL editableRole(NSString *role) {
+    return [role isEqualToString:(__bridge NSString *)kAXTextFieldRole] ||
+           [role isEqualToString:(__bridge NSString *)kAXTextAreaRole] ||
+           [role isEqualToString:(__bridge NSString *)kAXComboBoxRole];
+}
+
+static BOOL secureControl(NSDictionary *identity) {
+    return [identity[@"subrole"] isEqualToString:(__bridge NSString *)kAXSecureTextFieldSubrole];
+}
+
+static void enumerate(AXUIElementRef element, NSArray<NSNumber *> *path, CGRect window, NSMutableArray *controls,
+                      int *remaining, CFAbsoluteTime deadline) {
+    if (path.count > 10 || *remaining <= 0 || controls.count >= 80 || CFAbsoluteTimeGetCurrent() >= deadline) {
+        return;
+    }
+    --*remaining;
+    NSString *role = textValue(axRead(element, kAXRoleAttribute));
+    if (path.count != 0 && ![role isEqualToString:(__bridge NSString *)kAXGroupRole] &&
+        ![role isEqualToString:(__bridge NSString *)kAXScrollAreaRole] && role.length != 0) {
+        NSDictionary *identity = controlIdentity(element);
+        CGRect bounds;
+        if (identity != nil && axFrame(element, &bounds) && CGRectIntersectsRect(bounds, window)) {
+            id enabled = axRead(element, kAXEnabledAttribute);
+            NSString *value = editableRole(role) && !secureControl(identity) ?
+                textValue(axRead(element, kAXValueAttribute)) : @"";
+            BOOL truncated = value.length > 512;
+            if (truncated) {
+                value = [value substringToIndex:NSMaxRange([value rangeOfComposedCharacterSequenceAtIndex:511])];
+            }
+            [controls addObject:@{@"identity": identity, @"path": path,
+                                  @"enabled": enabled == nil || [enabled boolValue] ? @YES : @NO,
+                                  @"value": value, @"value_truncated": truncated ? @YES : @NO}];
+        }
+    }
+    NSArray *children = axArray(element, kAXChildrenAttribute);
+    for (NSUInteger index = 0; index < children.count && *remaining > 0 &&
+         controls.count < 80 && CFAbsoluteTimeGetCurrent() < deadline; index++) {
+        enumerate((__bridge AXUIElementRef)children[index], [path arrayByAddingObject:@(index)], window,
+                  controls, remaining, deadline);
+    }
+}
+
+char *ir_ax_controls(struct ir_target_window target, const char *title) {
+    @autoreleasepool {
+        if (!AXIsProcessTrusted()) {
+            return NULL;
+        }
+        id window = axWindow(target, [NSString stringWithUTF8String:title], NO);
+        if (window == nil) {
+            return NULL;
+        }
+        NSMutableArray *controls = [NSMutableArray array];
+        int remaining = 180;
+        enumerate((__bridge AXUIElementRef)window, @[], targetFrame(target), controls, &remaining, CFAbsoluteTimeGetCurrent() + 1.25);
+        NSData *json = [NSJSONSerialization dataWithJSONObject:controls options:0 error:NULL];
+        NSString *encoded = [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
+        return encoded == nil ? NULL : strdup(encoded.UTF8String);
+    }
+}
+
+static id resolveControl(id window, const char *reference) {
+    if (reference == NULL) {
+        return nil;
+    }
+    NSData *json = [[NSString stringWithUTF8String:reference] dataUsingEncoding:NSUTF8StringEncoding];
+    NSDictionary *identity = [NSJSONSerialization JSONObjectWithData:json options:0 error:NULL];
+    id element = window;
+    for (NSNumber *step in identity[@"path"]) {
+        NSArray *children = axArray((__bridge AXUIElementRef)element, kAXChildrenAttribute);
+        if (step.unsignedIntegerValue >= children.count) {
+            return nil;
+        }
+        element = children[step.unsignedIntegerValue];
+    }
+    return [controlIdentity((__bridge AXUIElementRef)element) isEqual:identity[@"identity"]] ? element : nil;
+}
+
+enum ir_action_status ir_ax_apply(struct ir_target_window target, const char *title, const char *reference,
+                                  enum ir_ax_action action, const char *text, int apply) {
+    @autoreleasepool {
+        if (!AXIsProcessTrusted()) {
+            return IR_ACTION_PERMISSION;
+        }
+        BOOL restore = action == IR_AX_RESTORE;
+        id window = axWindow(target, [NSString stringWithUTF8String:title], restore);
+        if (window == nil) {
+            return IR_ACTION_STALE;
+        }
+        if (restore) {
+            AXUIElementRef element = (__bridge AXUIElementRef)window;
+            if (![axRead(element, kAXMinimizedAttribute) boolValue]) {
+                return IR_ACTION_UNSUPPORTED;
+            }
+            if (!apply) {
+                return IR_ACTION_OK;
+            }
+            if (ir_get_monitor_state() != IR_MONITOR_ACTIVE) {
+                return IR_ACTION_BUSY;
+            }
+            ir_note_activation(target.pid);
+            return AXUIElementSetAttributeValue(element, kAXMinimizedAttribute, kCFBooleanFalse) == kAXErrorSuccess ?
+                IR_ACTION_OK : IR_ACTION_UNVERIFIED;
+        }
+        id item = action == IR_AX_MAXIMIZE ? axRead((__bridge AXUIElementRef)window, kAXZoomButtonAttribute) :
+                                           resolveControl(window, reference);
+        if (item == nil) {
+            return action == IR_AX_MAXIMIZE ? IR_ACTION_UNSUPPORTED : IR_ACTION_STALE;
+        }
+        AXUIElementRef element = (__bridge AXUIElementRef)item;
+        id enabled = axRead(element, kAXEnabledAttribute);
+        if (enabled != nil && ![enabled boolValue]) {
+            return IR_ACTION_UNSUPPORTED;
+        }
+        if (action == IR_AX_SET_TEXT) {
+            NSDictionary *identity = controlIdentity(element);
+            Boolean settable = false;
+            if (!editableRole(identity[@"role"]) || secureControl(identity) ||
+                AXUIElementIsAttributeSettable(element, kAXValueAttribute, &settable) != kAXErrorSuccess || !settable) {
+                return IR_ACTION_UNSUPPORTED;
+            }
+        } else {
+            CFArrayRef supported = NULL;
+            if (AXUIElementCopyActionNames(element, &supported) != kAXErrorSuccess) {
+                return IR_ACTION_UNSUPPORTED;
+            }
+            if (![(NSArray *)CFBridgingRelease(supported) containsObject:(__bridge NSString *)kAXPressAction]) {
+                return IR_ACTION_UNSUPPORTED;
+            }
+        }
+        if (!apply) {
+            return IR_ACTION_OK;
+        }
+        if (ir_get_monitor_state() != IR_MONITOR_ACTIVE) {
+            return IR_ACTION_BUSY;
+        }
+        ir_note_activation(target.pid);
+        AXError result;
+        if (action == IR_AX_SET_TEXT) {
+            NSString *requested = [NSString stringWithUTF8String:text];
+            result = AXUIElementSetAttributeValue(element, kAXValueAttribute, (__bridge CFStringRef)requested);
+            if (result == kAXErrorSuccess && ![axRead(element, kAXValueAttribute) isEqual:requested]) {
+                return IR_ACTION_UNVERIFIED;
+            }
+        } else {
+            result = AXUIElementPerformAction(element, kAXPressAction);
+        }
+        return result == kAXErrorSuccess ? IR_ACTION_OK : IR_ACTION_UNVERIFIED;
+    }
+}
+
+static id focusedEditable(struct ir_target_window target, const char *title) {
+    if (!ir_keyboard_target(target, title)) {
+        return nil;
+    }
+    id app = axApplication(target.pid);
+    id element = axRead((__bridge AXUIElementRef)app, kAXFocusedUIElementAttribute);
+    NSDictionary *identity = element == nil ? nil : controlIdentity((__bridge AXUIElementRef)element);
+    return identity != nil && editableRole(identity[@"role"]) && !secureControl(identity) ? element : nil;
+}
+
+char *ir_ax_expected_text(struct ir_target_window target, const char *title, const char *text) {
+    @autoreleasepool {
+        id item = focusedEditable(target, title);
+        if (item == nil) {
+            return NULL;
+        }
+        AXUIElementRef element = (__bridge AXUIElementRef)item;
+        id value = axRead(element, kAXValueAttribute);
+        id selected = axRead(element, kAXSelectedTextRangeAttribute);
+        CFRange range;
+        if (![value isKindOfClass:NSString.class] || [value length] > 65536 || selected == nil ||
+            !axGeometryValue(selected, kAXValueCFRangeType, &range) ||
+            range.location < 0 || range.length < 0 || range.location > [value length] ||
+            range.length > [value length] - range.location) {
+            return NULL;
+        }
+        NSString *typed = [NSString stringWithUTF8String:text];
+        if (typed == nil) {
+            return NULL;
+        }
+        NSString *expected = [value stringByReplacingCharactersInRange:NSMakeRange(range.location, range.length) withString:typed];
+        NSDictionary *identity = controlIdentity(element);
+        if (identity == nil) {
+            return NULL;
+        }
+        NSData *data = [NSJSONSerialization dataWithJSONObject:@{@"identity":identity, @"value":expected} options:0 error:NULL];
+        NSString *encoded = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+        return encoded == nil ? NULL : strdup(encoded.UTF8String);
+    }
+}
+
+int ir_ax_verify_text(struct ir_target_window target, const char *title, const char *expected) {
+    @autoreleasepool {
+        id item = focusedEditable(target, title);
+        if (item == nil) {
+            return 0;
+        }
+        AXUIElementRef element = (__bridge AXUIElementRef)item;
+        NSData *json = [[NSString stringWithUTF8String:expected] dataUsingEncoding:NSUTF8StringEncoding];
+        NSDictionary *parsed = [NSJSONSerialization JSONObjectWithData:json options:0 error:NULL];
+        return [controlIdentity(element) isEqual:parsed[@"identity"]] &&
+               [axRead(element, kAXValueAttribute) isEqual:parsed[@"value"]];
+    }
+}

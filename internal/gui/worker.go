@@ -35,6 +35,7 @@ type CapturedSnapshot struct {
 	WindowProcessID  uint32
 	DPIScale         float64
 	Controls         []StoredControl
+	macWindowBounds  *protocol.Rect
 }
 
 // StoredControl pairs public GUIControl metadata with native OS handle info.
@@ -42,6 +43,7 @@ type StoredControl struct {
 	Public protocol.GUIControl
 	Handle uintptr
 	uiaID  []int32
+	axRef  string
 }
 
 // Backend abstracts OS-specific desktop capture, control automation, input injection, and human-input monitoring.
@@ -63,9 +65,13 @@ type Backend interface {
 	Close()
 }
 
-// captureBackend supports desktop observation independently of input.
+// captureBackend reports desktop observation independently of input.
 type captureBackend interface {
 	captureCapability() protocol.CapabilityStatus
+}
+
+type inputBackend interface {
+	inputCapability() protocol.CapabilityStatus
 }
 
 func (w *Worker) captureCapability() protocol.CapabilityStatus {
@@ -80,9 +86,20 @@ func (w *Worker) captureCapability() protocol.CapabilityStatus {
 	return protocol.CapabilityStatus{State: state, Reason: reason}
 }
 
-func (w *Worker) rejectUnsupportedInput() error {
+func (w *Worker) checkInputCapability() error {
+	if backend, ok := w.backend.(inputBackend); ok {
+		if status := backend.inputCapability(); status.State != protocol.CapAvailable {
+			return protocol.CapabilityUnavailableError("gui_input", status)
+		}
+		return nil
+	}
 	if _, ok := w.backend.(captureBackend); ok {
 		return protocol.CapabilityUnavailableError("gui_input", captureOnlyInput)
+	}
+	if available, reason := w.backend.Available(); !available {
+		return protocol.CapabilityUnavailableError("gui_input", protocol.CapabilityStatus{
+			State: protocol.CapSessionUnavailable, Reason: reason,
+		})
 	}
 	return nil
 }
@@ -154,7 +171,7 @@ func (w *Worker) SessionEpoch() string {
 const humanInputCooldown = 2 * time.Second
 
 const maxDesktopLeaseMs = 3000
-const focusRestoreWarning = "Windows did not return keyboard focus to the previous foreground window after the action"
+const focusRestoreWarning = "The desktop did not return keyboard focus to the previous foreground window after the action"
 
 func normalizeControlText(text string) string {
 	return strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\r", "\n")
@@ -270,8 +287,13 @@ func (w *Worker) dispatch(ctx context.Context, method string, raw json.RawMessag
 			Version: protocol.BuildVersion, Hash: platform.SelfBinaryHash(), Managed: managed,
 		}
 		if _, ok := w.backend.(captureBackend); ok {
-			status.CaptureOnly = true
 			status.CaptureState = capture.State
+			if backend, ok := w.backend.(inputBackend); ok {
+				input := backend.inputCapability()
+				status.Input = &input
+			} else {
+				status.CaptureOnly = true
+			}
 		}
 		return status, nil
 	case "gui.status":
@@ -357,7 +379,7 @@ func (w *Worker) Status() *protocol.GUILeaseStatus {
 }
 
 func (w *Worker) AcquireLease(params protocol.GUILeaseParams) (*protocol.GUILeaseStatus, error) {
-	if err := w.rejectUnsupportedInput(); err != nil {
+	if err := w.checkInputCapability(); err != nil {
 		return nil, err
 	}
 	id, err := w.useDesktop(params.UsageID, false)
@@ -385,11 +407,8 @@ func (w *Worker) acquireLease(params protocol.GUILeaseParams, preflight func() e
 	if active {
 		return current, false, nil
 	}
-	if avail, reason := w.backend.Available(); !avail {
-		return 0, false, protocol.CapabilityUnavailableError("gui_input", protocol.CapabilityStatus{
-			State:  protocol.CapSessionUnavailable,
-			Reason: reason,
-		})
+	if err := w.checkInputCapability(); err != nil {
+		return 0, false, err
 	}
 	checkUse := func() error {
 		w.mu.Lock()
@@ -561,17 +580,11 @@ func (w *Worker) captureForUsage(params protocol.GUIObserveParams, usageID strin
 }
 
 func (w *Worker) Act(params protocol.GUIActParams) (*protocol.GUIActResult, []byte, error) {
-	if err := w.rejectUnsupportedInput(); err != nil {
+	if err := w.checkInputCapability(); err != nil {
 		return nil, nil, err
 	}
 	w.actMu.Lock()
 	defer w.actMu.Unlock()
-	if avail, reason := w.backend.Available(); !avail {
-		return nil, nil, protocol.CapabilityUnavailableError("gui_input", protocol.CapabilityStatus{
-			State: protocol.CapSessionUnavailable, Reason: reason,
-		})
-	}
-
 	w.mu.Lock()
 	epoch := w.sessionEpoch
 	snap := w.snapshots[params.SnapshotID]

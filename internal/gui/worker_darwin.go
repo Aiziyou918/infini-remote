@@ -4,7 +4,7 @@ package gui
 
 /*
 #cgo CFLAGS: -fobjc-arc -fblocks
-#cgo LDFLAGS: -framework AppKit -framework Foundation -framework CoreGraphics -framework ImageIO -framework QuartzCore -framework ScreenCaptureKit -framework UniformTypeIdentifiers
+#cgo LDFLAGS: -framework AppKit -framework ApplicationServices -framework Foundation -framework CoreGraphics -framework ImageIO -framework QuartzCore -framework ScreenCaptureKit -framework UniformTypeIdentifiers
 #include <stdlib.h>
 #include "desktop_darwin.h"
 */
@@ -29,9 +29,9 @@ func init() {
 }
 
 type darwinBackend struct {
-	stubBackend
 	captureMu sync.Mutex
 	usage     cgo.Handle
+	inputHook cgo.Handle
 }
 
 func NewPlatformBackend() Backend {
@@ -106,12 +106,24 @@ func (b *darwinBackend) Observe(params protocol.GUIObserveParams) (*CapturedSnap
 		ImageHeight:     int(result.image_height),
 		ScreenBounds:    bounds,
 		DPIScale:        float64(result.scale),
-		WindowHandle:    uintptr(result.window_id),
 		WindowProcessID: uint32(result.window_pid),
+		WindowMinimized: result.window_minimized != 0,
 	}
 	if result.window_id != 0 {
 		snapshot.WindowTitle = C.GoString(result.title)
-		snapshot.WindowBounds = &bounds
+		target := protocol.Rect{X: int(result.window_x), Y: int(result.window_y), W: int(result.window_width), H: int(result.window_height)}
+		snapshot.macWindowBounds = &target
+		if params.WindowTitle != "" {
+			snapshot.WindowHandle = uintptr(result.window_id)
+			if !snapshot.WindowMinimized {
+				snapshot.WindowBounds = &target
+			}
+		} else {
+			snapshot.ForegroundWindow = uintptr(result.window_id)
+		}
+		if params.IncludeControls && !snapshot.WindowMinimized {
+			snapshot.Controls = macControls(snapshot)
+		}
 	}
 	return snapshot, nil
 }
@@ -145,6 +157,12 @@ func (b *darwinBackend) StopUsage() {
 }
 
 func (b *darwinBackend) OverlayVisible() bool { return C.ir_usage_visible() != 0 }
+
+func (b *darwinBackend) Close() {
+	if C.ir_get_monitor_state() != C.IR_MONITOR_OFF {
+		b.StopLeaseMonitor()
+	}
+}
 
 //export irDarwinEndUsage
 func irDarwinEndUsage(handle C.uintptr_t) {

@@ -99,6 +99,10 @@ func ConfigureWorkerTask(ctx context.Context, stateDir string, install bool) err
 	if err != nil {
 		return err
 	}
+	executable, err = filepath.EvalSymlinks(executable)
+	if err != nil {
+		return fmt.Errorf("resolve GUI worker executable: %w", err)
+	}
 	if err := platform.EnsureStateDir(stateDir); err != nil {
 		return err
 	}

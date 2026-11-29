@@ -1,3 +1,5 @@
+#pragma once
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -21,6 +23,8 @@ struct ir_capture_result {
     double scale;
     uint32_t window_id;
     int window_pid;
+    int window_x, window_y, window_width, window_height;
+    int window_minimized;
 };
 
 enum ir_capture_status ir_screen_status(void);
@@ -31,3 +35,70 @@ void ir_stop_app(void);
 int ir_show_usage(uintptr_t handle);
 void ir_hide_usage(void);
 int ir_usage_visible(void);
+int ir_usage_active(void);
+int ir_desktop_fullscreen(void);
+int ir_usage_button_at(int x, int y);
+int ir_set_usage_deadline(double unix_time);
+
+enum ir_action_status {
+    IR_ACTION_OK,
+    IR_ACTION_STALE,
+    IR_ACTION_UNSUPPORTED,
+    IR_ACTION_PERMISSION,
+    IR_ACTION_BUSY,
+    IR_ACTION_UNVERIFIED,
+};
+
+struct ir_target_window {
+    uint32_t id;
+    int pid, x, y, width, height;
+};
+
+enum ir_ax_action {
+    IR_AX_PRESS,
+    IR_AX_SET_TEXT,
+    IR_AX_MAXIMIZE,
+    IR_AX_RESTORE,
+};
+
+int ir_ax_trusted(void);
+char *ir_ax_controls(struct ir_target_window target, const char *title);
+enum ir_action_status ir_ax_apply(struct ir_target_window target, const char *title, const char *reference, enum ir_ax_action action, const char *text, int apply);
+int ir_window_valid(struct ir_target_window target);
+int ir_window_minimized(struct ir_target_window target, const char *title);
+int ir_window_at(struct ir_target_window target, const char *title, int x, int y);
+int ir_keyboard_target(struct ir_target_window target, const char *title);
+enum ir_action_status ir_focus_target(struct ir_target_window target, const char *title);
+char *ir_ax_expected_text(struct ir_target_window target, const char *title, const char *text);
+int ir_ax_verify_text(struct ir_target_window target, const char *title, const char *expected);
+
+enum ir_input_permission {
+    IR_LISTEN_PERMISSION = 1,
+    IR_POST_PERMISSION = 2,
+};
+
+enum ir_mouse_action {
+    IR_MOUSE_MOVE,
+    IR_MOUSE_CLICK,
+    IR_MOUSE_DOUBLE_CLICK,
+    IR_MOUSE_RIGHT_CLICK,
+    IR_MOUSE_SCROLL,
+};
+
+enum ir_monitor_state {
+    IR_MONITOR_OFF,
+    IR_MONITOR_WAITING,
+    IR_MONITOR_ACTIVE,
+    IR_MONITOR_HUMAN,
+    IR_MONITOR_FAILED,
+};
+
+int ir_input_permissions(void);
+int ir_input_idle(void);
+int ir_start_input_monitor(void);
+int ir_arm_input_monitor(uintptr_t handle);
+enum ir_monitor_state ir_get_monitor_state(void);
+enum ir_monitor_state ir_stop_input_monitor(int *focus_failed);
+int ir_emit_mouse(enum ir_mouse_action action, int x, int y, int scroll);
+int ir_emit_key(uint16_t key, uint64_t flags, const uint16_t *text, size_t length);
+void ir_note_activation(int pid);

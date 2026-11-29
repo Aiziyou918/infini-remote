@@ -39,15 +39,16 @@ type workerWaitResult struct {
 }
 
 type workerStatus struct {
-	Available    bool                     `json:"available"`
-	SessionEpoch string                   `json:"session_epoch"`
-	Reason       string                   `json:"reason"`
-	Backend      string                   `json:"backend"`
-	Version      string                   `json:"rwd_version"`
-	Hash         string                   `json:"rwd_hash"`
-	Managed      bool                     `json:"managed"`
-	CaptureOnly  bool                     `json:"capture_only,omitempty"`
-	CaptureState protocol.CapabilityState `json:"capture_state,omitempty"`
+	Available    bool                       `json:"available"`
+	SessionEpoch string                     `json:"session_epoch"`
+	Reason       string                     `json:"reason"`
+	Backend      string                     `json:"backend"`
+	Version      string                     `json:"rwd_version"`
+	Hash         string                     `json:"rwd_hash"`
+	Managed      bool                       `json:"managed"`
+	CaptureOnly  bool                       `json:"capture_only,omitempty"`
+	CaptureState protocol.CapabilityState   `json:"capture_state,omitempty"`
+	Input        *protocol.CapabilityStatus `json:"input,omitempty"`
 }
 
 var captureOnlyInput = protocol.CapabilityStatus{
@@ -89,20 +90,21 @@ func (m *Manager) ProbeCapabilities(ctx context.Context) (observe, input, isolat
 			State:  protocol.CapSessionUnavailable,
 			Reason: "no interactive gui-worker connected; see the GUI worker task check in doctor",
 		}
-		input := unavail
-		if nativeDarwinDesktop {
-			input = captureOnlyInput
-		}
-		return unavail, input, protocol.CapabilityStatus{
+		return unavail, unavail, protocol.CapabilityStatus{
 			State:  protocol.CapUnsupported,
 			Reason: "isolated virtual desktop input is not enabled",
 		}, ""
 	}
 	if !status.Available {
 		st := protocol.CapabilityStatus{State: protocol.CapSessionUnavailable, Reason: status.Reason}
-		if status.CaptureOnly {
+		if status.CaptureState != "" {
 			st.State = status.CaptureState
+		}
+		if status.CaptureOnly {
 			return st, captureOnlyInput, captureOnlyInput, status.SessionEpoch
+		}
+		if status.Input != nil {
+			return st, *status.Input, protocol.CapabilityStatus{State: protocol.CapUnsupported, Reason: "isolated input unsupported"}, status.SessionEpoch
 		}
 		return st, st, protocol.CapabilityStatus{State: protocol.CapUnsupported, Reason: "isolated input unsupported"}, status.SessionEpoch
 	}
@@ -118,7 +120,11 @@ func (m *Manager) ProbeCapabilities(ctx context.Context) (observe, input, isolat
 	if status.CaptureOnly {
 		return avail, captureOnlyInput, captureOnlyInput, status.SessionEpoch
 	}
-	return avail, avail, protocol.CapabilityStatus{
+	input = avail
+	if status.Input != nil {
+		input = *status.Input
+	}
+	return avail, input, protocol.CapabilityStatus{
 		State:  protocol.CapUnsupported,
 		Reason: "isolated virtual desktop input requires dedicated display session (future stage)",
 	}, status.SessionEpoch

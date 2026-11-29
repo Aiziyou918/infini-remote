@@ -41,9 +41,11 @@ Infini Remote 是给 AI 用的 SSH Remote。工作电脑上的 AI 在一个线�
 
 `rw doctor` 显示 Windows 计划任务指向的 `rwd`，后台 worker 日志写入状态目录的 `gui-worker.log`。
 
-macOS 14 或更新版本可通过原生 worker 截取主显示器或按标题匹配的可见窗口。使用 macOS SDK 和 `MACOSX_DEPLOYMENT_TARGET=14.0 CGO_ENABLED=1 go build -a -o bin/rwd ./cmd/rwd` 构建，在 SSH 使用的同一用户已登录桌面时运行 `bin/rwd gui-worker --install`。在系统设置的「隐私与安全性 → 屏幕与系统音频录制」给实际启动的 `rwd` 授权后，重新运行安装命令以重启 worker。使用自定义目录时，注册和连接都要指定同一个 `--state-dir`。
+macOS 14 或更新版本可使用原生 worker。用 macOS SDK 和 `MACOSX_DEPLOYMENT_TARGET=14.0 CGO_ENABLED=1 go build -a -o bin/rwd ./cmd/rwd` 构建，在 SSH 使用的同一用户已登录桌面时运行 `bin/rwd gui-worker --install`。在系统设置的「隐私与安全」中给实际启动的 `rwd` 授权。截图需要「录屏与系统录音」，读取控件需要「设备控制和数据访问」（部分版本显示为「无障碍」或「辅助功能」），远程操作还需要「输入监控」。授权后重新运行安装命令以重启 worker。使用自定义目录时，注册和连接都要指定同一个 `--state-dir`。用 `rw doctor <host>` 查看权限状态。
 
-调用 `rw gui observe <host> --window '<窗口标题>' --controls=false --out <local_path>` 获取窗口截图。省略 `--window` 会截取主显示器。macOS worker 会在桌面显示观察提示，可从提示上的「结束」按钮关闭本次观察。该版本支持截图，键鼠操作和控件枚举仍待实现。
+调用 `rw gui observe <host> --window '<窗口标题>' --out <local_path>` 获取窗口截图和可访问控件。省略 `--window` 会截取主显示器。macOS 和 Windows 使用相同的桌面提示文案、租约倒计时和「结束」按钮。操作前等待桌面空闲，租约期间检测到真人输入会终止操作并使旧快照失效。macOS 键盘快捷键可用 `Command+S` 等组合，坐标操作会重新核对目标窗口和附近像素。
+
+在 macOS 上频繁更新时，可将 `rwd` 打包为固定路径的 App，并用同一个代码签名身份和 App 标识符签名每个版本。首次给该 App 授权，以后更换前用 `codesign -d -r-` 比较签名要求。更新整个 App 并重新注册 worker，原来的命令入口可以链接到 App 内的 `rwd`。 [Apple 代码签名说明](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements/)
 
 首次 `rw gui observe <host>` 会显示桌面使用提示。可以用 `rw gui begin <host>` 显式开始，用 `rw gui end <host> --usage-id <id>` 结束。真人从桌面提示上结束使用后，需要重新执行 `begin` 才能继续观察。
 
