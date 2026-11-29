@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"runtime"
 	"sort"
 	"strings"
@@ -28,26 +27,7 @@ func CaptureWorkspaceEnv(ctx context.Context, rootPath string, cfg *protocol.Wor
 		cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 
-		var cmd *exec.Cmd
-		if runtime.GOOS == "windows" {
-			comspec := os.Getenv("COMSPEC")
-			if comspec == "" {
-				comspec = "cmd.exe"
-			}
-			// Execute setup script then emit sentinel + full environment via `set`.
-			script := fmt.Sprintf(`(%s) && echo %s && set`, cfg.SetupScript, envSentinel)
-			cmd = exec.CommandContext(cctx, comspec, "/d", "/s", "/c", script)
-		} else {
-			shell := cfg.Shell
-			if shell == "" {
-				shell = os.Getenv("SHELL")
-			}
-			if shell == "" {
-				shell = "/bin/sh"
-			}
-			script := fmt.Sprintf(`%s && printf '\n%s\n' && env -0`, cfg.SetupScript, envSentinel)
-			cmd = exec.CommandContext(cctx, shell, "-c", script)
-		}
+		cmd := newWorkspaceSetupCommand(cctx, cfg.Shell, cfg.SetupScript)
 		cmd.Dir = rootPath
 		cmd.Env = envMapToSlice(base)
 
@@ -58,7 +38,7 @@ func CaptureWorkspaceEnv(ctx context.Context, rootPath string, cfg *protocol.Wor
 			return nil, fmt.Errorf("workspace env setup script failed: %v (stderr: %s)", err, strings.TrimSpace(stderr.String()))
 		}
 
-		parsed, err := parseEnvOutput(stdout.Bytes(), runtime.GOOS == "windows")
+		parsed, err := parseEnvOutput(stdout.Bytes())
 		if err != nil {
 			return nil, err
 		}
@@ -73,7 +53,7 @@ func CaptureWorkspaceEnv(ctx context.Context, rootPath string, cfg *protocol.Wor
 	return base, nil
 }
 
-func parseEnvOutput(out []byte, isWindows bool) (map[string]string, error) {
+func parseEnvOutput(out []byte) (map[string]string, error) {
 	idx := bytes.Index(out, []byte(envSentinel))
 	if idx < 0 {
 		return nil, fmt.Errorf("env setup output missing sentinel")
@@ -82,7 +62,7 @@ func parseEnvOutput(out []byte, isWindows bool) (map[string]string, error) {
 	body = bytes.TrimLeft(body, "\r\n")
 
 	res := make(map[string]string)
-	if !isWindows && bytes.IndexByte(body, 0) >= 0 {
+	if bytes.IndexByte(body, 0) >= 0 {
 		for _, entry := range bytes.Split(body, []byte{0}) {
 			if len(entry) == 0 {
 				continue

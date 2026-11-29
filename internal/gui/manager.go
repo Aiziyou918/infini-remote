@@ -29,6 +29,12 @@ type cachedImage struct {
 	data   []byte
 	mime   string
 	sha256 string
+	stored time.Time
+}
+
+type workerWaitResult struct {
+	protocol.GUIWaitResult
+	RawImage []byte `json:"raw_image,omitempty"`
 }
 
 type workerStatus struct {
@@ -54,6 +60,10 @@ func NewManager(stateDir string, ipc platform.LocalIPC) *Manager {
 
 // ProbeCapabilities queries the live GUI worker (if running) and reports honest desktop capabilities.
 func (m *Manager) ProbeCapabilities(ctx context.Context) (observe, input, isolated protocol.CapabilityStatus, epoch string) {
+	if runtime.GOOS != "windows" {
+		status := protocol.CapabilityStatus{State: protocol.CapUnsupported, Reason: "desktop worker is only available on Windows"}
+		return status, status, status, ""
+	}
 	ep, err := platform.GUIWorkerEndpoint(m.stateDir)
 	if err != nil {
 		st := protocol.CapabilityStatus{State: protocol.CapSessionUnavailable, Reason: err.Error()}
@@ -113,18 +123,7 @@ func (m *Manager) Observe(ctx context.Context, params protocol.GUIObserveParams)
 	if err := m.callWorker(ctx, ep, "gui.observe", params, &out); err != nil {
 		return nil, wrapWorkerConnError("gui_observe", err)
 	}
-	if len(out.RawImage) > 0 && out.Result.ImageToken != "" {
-		m.mu.Lock()
-		if len(m.images) > 16 {
-			m.images = make(map[string]cachedImage)
-		}
-		m.images[out.Result.ImageToken] = cachedImage{
-			data:   out.RawImage,
-			mime:   out.Result.ImageMime,
-			sha256: out.Result.ImageSHA256,
-		}
-		m.mu.Unlock()
-	}
+	m.storeImage(&out.Result, out.RawImage)
 	return &out.Result, nil
 }
 
@@ -140,15 +139,7 @@ func (m *Manager) Act(ctx context.Context, params protocol.GUIActParams) (*proto
 	if err := m.callWorker(ctx, ep, "gui.act", params, &out); err != nil {
 		return nil, wrapWorkerConnError("gui_input", err)
 	}
-	if out.Result.ObservedAfter != nil && len(out.RawImage) > 0 && out.Result.ObservedAfter.ImageToken != "" {
-		m.mu.Lock()
-		m.images[out.Result.ObservedAfter.ImageToken] = cachedImage{
-			data:   out.RawImage,
-			mime:   out.Result.ObservedAfter.ImageMime,
-			sha256: out.Result.ObservedAfter.ImageSHA256,
-		}
-		m.mu.Unlock()
-	}
+	m.storeImage(out.Result.ObservedAfter, out.RawImage)
 	return &out.Result, nil
 }
 
@@ -157,11 +148,12 @@ func (m *Manager) Wait(ctx context.Context, params protocol.GUIWaitParams) (*pro
 	if err != nil {
 		return nil, protocol.CapabilityUnavailableError("gui_observe", protocol.CapabilityStatus{State: protocol.CapSessionUnavailable, Reason: err.Error()})
 	}
-	var out protocol.GUIWaitResult
+	var out workerWaitResult
 	if err := m.callWorker(ctx, ep, "gui.wait", params, &out); err != nil {
 		return nil, wrapWorkerConnError("gui_observe", err)
 	}
-	return &out, nil
+	m.storeImage(out.Snapshot, out.RawImage)
+	return &out.GUIWaitResult, nil
 }
 
 func (m *Manager) AcquireLease(ctx context.Context, params protocol.GUILeaseParams) (*protocol.GUILeaseStatus, error) {
@@ -214,6 +206,26 @@ func (m *Manager) DesktopUse(ctx context.Context, begin bool, params protocol.GU
 		return nil, wrapWorkerConnError("gui_observe", err)
 	}
 	return &out, nil
+}
+
+func (m *Manager) storeImage(snapshot *protocol.GUIObserveResult, data []byte) {
+	if snapshot == nil || snapshot.ImageToken == "" || len(data) == 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	const maxImages = 32
+	if len(m.images) >= maxImages {
+		var oldest string
+		var stored time.Time
+		for token, image := range m.images {
+			if oldest == "" || image.stored.Before(stored) {
+				oldest, stored = token, image.stored
+			}
+		}
+		delete(m.images, oldest)
+	}
+	m.images[snapshot.ImageToken] = cachedImage{data: data, mime: snapshot.ImageMime, sha256: snapshot.ImageSHA256, stored: time.Now()}
 }
 
 func (m *Manager) GetImage(token string) ([]byte, string, string, bool) {

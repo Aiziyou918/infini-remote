@@ -14,24 +14,41 @@ import (
 
 // UploadFile performs chunked, resumable, SHA-256 verified file upload over an independent yamux binary stream.
 func UploadFile(ctx context.Context, sess *ClientSession, workspace, remotePath, localPath, requestID string, resume, createParents bool) (*protocol.StreamAck, error) {
-	st, err := os.Stat(localPath)
-	if err != nil {
-		return nil, err
-	}
-	if st.IsDir() {
-		return nil, fmt.Errorf("local upload path is a directory: %s", localPath)
-	}
 	f, err := os.Open(localPath)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
+	return uploadFromFile(ctx, sess, workspace, remotePath, f, requestID, resume, createParents)
+}
+
+// UploadFileFromRoot opens localPath within a caller-authorized directory.
+func UploadFileFromRoot(ctx context.Context, sess *ClientSession, workspace, remotePath string, root *os.Root, localPath, requestID string, resume, createParents bool) (*protocol.StreamAck, error) {
+	f, err := root.Open(localPath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return uploadFromFile(ctx, sess, workspace, remotePath, f, requestID, resume, createParents)
+}
+
+func uploadFromFile(ctx context.Context, sess *ClientSession, workspace, remotePath string, f *os.File, requestID string, resume, createParents bool) (*protocol.StreamAck, error) {
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, fmt.Errorf("local upload path must be a regular file")
+	}
 
 	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
+	if _, err := io.Copy(h, transferReader{ctx, f}); err != nil {
 		return nil, err
 	}
 	fullHash := hex.EncodeToString(h.Sum(nil))
+	if resume && requestID == "" {
+		requestID = fullHash
+	}
 
 	var initRes protocol.TransferInitResult
 	err = sess.Call(ctx, "transfer.upload_init", protocol.TransferInitParams{
@@ -56,7 +73,7 @@ func UploadFile(ctx context.Context, sess *ClientSession, workspace, remotePath,
 	}
 	remaining := st.Size() - offset
 
-	stream, _, err := sess.OpenDataStream(protocol.StreamHeader{
+	stream, _, err := sess.OpenDataStreamContext(ctx, protocol.StreamHeader{
 		Type:   protocol.StreamUpload,
 		Token:  initRes.Token,
 		Offset: offset,
@@ -68,11 +85,8 @@ func UploadFile(ctx context.Context, sess *ClientSession, workspace, remotePath,
 	}
 	defer stream.Close()
 
-	if remaining > 0 {
-		buf := make([]byte, 32*1024)
-		if _, err := io.CopyBuffer(stream, io.LimitReader(f, remaining), buf); err != nil {
-			return nil, fmt.Errorf("stream upload bytes: %w", err)
-		}
+	if _, err := io.CopyN(stream, f, remaining); err != nil {
+		return nil, fmt.Errorf("stream upload bytes: %w", err)
 	}
 
 	finalAck, err := ReadStreamAck(stream.BR)
@@ -91,6 +105,16 @@ func UploadFile(ctx context.Context, sess *ClientSession, workspace, remotePath,
 // DownloadFile downloads a remote workspace file (or artifact by token) into a temporary file,
 // verifies its SHA-256 hash against server metadata, and only publishes localPath on verified match.
 func DownloadFile(ctx context.Context, sess *ClientSession, workspace, remotePath, localPath string, resume bool) (*protocol.TransferInitResult, error) {
+	root, err := openDownloadDir(localPath)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return DownloadFileToRoot(ctx, sess, workspace, remotePath, root, filepath.Base(localPath), resume)
+}
+
+// DownloadFileToRoot publishes a verified download within a caller-authorized directory.
+func DownloadFileToRoot(ctx context.Context, sess *ClientSession, workspace, remotePath string, root *os.Root, localPath string, resume bool) (*protocol.TransferInitResult, error) {
 	var initRes protocol.TransferInitResult
 	if err := sess.Call(ctx, "transfer.download_init", protocol.TransferInitParams{
 		Workspace: workspace,
@@ -98,7 +122,7 @@ func DownloadFile(ctx context.Context, sess *ClientSession, workspace, remotePat
 	}, &initRes); err != nil {
 		return nil, err
 	}
-	if err := downloadByToken(sess, initRes.Token, initRes.Size, initRes.SHA256, localPath, resume); err != nil {
+	if err := downloadByToken(ctx, sess, initRes.Token, initRes.Size, initRes.SHA256, root, localPath, resume); err != nil {
 		return nil, err
 	}
 	return &initRes, nil
@@ -106,33 +130,54 @@ func DownloadFile(ctx context.Context, sess *ClientSession, workspace, remotePat
 
 // DownloadArtifact downloads a registered artifact by artifact_id with strict SHA-256 verification before publishing localPath.
 func DownloadArtifact(ctx context.Context, sess *ClientSession, artifactID, localPath string, resume bool) (*protocol.TransferInitResult, error) {
+	root, err := openDownloadDir(localPath)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return DownloadArtifactToRoot(ctx, sess, artifactID, root, filepath.Base(localPath), resume)
+}
+
+// DownloadArtifactToRoot publishes a verified download within a caller-authorized directory.
+func DownloadArtifactToRoot(ctx context.Context, sess *ClientSession, artifactID string, root *os.Root, localPath string, resume bool) (*protocol.TransferInitResult, error) {
 	var initRes protocol.TransferInitResult
 	if err := sess.Call(ctx, "artifact.download_init", protocol.ArtifactDownloadParams{
 		ArtifactID: artifactID,
 	}, &initRes); err != nil {
 		return nil, err
 	}
-	if err := downloadByToken(sess, initRes.Token, initRes.Size, initRes.SHA256, localPath, resume); err != nil {
+	if err := downloadByToken(ctx, sess, initRes.Token, initRes.Size, initRes.SHA256, root, localPath, resume); err != nil {
 		return nil, err
 	}
 	return &initRes, nil
 }
 
-func downloadByToken(sess *ClientSession, token string, expectedSize int64, expectedHash, localPath string, resume bool) error {
-	if err := os.MkdirAll(filepath.Dir(localPath), 0755); err != nil {
+func openDownloadDir(localPath string) (*os.Root, error) {
+	dir := filepath.Dir(localPath)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return nil, err
+	}
+	return os.OpenRoot(dir)
+}
+
+func downloadByToken(ctx context.Context, sess *ClientSession, token string, expectedSize int64, expectedHash string, root *os.Root, localPath string, resume bool) error {
+	if err := root.MkdirAll(filepath.Dir(localPath), 0755); err != nil {
 		return err
 	}
 	partPath := localPath + ".rwd-part"
 	var offset int64
-	if resume {
-		if st, err := os.Stat(partPath); err == nil && st.Size() < expectedSize {
+	if st, err := root.Lstat(partPath); err == nil {
+		if !st.Mode().IsRegular() {
+			return fmt.Errorf("local partial download must be a regular file")
+		}
+		if resume && st.Size() <= expectedSize {
 			offset = st.Size()
 		}
-	} else {
-		_ = os.Remove(partPath)
+	} else if !os.IsNotExist(err) {
+		return err
 	}
 
-	stream, ack, err := sess.OpenDataStream(protocol.StreamHeader{
+	stream, ack, err := sess.OpenDataStreamContext(ctx, protocol.StreamHeader{
 		Type:   protocol.StreamDownload,
 		Token:  token,
 		Offset: offset,
@@ -142,37 +187,33 @@ func downloadByToken(sess *ClientSession, token string, expectedSize int64, expe
 	}
 	defer stream.Close()
 
-	flags := os.O_CREATE | os.O_WRONLY
+	flags := os.O_CREATE | os.O_RDWR
 	if offset == 0 {
 		flags |= os.O_TRUNC
 	}
-	f, err := os.OpenFile(partPath, flags, 0644)
+	f, err := root.OpenFile(partPath, flags, 0600)
 	if err != nil {
 		return err
 	}
-	if offset > 0 {
-		if _, err := f.Seek(offset, io.SeekStart); err != nil {
-			_ = f.Close()
-			return err
-		}
-	}
-
-	buf := make([]byte, 32*1024)
-	_, copyErr := io.CopyBuffer(f, stream, buf)
-	_ = f.Sync()
-	_ = f.Close()
-	if copyErr != nil {
-		return fmt.Errorf("download stream error: %w", copyErr)
-	}
-
-	// Verify full file SHA-256 BEFORE publishing localPath!
-	verifyFile, err := os.Open(partPath)
-	if err != nil {
+	defer f.Close()
+	if _, err := f.Seek(offset, io.SeekStart); err != nil {
 		return err
 	}
+	if _, err := io.Copy(f, stream); err != nil {
+		return fmt.Errorf("download stream error: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+
 	h := sha256.New()
-	n, err := io.Copy(h, verifyFile)
-	_ = verifyFile.Close()
+	n, err := io.Copy(h, transferReader{ctx, f})
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
 	if err != nil {
 		return err
 	}
@@ -182,7 +223,7 @@ func downloadByToken(sess *ClientSession, token string, expectedSize int64, expe
 		wantHash = ack.SHA256
 	}
 	if wantHash != "" && actualHash != wantHash {
-		_ = os.Remove(partPath)
+		_ = root.Remove(partPath)
 		return protocol.NewError(
 			protocol.ErrConflict,
 			true,
@@ -192,8 +233,8 @@ func downloadByToken(sess *ClientSession, token string, expectedSize int64, expe
 			map[string]any{"actual_hash": actualHash, "expected_hash": wantHash},
 		)
 	}
-	if expectedSize > 0 && n != expectedSize {
-		_ = os.Remove(partPath)
+	if n != expectedSize {
+		_ = root.Remove(partPath)
 		return protocol.NewError(
 			protocol.ErrConflict,
 			true,
@@ -205,13 +246,28 @@ func downloadByToken(sess *ClientSession, token string, expectedSize int64, expe
 	}
 
 	// Publish verified file atomically.
-	_ = os.Remove(localPath)
-	return os.Rename(partPath, localPath)
+	return root.Rename(partPath, localPath)
+}
+
+type transferReader struct {
+	ctx context.Context
+	io.Reader
+}
+
+func (r transferReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.Reader.Read(p)
 }
 
 // DownloadGUIImage fetches a captured screenshot over an independent yamux gui_image stream and verifies its SHA-256.
 func DownloadGUIImage(sess *ClientSession, imageToken string) ([]byte, string, error) {
-	stream, ack, err := sess.OpenDataStream(protocol.StreamHeader{
+	return DownloadGUIImageContext(context.Background(), sess, imageToken)
+}
+
+func DownloadGUIImageContext(ctx context.Context, sess *ClientSession, imageToken string) ([]byte, string, error) {
+	stream, ack, err := sess.OpenDataStreamContext(ctx, protocol.StreamHeader{
 		Type:  protocol.StreamGUIImage,
 		Token: imageToken,
 	})

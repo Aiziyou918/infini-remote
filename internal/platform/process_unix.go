@@ -112,7 +112,7 @@ func SpawnDetached(exe string, args []string, env []string, dir string, logFile 
 	var outF *os.File
 	if logFile != "" {
 		_ = os.MkdirAll(dir, 0700)
-		f, ferr := os.OpenFile(logFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+		f, ferr := OpenDiagnosticLog(logFile)
 		if ferr == nil {
 			outF = f
 			defer outF.Close()
@@ -129,7 +129,7 @@ func SpawnDetached(exe string, args []string, env []string, dir string, logFile 
 		return 0, false, err
 	}
 	pid := cmd.Process.Pid
-	_ = cmd.Process.Release()
+	go func() { _ = cmd.Wait() }()
 	return pid, true, nil
 }
 

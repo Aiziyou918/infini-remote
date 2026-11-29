@@ -139,7 +139,7 @@ func SpawnDetached(exe string, args []string, env []string, dir string, logFile 
 			CreationFlags: flags,
 		}
 		if logFile != "" {
-			if f, err := os.OpenFile(logFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600); err == nil {
+			if f, err := OpenDiagnosticLog(logFile); err == nil {
 				defer f.Close()
 				cmd.Stdout = f
 				cmd.Stderr = f

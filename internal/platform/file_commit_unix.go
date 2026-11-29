@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -77,11 +76,11 @@ func (c *unixFileCommitter) Commit(req CommitRequest) (*CommitResult, error) {
 		if req.Mode == 0 {
 			existingMode = lst.Mode().Perm()
 		}
-		curBytes, err := readAllRoot(root, rel)
+		curHash, err := hashCommitTarget(root, rel)
 		if err != nil {
 			return nil, mapOSError(err, protocol.SideEffectNone, "read existing file")
 		}
-		existingHash = SHA256Hex(curBytes)
+		existingHash = curHash
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, mapOSError(err, protocol.SideEffectNone, "stat target file")
 	}
@@ -124,8 +123,13 @@ func (c *unixFileCommitter) Commit(req CommitRequest) (*CommitResult, error) {
 		}
 	}()
 
-	if _, err := tmpFile.Write(req.Data); err != nil {
+	newHash, size, err := writeCommitContent(tmpFile, req)
+	if err != nil {
 		_ = tmpFile.Close()
+		var rpcErr *protocol.RPCError
+		if errors.As(err, &rpcErr) {
+			return nil, rpcErr
+		}
 		return nil, mapOSError(err, protocol.SideEffectNone, "write temp file")
 	}
 	if err := tmpFile.Sync(); err != nil {
@@ -142,12 +146,12 @@ func (c *unixFileCommitter) Commit(req CommitRequest) (*CommitResult, error) {
 
 	// Re-verify expected_hash right before swap to narrow external-writer race window.
 	if req.ExpectedHash != "" || req.ExpectAbsent {
-		curBytes, err := readAllRoot(root, rel)
+		curHash, err := hashCommitTarget(root, rel)
 		if req.ExpectAbsent {
 			if err == nil {
 				return nil, protocol.ConflictError("file appeared concurrently before commit", map[string]any{
 					"exists":       true,
-					"current_hash": SHA256Hex(curBytes),
+					"current_hash": curHash,
 					"path":         rel,
 				})
 			} else if !errors.Is(err, os.ErrNotExist) {
@@ -164,12 +168,11 @@ func (c *unixFileCommitter) Commit(req CommitRequest) (*CommitResult, error) {
 				}
 				return nil, mapOSError(err, protocol.SideEffectNone, "recheck target")
 			}
-			recheckHash := SHA256Hex(curBytes)
-			if recheckHash != req.ExpectedHash {
+			if curHash != req.ExpectedHash {
 				return nil, protocol.ConflictError("file modified concurrently before commit", map[string]any{
 					"exists":        true,
 					"expected_hash": req.ExpectedHash,
-					"current_hash":  recheckHash,
+					"current_hash":  curHash,
 					"path":          rel,
 				})
 			}
@@ -180,25 +183,14 @@ func (c *unixFileCommitter) Commit(req CommitRequest) (*CommitResult, error) {
 		// Atomic create-if-absent using hard link + remove tmp so an external creator is never overwritten.
 		if err := root.Link(tmpRel, rel); err != nil {
 			if errors.Is(err, os.ErrExist) {
-				curHash := ""
-				if cur, rerr := readAllRoot(root, rel); rerr == nil {
-					curHash = SHA256Hex(cur)
-				}
+				curHash, _ := hashCommitTarget(root, rel)
 				return nil, protocol.ConflictError("file created concurrently", map[string]any{
 					"exists":       true,
 					"current_hash": curHash,
 					"path":         rel,
 				})
 			}
-			// Fallback to Rename only if filesystem doesn't support hard links (e.g., some FUSE/FAT mounts)
-			// after verifying still absent.
-			if _, serr := root.Lstat(rel); serr == nil {
-				return nil, protocol.ConflictError("file created concurrently", map[string]any{"exists": true, "path": rel})
-			}
-			if rerr := root.Rename(tmpRel, rel); rerr != nil {
-				return nil, mapOSError(rerr, protocol.SideEffectNone, "rename temp file")
-			}
-			cleanupTmp = false
+			return nil, mapOSError(err, protocol.SideEffectNone, "link temp file")
 		} else {
 			_ = root.Remove(tmpRel)
 			cleanupTmp = false
@@ -218,8 +210,8 @@ func (c *unixFileCommitter) Commit(req CommitRequest) (*CommitResult, error) {
 
 	return &CommitResult{
 		OldSHA256: existingHash,
-		NewSHA256: SHA256Hex(req.Data),
-		Size:      int64(len(req.Data)),
+		NewSHA256: newHash,
+		Size:      size,
 		Created:   !exists,
 	}, nil
 }
@@ -254,15 +246,6 @@ func mkdirAllRoot(root *os.Root, relDir string) error {
 		}
 	}
 	return nil
-}
-
-func readAllRoot(root *os.Root, rel string) ([]byte, error) {
-	f, err := root.Open(rel)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	return io.ReadAll(f)
 }
 
 func tempRelPath(parentRel, base string) string {

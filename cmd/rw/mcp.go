@@ -9,7 +9,11 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
+	"net"
+	"net/netip"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +28,7 @@ import (
 type MCPServer struct {
 	cfg           globalConfig
 	directHostMap map[string][]string
+	localRoots    map[string]*os.Root
 
 	mu       sync.Mutex
 	sessions map[string]*transport.ClientSession
@@ -53,6 +58,9 @@ func (m *MCPServer) Close() {
 	for id, pf := range m.forwards {
 		_ = pf.Close()
 		delete(m.forwards, id)
+	}
+	for _, root := range m.localRoots {
+		_ = root.Close()
 	}
 	for host, s := range m.sessions {
 		_ = s.Close()
@@ -157,7 +165,12 @@ func (m *MCPServer) maintainHost(ctx context.Context, host, action string) mcpCa
 func cmdMCPServe(cfg globalConfig, args []string) error {
 	fs := flag.NewFlagSet("mcp-serve", flag.ContinueOnError)
 	directHostsJSON := fs.String("direct-hosts-json", os.Getenv("RW_DIRECT_HOSTS_JSON"), "optional JSON map of host->argv for local testing")
-	if err := parseFlags(fs, args); err != nil {
+	var localRoots []string
+	fs.Func("local-transfer-root", "allow local transfers under this directory (repeatable)", func(value string) error {
+		localRoots = append(localRoots, value)
+		return nil
+	})
+	if err := parseFlagsNoExtraArgs(fs, args); err != nil {
 		return err
 	}
 	directMap := make(map[string][]string)
@@ -168,6 +181,21 @@ func cmdMCPServe(cfg globalConfig, args []string) error {
 	}
 	srv := NewMCPServer(cfg, directMap)
 	defer srv.Close()
+	srv.localRoots = make(map[string]*os.Root)
+	for _, name := range localRoots {
+		abs, err := filepath.Abs(name)
+		if err != nil {
+			return err
+		}
+		if _, ok := srv.localRoots[abs]; ok {
+			continue
+		}
+		root, err := os.OpenRoot(abs)
+		if err != nil {
+			return fmt.Errorf("open local transfer root: %w", err)
+		}
+		srv.localRoots[abs] = root
+	}
 	return srv.ServeStdio(context.Background(), os.Stdin, os.Stdout)
 }
 
@@ -208,6 +236,8 @@ func (m *MCPServer) ServeStdio(ctx context.Context, in io.Reader, out io.Writer)
 	enc := json.NewEncoder(out)
 	var wmu sync.Mutex
 	var active sync.WaitGroup
+	var activeMu sync.Mutex
+	cancellations := make(map[string]context.CancelFunc)
 	defer active.Wait()
 	slots := make(chan struct{}, 16)
 
@@ -220,18 +250,51 @@ func (m *MCPServer) ServeStdio(ctx context.Context, in io.Reader, out io.Writer)
 		if err := json.Unmarshal([]byte(line), &req); err != nil {
 			continue
 		}
-		// Notifications have no ID and require no response.
+		if req.Method == "notifications/cancelled" {
+			var params struct {
+				RequestID json.RawMessage `json:"requestId"`
+			}
+			if json.Unmarshal(req.Params, &params) == nil {
+				activeMu.Lock()
+				cancel := cancellations[string(params.RequestID)]
+				activeMu.Unlock()
+				if cancel != nil {
+					cancel()
+				}
+			}
+			continue
+		}
 		if len(req.ID) == 0 || string(req.ID) == "null" {
 			continue
 		}
-		select {
-		case slots <- struct{}{}:
-		case <-ctx.Done():
+		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		select {
+		case slots <- struct{}{}:
+		default:
+			wmu.Lock()
+			_ = enc.Encode(mcpResponse{
+				JSONRPC: "2.0", ID: req.ID,
+				Error: &mcpRPCError{Code: -32000, Message: "too many concurrent MCP requests"},
+			})
+			wmu.Unlock()
+			continue
+		}
+		requestCtx, cancel := context.WithCancel(ctx)
+		id := string(req.ID)
+		activeMu.Lock()
+		cancellations[id] = cancel
+		activeMu.Unlock()
 		active.Go(func() {
-			defer func() { <-slots }()
-			resp := m.handleMCPRequest(ctx, req)
+			defer func() {
+				activeMu.Lock()
+				delete(cancellations, id)
+				activeMu.Unlock()
+				cancel()
+				<-slots
+			}()
+			resp := m.handleMCPRequest(requestCtx, req)
 			wmu.Lock()
 			_ = enc.Encode(resp)
 			wmu.Unlock()
@@ -265,7 +328,7 @@ func (m *MCPServer) handleMCPRequest(ctx context.Context, req mcpRequest) mcpRes
 	case "ping":
 		return mcpResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}}
 	case "tools/list":
-		return mcpResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"tools": mcpToolDefinitions()}}
+		return mcpResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"tools": mcpTools}}
 	case "tools/call":
 		var p struct {
 			Name      string          `json:"name"`
@@ -288,14 +351,31 @@ func (m *MCPServer) handleMCPRequest(ctx context.Context, req mcpRequest) mcpRes
 func (m *MCPServer) callTool(ctx context.Context, name string, rawArgs json.RawMessage) mcpCallResult {
 	var args map[string]any
 	if len(rawArgs) > 0 {
-		_ = json.Unmarshal(rawArgs, &args)
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return mcpErr(invalidParamsError(err.Error(), ""))
+		}
 	}
 	if args == nil {
 		args = map[string]any{}
 	}
 
-	cctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-	defer cancel()
+	if err := validateMCPArgumentTypes(name, args); err != nil {
+		return mcpErr(err)
+	}
+	cctx := ctx
+	if name != "remote_transfer" {
+		wait, _ := args["wait_timeout_ms"].(float64)
+		budget := 2 * time.Minute
+		if wait >= float64((1<<63-1-int64(budget))/int64(time.Millisecond)) {
+			return mcpErr(invalidParamsError("wait_timeout_ms is too large", ""))
+		}
+		if wait > 0 {
+			budget += time.Duration(wait) * time.Millisecond
+		}
+		var cancel context.CancelFunc
+		cctx, cancel = context.WithTimeout(ctx, budget)
+		defer cancel()
+	}
 
 	switch name {
 	case "remote_hosts":
@@ -400,7 +480,9 @@ func (m *MCPServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 			return mcpErr(err)
 		}
 		var p protocol.FSWriteParams
-		_ = json.Unmarshal(rawArgs, &p)
+		if err := json.Unmarshal(rawArgs, &p); err != nil {
+			return mcpErr(invalidParamsError(err.Error(), ""))
+		}
 		if p.RequestID == "" {
 			p.RequestID = "req-" + uuid.NewString()
 		}
@@ -416,7 +498,9 @@ func (m *MCPServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 			return mcpErr(err)
 		}
 		var p protocol.FSSearchParams
-		_ = json.Unmarshal(rawArgs, &p)
+		if err := json.Unmarshal(rawArgs, &p); err != nil {
+			return mcpErr(invalidParamsError(err.Error(), ""))
+		}
 		var out protocol.FSSearchResult
 		if err := sess.Call(cctx, "fs.search", p, &out); err != nil {
 			return mcpErr(err)
@@ -429,7 +513,9 @@ func (m *MCPServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 			return mcpErr(err)
 		}
 		var p protocol.FSGlobParams
-		_ = json.Unmarshal(rawArgs, &p)
+		if err := json.Unmarshal(rawArgs, &p); err != nil {
+			return mcpErr(invalidParamsError(err.Error(), ""))
+		}
 		var out protocol.FSGlobResult
 		if err := sess.Call(cctx, "fs.glob", p, &out); err != nil {
 			return mcpErr(err)
@@ -441,8 +527,10 @@ func (m *MCPServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 		if err != nil {
 			return mcpErr(err)
 		}
-		var p protocol.JobStartParams
-		_ = json.Unmarshal(rawArgs, &p)
+		p := protocol.JobStartParams{WaitTimeoutMs: 15000}
+		if err := json.Unmarshal(rawArgs, &p); err != nil {
+			return mcpErr(invalidParamsError(err.Error(), ""))
+		}
 		if p.RequestID == "" {
 			p.RequestID = "req-" + uuid.NewString()
 		}
@@ -467,7 +555,9 @@ func (m *MCPServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 			return mcpJSONOK(out)
 		case "list":
 			var p protocol.JobListParams
-			_ = json.Unmarshal(rawArgs, &p)
+			if err := json.Unmarshal(rawArgs, &p); err != nil {
+				return mcpErr(invalidParamsError(err.Error(), ""))
+			}
 			var out protocol.JobListResult
 			if err := sess.Call(cctx, "job.list", p, &out); err != nil {
 				return mcpErr(err)
@@ -475,7 +565,9 @@ func (m *MCPServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 			return mcpJSONOK(out)
 		case "wait":
 			var p protocol.JobWaitParams
-			_ = json.Unmarshal(rawArgs, &p)
+			if err := json.Unmarshal(rawArgs, &p); err != nil {
+				return mcpErr(invalidParamsError(err.Error(), ""))
+			}
 			var out protocol.JobStartResult
 			if err := sess.Call(cctx, "job.wait", p, &out); err != nil {
 				return mcpErr(err)
@@ -483,7 +575,9 @@ func (m *MCPServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 			return mcpJSONOK(out)
 		case "logs":
 			var p protocol.JobLogsParams
-			_ = json.Unmarshal(rawArgs, &p)
+			if err := json.Unmarshal(rawArgs, &p); err != nil {
+				return mcpErr(invalidParamsError(err.Error(), ""))
+			}
 			var out protocol.JobLogsResult
 			if err := sess.Call(cctx, "job.logs", p, &out); err != nil {
 				return mcpErr(err)
@@ -497,7 +591,9 @@ func (m *MCPServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 			return mcpJSONOK(out)
 		case "input":
 			var p protocol.JobInputParams
-			_ = json.Unmarshal(rawArgs, &p)
+			if err := json.Unmarshal(rawArgs, &p); err != nil {
+				return mcpErr(invalidParamsError(err.Error(), ""))
+			}
 			var out map[string]any
 			if err := sess.Call(cctx, "job.input", p, &out); err != nil {
 				return mcpErr(err)
@@ -508,20 +604,29 @@ func (m *MCPServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 		}
 
 	case "remote_transfer":
+		action := strArg(args, "action")
+		var root *os.Root
+		var localPath string
+		if action == "upload" || action == "download" || action == "artifact_download" {
+			var err error
+			root, localPath, err = m.localTransferPath(strArg(args, "local_path"))
+			if err != nil {
+				return mcpErr(err)
+			}
+		}
 		sess, err := m.getSession(cctx, strArg(args, "host"))
 		if err != nil {
 			return mcpErr(err)
 		}
-		action := strArg(args, "action")
 		switch action {
 		case "upload":
-			ack, err := transport.UploadFile(cctx, sess, strArg(args, "workspace"), strArg(args, "remote_path"), strArg(args, "local_path"), strArg(args, "request_id"), boolArg(args, "resume"), true)
+			ack, err := transport.UploadFileFromRoot(cctx, sess, strArg(args, "workspace"), strArg(args, "remote_path"), root, localPath, strArg(args, "request_id"), boolArg(args, "resume"), true)
 			if err != nil {
 				return mcpErr(err)
 			}
 			return mcpJSONOK(ack)
 		case "download":
-			res, err := transport.DownloadFile(cctx, sess, strArg(args, "workspace"), strArg(args, "remote_path"), strArg(args, "local_path"), boolArg(args, "resume"))
+			res, err := transport.DownloadFileToRoot(cctx, sess, strArg(args, "workspace"), strArg(args, "remote_path"), root, localPath, boolArg(args, "resume"))
 			if err != nil {
 				return mcpErr(err)
 			}
@@ -534,8 +639,16 @@ func (m *MCPServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 				return mcpErr(err)
 			}
 			return mcpJSONOK(out)
+		case "artifact_list":
+			var out protocol.ArtifactListResult
+			if err := sess.Call(cctx, "artifact.list", protocol.ArtifactListParams{
+				Workspace: strArg(args, "workspace"), JobID: strArg(args, "job_id"),
+			}, &out); err != nil {
+				return mcpErr(err)
+			}
+			return mcpJSONOK(out)
 		case "artifact_download":
-			res, err := transport.DownloadArtifact(cctx, sess, strArg(args, "artifact_id"), strArg(args, "local_path"), true)
+			res, err := transport.DownloadArtifactToRoot(cctx, sess, strArg(args, "artifact_id"), root, localPath, true)
 			if err != nil {
 				return mcpErr(err)
 			}
@@ -549,15 +662,22 @@ func (m *MCPServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 		switch action {
 		case "open":
 			host := strArg(args, "host")
-			sess, err := m.getSession(cctx, host)
-			if err != nil {
-				return mcpErr(err)
-			}
 			listenAddr := strArg(args, "listen_addr")
 			if listenAddr == "" {
 				listenAddr = "127.0.0.1:0"
 			}
-			remoteAddr := strArg(args, "remote_addr")
+			listenAddr, err := mcpLoopbackEndpoint(listenAddr, "listen_addr")
+			if err != nil {
+				return mcpErr(err)
+			}
+			remoteAddr, err := mcpLoopbackEndpoint(strArg(args, "remote_addr"), "remote_addr")
+			if err != nil {
+				return mcpErr(err)
+			}
+			sess, err := m.getSession(cctx, host)
+			if err != nil {
+				return mcpErr(err)
+			}
 			pf, err := transport.StartPortForward(context.Background(), sess, listenAddr, remoteAddr)
 			if err != nil {
 				return mcpErr(err)
@@ -566,6 +686,12 @@ func (m *MCPServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 			m.mu.Lock()
 			m.forwards[id] = pf
 			m.mu.Unlock()
+			go func() {
+				<-pf.Done()
+				m.mu.Lock()
+				delete(m.forwards, id)
+				m.mu.Unlock()
+			}()
 			return mcpJSONOK(map[string]any{"forward_id": id, "host": host, "listen_addr": pf.ListenAddr, "remote_addr": pf.RemoteAddr})
 		case "close":
 			id := strArg(args, "forward_id")
@@ -597,23 +723,14 @@ func (m *MCPServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 			return mcpErr(err)
 		}
 		var p protocol.GUIObserveParams
-		_ = json.Unmarshal(rawArgs, &p)
+		if err := json.Unmarshal(rawArgs, &p); err != nil {
+			return mcpErr(invalidParamsError(err.Error(), ""))
+		}
 		var out protocol.GUIObserveResult
 		if err := sess.Call(cctx, "gui.observe", p, &out); err != nil {
 			return mcpErr(err)
 		}
-		metaBytes, _ := json.Marshal(out)
-		contents := []mcpContent{{Type: "text", Text: string(metaBytes)}}
-		if out.ImageToken != "" {
-			if imgData, _, derr := transport.DownloadGUIImage(sess, out.ImageToken); derr == nil && len(imgData) > 0 {
-				contents = append(contents, mcpContent{
-					Type:     "image",
-					MimeType: out.ImageMime,
-					Data:     base64.StdEncoding.EncodeToString(imgData),
-				})
-			}
-		}
-		return mcpCallResult{Content: contents}
+		return mcpImageResult(cctx, sess, out, &out)
 
 	case "remote_gui_act":
 		sess, err := m.getSession(cctx, strArg(args, "host"))
@@ -631,18 +748,7 @@ func (m *MCPServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 		if err := sess.Call(cctx, "gui.act", p, &out); err != nil {
 			return mcpErr(err)
 		}
-		metaBytes, _ := json.Marshal(out)
-		contents := []mcpContent{{Type: "text", Text: string(metaBytes)}}
-		if out.ObservedAfter != nil && out.ObservedAfter.ImageToken != "" {
-			if imgData, _, derr := transport.DownloadGUIImage(sess, out.ObservedAfter.ImageToken); derr == nil && len(imgData) > 0 {
-				contents = append(contents, mcpContent{
-					Type:     "image",
-					MimeType: out.ObservedAfter.ImageMime,
-					Data:     base64.StdEncoding.EncodeToString(imgData),
-				})
-			}
-		}
-		return mcpCallResult{Content: contents}
+		return mcpImageResult(cctx, sess, out, out.ObservedAfter)
 
 	case "remote_gui_lease":
 		action := strArg(args, "action")
@@ -673,16 +779,69 @@ func (m *MCPServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 			return mcpErr(err)
 		}
 		var p protocol.GUIWaitParams
-		_ = json.Unmarshal(rawArgs, &p)
+		if err := json.Unmarshal(rawArgs, &p); err != nil {
+			return mcpErr(invalidParamsError(err.Error(), ""))
+		}
 		var out protocol.GUIWaitResult
 		if err := sess.Call(cctx, "gui.wait", p, &out); err != nil {
 			return mcpErr(err)
 		}
-		return mcpJSONOK(out)
+		return mcpImageResult(cctx, sess, out, out.Snapshot)
 
 	default:
 		return mcpErr(fmt.Errorf("unknown tool: %s", name))
 	}
+}
+
+func mcpLoopbackEndpoint(endpoint, field string) (string, error) {
+	host, port, err := net.SplitHostPort(endpoint)
+	if err == nil {
+		if strings.EqualFold(host, "localhost") {
+			return net.JoinHostPort("127.0.0.1", port), nil
+		}
+		if addr, err := netip.ParseAddr(host); err == nil && addr.Unmap().IsLoopback() {
+			return endpoint, nil
+		}
+	}
+	return "", invalidParamsError(field+" must be a loopback host and port", "")
+}
+
+func (m *MCPServer) localTransferPath(name string) (*os.Root, string, error) {
+	if name == "" {
+		return nil, "", invalidParamsError("local_path is required", "")
+	}
+	abs, err := filepath.Abs(name)
+	if err != nil {
+		return nil, "", invalidParamsError(err.Error(), "")
+	}
+	for dir, root := range m.localRoots {
+		rel, err := filepath.Rel(dir, abs)
+		if err == nil && rel != "." && filepath.IsLocal(rel) {
+			return root, rel, nil
+		}
+	}
+	return nil, "", protocol.NewError(protocol.ErrOutsideWorkspace, false, protocol.SideEffectNone,
+		"local_path is outside configured MCP transfer directories", "Configure --local-transfer-root when launching rw mcp-serve.", nil)
+}
+
+func mcpImageResult(ctx context.Context, sess *transport.ClientSession, result any, snapshot *protocol.GUIObserveResult) mcpCallResult {
+	response := mcpJSONOK(result)
+	if snapshot == nil || snapshot.ImageToken == "" {
+		return response
+	}
+	data, _, err := transport.DownloadGUIImageContext(ctx, sess, snapshot.ImageToken)
+	if err != nil || len(data) == 0 {
+		message := "Screenshot could not be retrieved. Observe again for a new screenshot."
+		if err != nil {
+			message += " " + err.Error()
+		}
+		response.Content = append(response.Content, mcpContent{Type: "text", Text: message})
+		return response
+	}
+	response.Content = append(response.Content, mcpContent{
+		Type: "image", MimeType: snapshot.ImageMime, Data: base64.StdEncoding.EncodeToString(data),
+	})
+	return response
 }
 
 func mcpJSONOK(v any) mcpCallResult {
@@ -712,6 +871,42 @@ func boolArg(m map[string]any, key string) bool {
 	return v
 }
 
+var mcpTools = mcpToolDefinitions()
+
+func validateMCPArgumentTypes(name string, args map[string]any) error {
+	for _, tool := range mcpTools {
+		if tool["name"] != name {
+			continue
+		}
+		props := tool["inputSchema"].(map[string]any)["properties"].(map[string]any)
+		for key, value := range args {
+			spec, ok := props[key].(map[string]any)
+			if !ok {
+				continue
+			}
+			var valid bool
+			switch spec["type"] {
+			case "string":
+				_, valid = value.(string)
+			case "boolean":
+				_, valid = value.(bool)
+			case "integer":
+				number, ok := value.(float64)
+				valid = ok && math.Trunc(number) == number
+			case "object":
+				_, valid = value.(map[string]any)
+			case "array":
+				_, valid = value.([]any)
+			}
+			if !valid {
+				return invalidParamsError(fmt.Sprintf("%s must be of type %s", key, spec["type"]), "")
+			}
+		}
+		break
+	}
+	return nil
+}
+
 func mcpToolDefinitions() []map[string]any {
 	obj := func(props map[string]any, req ...string) map[string]any {
 		s := map[string]any{"type": "object", "properties": props}
@@ -723,6 +918,7 @@ func mcpToolDefinitions() []map[string]any {
 	str := map[string]any{"type": "string"}
 	num := map[string]any{"type": "integer"}
 	bl := map[string]any{"type": "boolean"}
+	strings := map[string]any{"type": "array", "items": str}
 
 	return []map[string]any{
 		{"name": "remote_hosts", "description": "List SSH hosts by default. With a host, doctor inspects the running runtime and its version, and shutdown explicitly stops it so the next call can start the selected version.", "inputSchema": obj(map[string]any{
@@ -742,20 +938,20 @@ func mcpToolDefinitions() []map[string]any {
 			"host": str, "workspace": str, "path": str, "content": str, "expected_hash": str, "expect_absent": bl, "create_parents": bl, "request_id": str,
 		}, "host", "workspace", "path", "content")},
 		{"name": "remote_search", "description": "Search workspace files using ripgrep or builtin scanner with ignore rules and byte-capped UTF-8 lines.", "inputSchema": obj(map[string]any{
-			"host": str, "workspace": str, "query": str, "path": str, "regex": bl, "case_sensitive": bl, "max_matches": num, "max_line_bytes": num,
+			"host": str, "workspace": str, "query": str, "path": str, "regex": bl, "case_sensitive": bl, "max_matches": num, "max_line_bytes": num, "globs": strings,
 		}, "host", "workspace", "query")},
 		{"name": "remote_glob", "description": "Find files matching a glob pattern inside a remote workspace.", "inputSchema": obj(map[string]any{
 			"host": str, "workspace": str, "pattern": str, "max_results": num,
 		}, "host", "workspace", "pattern")},
 		{"name": "remote_run", "description": "Run a supervised command or PTY job on a host with request_id deduplication and disconnect survival.", "inputSchema": obj(map[string]any{
-			"host": str, "workspace": str, "command": str, "cwd": str, "pty": bl, "wait_timeout_ms": num, "execution_timeout_ms": num, "request_id": str,
+			"host": str, "workspace": str, "command": str, "argv": strings, "cwd": str, "pty": bl, "wait_timeout_ms": num, "execution_timeout_ms": num, "request_id": str,
 			"env": map[string]any{"type": "object", "additionalProperties": str},
-		}, "host", "command")},
+		}, "host")},
 		{"name": "remote_job", "description": "Inspect, list, wait, read cursor logs, cancel, or send PTY input to a remote job.", "inputSchema": obj(map[string]any{
 			"host": str, "action": str, "job_id": str, "stream": str, "cursor": num, "max_bytes": num, "wait_timeout_ms": num, "data": str,
 		}, "host", "action")},
 		{"name": "remote_transfer", "description": "Upload/download workspace files or register/download verified artifacts over binary streams.", "inputSchema": obj(map[string]any{
-			"host": str, "action": str, "workspace": str, "remote_path": str, "local_path": str, "artifact_id": str, "job_id": str, "resume": bl,
+			"host": str, "action": map[string]any{"type": "string", "enum": []string{"upload", "download", "artifact_register", "artifact_download", "artifact_list"}}, "workspace": str, "remote_path": str, "local_path": str, "artifact_id": str, "job_id": str, "resume": bl, "request_id": str,
 		}, "host", "action")},
 		{"name": "remote_forward", "description": "Open, list, or close local-to-remote TCP port forwards over the existing multiplexed connection.", "inputSchema": obj(map[string]any{
 			"host": str, "action": str, "listen_addr": str, "remote_addr": str, "forward_id": str,
@@ -764,13 +960,13 @@ func mcpToolDefinitions() []map[string]any {
 			"host": str, "usage_id": str, "window_title": str, "include_controls": bl, "max_width": num, "format": str,
 		}, "host")},
 		{"name": "remote_gui_act", "description": "Perform GUI actions with shared-desktop protection. Restore or maximize a window-scoped snapshot. Re-observe the control before resuming partial or unverified keyboard input.", "inputSchema": obj(map[string]any{
-			"host": str, "request_id": str, "snapshot_id": str, "session_epoch": str, "action": str, "control_ref": str, "x": num, "y": num, "text": str, "keys": str, "allow_real_input": bl, "observe_after": bl, "lease_duration_ms": num,
+			"host": str, "request_id": str, "snapshot_id": str, "session_epoch": str, "action": str, "control_ref": str, "x": num, "y": num, "text": str, "keys": str, "allow_real_input": bl, "observe_after": bl, "lease_duration_ms": num, "scroll_delta": num,
 		}, "host", "snapshot_id", "action")},
 		{"name": "remote_gui_lease", "description": "Begin or end desktop use, get status, or manage a short keyboard/mouse lease. Call end_use with the usage_id when the desktop part of the task is complete. After a user ends use, begin_use is required for a new task.", "inputSchema": obj(map[string]any{
 			"host": str, "usage_id": str, "action": map[string]any{"type": "string", "enum": []string{"status", "acquire", "release", "begin_use", "end_use"}}, "duration_ms": num, "reason": str,
 		}, "host", "action")},
 		{"name": "remote_gui_wait", "description": "Wait for a window title or control name to appear on a target desktop.", "inputSchema": obj(map[string]any{
-			"host": str, "usage_id": str, "window_title": str, "control_name": str, "timeout_ms": num,
+			"host": str, "usage_id": str, "window_title": str, "control_name": str, "timeout_ms": num, "poll_ms": num,
 		}, "host")},
 	}
 }

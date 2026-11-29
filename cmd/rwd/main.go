@@ -155,7 +155,7 @@ func cmdGUIWorker(args []string) error {
 	worker := gui.NewWorker(gui.NewPlatformBackend(), platform.NewLocalIPC())
 	var log io.Writer = os.Stderr
 	if *background {
-		f, err := os.OpenFile(filepath.Join(sd, "gui-worker.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+		f, err := platform.OpenDiagnosticLog(filepath.Join(sd, "gui-worker.log"))
 		if err != nil {
 			return err
 		}

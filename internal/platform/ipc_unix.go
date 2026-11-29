@@ -69,32 +69,65 @@ func (u *unixLocalIPC) Listen(endpoint string) (net.Listener, error) {
 	return &peerVerifiedUnixListener{
 		Listener:    ln,
 		expectedUID: uint32(os.Getuid()),
-		socketPath:  endpoint,
 	}, nil
 }
 
 func (u *unixLocalIPC) Dial(ctx context.Context, endpoint string) (net.Conn, error) {
 	var d net.Dialer
-	return d.DialContext(ctx, "unix", endpoint)
+	conn, err := d.DialContext(ctx, "unix", endpoint)
+	if err != nil {
+		return nil, err
+	}
+	uid, err := verifyUnixPeerUID(conn.(*net.UnixConn))
+	if err != nil || uid != uint32(os.Getuid()) {
+		_ = conn.Close()
+		return nil, fmt.Errorf("could not verify the IPC server user: %w", os.ErrPermission)
+	}
+	return conn, nil
+}
+
+func LockServe(stateDir string) (*os.File, error) {
+	file, err := os.OpenFile(filepath.Join(stateDir, "serve.lock"), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = file.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, ErrServeLockBusy
+		}
+		return nil, fmt.Errorf("lock serve state: %w", err)
+	}
+	return file, nil
+}
+
+func EnsureStateDir(stateDir string) error {
+	return os.MkdirAll(stateDir, 0700)
 }
 
 func ensurePrivateDir(dir string) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return fmt.Errorf("mkdir private ipc dir %s: %w", dir, err)
 	}
-	if err := os.Chmod(dir, 0700); err != nil {
-		return fmt.Errorf("chmod 0700 %s: %w", dir, err)
+	fd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("open private ipc dir %s: %w", dir, err)
 	}
-	st, err := os.Lstat(dir)
+	file := os.NewFile(uintptr(fd), dir)
+	defer file.Close()
+	st, err := file.Stat()
 	if err != nil {
 		return err
-	}
-	if st.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("refusing symlink ipc dir: %s", dir)
 	}
 	if sys, ok := st.Sys().(*syscall.Stat_t); ok {
 		if int(sys.Uid) != os.Getuid() {
 			return fmt.Errorf("ipc dir %s owned by uid %d, expected %d", dir, sys.Uid, os.Getuid())
+		}
+	}
+	// macOS can protect its per-user temp directory from chmod even when it is already private.
+	if st.Mode() != os.ModeDir|0700 {
+		if err := file.Chmod(0700); err != nil {
+			return fmt.Errorf("chmod 0700 %s: %w", dir, err)
 		}
 	}
 	return nil
@@ -103,7 +136,6 @@ func ensurePrivateDir(dir string) error {
 type peerVerifiedUnixListener struct {
 	net.Listener
 	expectedUID uint32
-	socketPath  string
 }
 
 func (l *peerVerifiedUnixListener) Accept() (net.Conn, error) {
@@ -124,10 +156,4 @@ func (l *peerVerifiedUnixListener) Accept() (net.Conn, error) {
 		}
 		return conn, nil
 	}
-}
-
-func (l *peerVerifiedUnixListener) Close() error {
-	err := l.Listener.Close()
-	_ = os.Remove(l.socketPath)
-	return err
 }

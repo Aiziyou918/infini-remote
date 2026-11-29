@@ -556,6 +556,7 @@ func TestWindowsTextReadbackReportsOnlyVerifiedPrefix(t *testing.T) {
 	}{
 		{"", "123", "12345", 3, true},
 		{"prefix tail", "prefix 🙂中tail", "🙂中文字", 2, true},
+		{"prefix a tail", "prefix aba tail", "abc", 2, true},
 		{"tail", "12Xtail", "12345", 0, false},
 		{"existing", "existing", "existing", 0, false},
 		{"", "", "12345", 0, true},

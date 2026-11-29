@@ -40,7 +40,7 @@ func windowsProcessID(hwnd uintptr) uint32 {
 	return pid
 }
 
-var enumTopLevelWindows = syscall.NewCallback(func(hwnd, param uintptr) uintptr {
+var collectWindowHandle = syscall.NewCallback(func(hwnd, param uintptr) uintptr {
 	handles := (*[]uintptr)(*(*unsafe.Pointer)(unsafe.Pointer(&param)))
 	*handles = append(*handles, hwnd)
 	return 1
@@ -48,7 +48,7 @@ var enumTopLevelWindows = syscall.NewCallback(func(hwnd, param uintptr) uintptr 
 
 func topLevelWindows() []uintptr {
 	var result []uintptr
-	procEnumWindows.Call(enumTopLevelWindows, uintptr(unsafe.Pointer(&result)))
+	procEnumWindows.Call(collectWindowHandle, uintptr(unsafe.Pointer(&result)))
 	return result
 }
 

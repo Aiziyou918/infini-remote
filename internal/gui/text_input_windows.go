@@ -359,6 +359,17 @@ func confirmedTextPrefix(before, after, wanted []rune) (int, bool) {
 	for prefix < min(len(before), len(after)) && before[prefix] == after[prefix] {
 		prefix++
 	}
+	// An insertion can share its prefix with the text after the caret. Consider
+	// every insertion boundary consistent with the unchanged prefix and suffix.
+	if added := len(after) - len(before); added > 0 && added <= len(wanted) {
+		start := len(before)
+		for start > 0 && before[start-1] == after[start+added-1] {
+			start--
+		}
+		if start <= prefix && strings.Contains(string(after[start:prefix+added]), string(wanted[:added])) {
+			return added, true
+		}
+	}
 	i, j := len(before), len(after)
 	for i > prefix && j > prefix && before[i-1] == after[j-1] {
 		i--

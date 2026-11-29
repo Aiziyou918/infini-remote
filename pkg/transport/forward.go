@@ -2,6 +2,7 @@ package transport
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -17,6 +18,7 @@ type PortForwarder struct {
 	RemoteAddr string
 	ln         net.Listener
 	cancel     context.CancelFunc
+	done       <-chan struct{}
 	wg         sync.WaitGroup
 }
 
@@ -32,70 +34,76 @@ func StartPortForward(ctx context.Context, session *ClientSession, listenAddr, r
 		RemoteAddr: remoteAddr,
 		ln:         ln,
 		cancel:     cancel,
+		done:       fctx.Done(),
 	}
 
-	pf.wg.Add(1)
-	go func() {
-		defer pf.wg.Done()
-		go func() {
-			<-fctx.Done()
-			_ = ln.Close()
-		}()
+	context.AfterFunc(fctx, func() { _ = ln.Close() })
+	pf.wg.Go(func() {
+		select {
+		case <-session.Done():
+			cancel()
+		case <-fctx.Done():
+		}
+	})
+	pf.wg.Go(func() {
+		defer cancel()
 		for {
 			conn, err := ln.Accept()
 			if err != nil {
 				return
 			}
-			pf.wg.Add(1)
-			go func(c net.Conn) {
-				defer pf.wg.Done()
-				defer c.Close()
-				stream, _, serr := session.OpenDataStream(protocol.StreamHeader{
+			pf.wg.Go(func() {
+				defer conn.Close()
+				stream, _, err := session.OpenDataStreamContext(fctx, protocol.StreamHeader{
 					Type:   protocol.StreamPortForward,
 					Target: remoteAddr,
 				})
-				if serr != nil {
+				if err != nil {
 					return
 				}
 				defer stream.Close()
-
-				done := make(chan struct{})
-				go func() {
-					select {
-					case <-fctx.Done():
-						_ = c.SetDeadline(time.Now())
-						_ = c.Close()
-						_ = stream.SetDeadline(time.Now())
-						_ = stream.Close()
-					case <-done:
-					}
-				}()
-
-				var copyWG sync.WaitGroup
-				copyWG.Add(2)
-				go func() {
-					defer copyWG.Done()
-					_, _ = io.Copy(stream, c)
-					_ = stream.SetDeadline(time.Now())
-					_ = stream.Close()
-				}()
-				go func() {
-					defer copyWG.Done()
-					_, _ = io.Copy(c, stream)
-					_ = c.SetDeadline(time.Now())
-					_ = c.Close()
-				}()
-				copyWG.Wait()
-				close(done)
-			}(conn)
+				ProxyTCPStream(fctx, conn.(*net.TCPConn), stream)
+			})
 		}
-	}()
+	})
 	return pf, nil
 }
+
+func (pf *PortForwarder) Done() <-chan struct{} { return pf.done }
 
 func (pf *PortForwarder) Close() error {
 	pf.cancel()
 	err := pf.ln.Close()
 	pf.wg.Wait()
+	if errors.Is(err, net.ErrClosed) {
+		return nil
+	}
 	return err
+}
+
+// ProxyTCPStream preserves half-close in both directions. Yamux stream Close
+// sends FIN and continues accepting reads until the peer closes its write side.
+func ProxyTCPStream(ctx context.Context, conn *net.TCPConn, stream *BufferedRWC) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
+		_ = stream.SetDeadline(time.Now())
+	})
+	defer stop()
+
+	var active sync.WaitGroup
+	active.Go(func() {
+		if _, err := io.Copy(stream, conn); err != nil {
+			cancel()
+			return
+		}
+		_ = stream.Closer.Close()
+	})
+	if _, err := io.Copy(conn, stream); err != nil {
+		cancel()
+	} else {
+		_ = conn.CloseWrite()
+	}
+	active.Wait()
 }

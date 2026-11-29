@@ -84,13 +84,7 @@ func ServeEndpoint(stateDir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	// Keep Unix socket path short (< 100 bytes for macOS/Linux sun_path limit).
-	sockPath := filepath.Join(runDir, "serve.sock")
-	if len(sockPath) > 95 {
-		id, _ := CurrentUserIdentity()
-		sockPath = filepath.Join(os.TempDir(), fmt.Sprintf("rwd-%s-%s.sock", id.UserID, stateNamespace(stateDir)))
-	}
-	return sockPath, nil
+	return shortSocketPath(filepath.Join(runDir, "serve.sock"))
 }
 
 // JobControlEndpoint returns the user-private LocalIPC endpoint for a specific job-shim.
@@ -106,13 +100,7 @@ func JobControlEndpoint(stateDir, jobID string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	sockPath := filepath.Join(runDir, "jobs", jobID+".sock")
-	if len(sockPath) > 95 {
-		id, _ := CurrentUserIdentity()
-		sum := sha256.Sum256([]byte(stateDir + ":" + jobID))
-		sockPath = filepath.Join(os.TempDir(), fmt.Sprintf("rwdj-%s-%s.sock", id.UserID, hex.EncodeToString(sum[:8])))
-	}
-	return sockPath, nil
+	return shortSocketPath(filepath.Join(runDir, "jobs", jobID+".sock"))
 }
 
 // GUIWorkerEndpoint returns the user-private LocalIPC endpoint for `rwd gui-worker`.
@@ -128,12 +116,25 @@ func GUIWorkerEndpoint(stateDir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	sockPath := filepath.Join(runDir, "gui.sock")
-	if len(sockPath) > 95 {
-		id, _ := CurrentUserIdentity()
-		sockPath = filepath.Join(os.TempDir(), fmt.Sprintf("rwdg-%s-%s.sock", id.UserID, stateNamespace(stateDir)))
+	return shortSocketPath(filepath.Join(runDir, "gui.sock"))
+}
+
+func shortSocketPath(socket string) (string, error) {
+	if len(socket) <= 95 {
+		return socket, nil
 	}
-	return sockPath, nil
+	id, err := CurrentUserIdentity()
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256([]byte(socket))
+	dir := "rwd-" + id.UserID
+	name := hex.EncodeToString(sum[:8]) + ".sock"
+	short := filepath.Join(os.TempDir(), dir, name)
+	if len(short) > 95 {
+		short = filepath.Join("/tmp", dir, name)
+	}
+	return short, nil
 }
 
 func sanitizeForPipe(s string) string {

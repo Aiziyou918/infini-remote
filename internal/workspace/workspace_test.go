@@ -80,6 +80,35 @@ func TestReadEditWritePreservesBOMAndCRLFAndReturnsConflictContext(t *testing.T)
 	if !strings.Contains(snippet, "line J-mod") {
 		t.Fatalf("expected conflict snippet near target line, got: %s", snippet)
 	}
+
+	if _, err := mgr.Edit(ws, protocol.FSEditParams{
+		Path: "sample.txt", ExpectedHash: ed.NewSHA256,
+		OldText: "line A", NewText: "line A\ninserted",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	after, err = os.ReadFile(filePath)
+	if err != nil || !bytes.Contains(after, []byte("line A\r\ninserted\r\n")) {
+		t.Fatalf("multiline replacement after an exact match lost CRLF: %q, %v", after, err)
+	}
+}
+
+func TestReadPageSkipsLongLinesAndPreservesRawHash(t *testing.T) {
+	ws := t.TempDir()
+	data := []byte("first\r\n" + strings.Repeat("中", 200000) + "\r\nlast\r\n")
+	if err := os.WriteFile(filepath.Join(ws, "large.txt"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(nil)
+	out, err := mgr.Read(ws, protocol.FSReadParams{Path: "large.txt", Offset: 2, Limit: 1, MaxBytes: 7})
+	if err != nil || out.Content != "中中" || out.TotalLines != 3 || out.EOL != "crlf" ||
+		out.SHA256 != platform.SHA256Hex(data) || !out.Truncated {
+		t.Fatalf("read middle page: %+v, %v", out, err)
+	}
+	out, err = mgr.Read(ws, protocol.FSReadParams{Path: "large.txt", Offset: 3})
+	if err != nil || out.Content != "last" || out.Truncated {
+		t.Fatalf("read last page: %+v, %v", out, err)
+	}
 }
 
 func TestBuiltinSearchIgnoreRulesAndUTF8Truncation(t *testing.T) {

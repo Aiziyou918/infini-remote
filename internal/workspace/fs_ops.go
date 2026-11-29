@@ -14,108 +14,6 @@ import (
 	"github.com/infini-remote/infini-remote/pkg/protocol"
 )
 
-// Read performs line-paginated reading with raw SHA-256, encoding/EOL metadata, and byte truncation bounds.
-func (m *Manager) Read(wsRoot string, params protocol.FSReadParams) (*protocol.FSReadResult, error) {
-	root, _, err := openBoundedRoot(wsRoot)
-	if err != nil {
-		return nil, err
-	}
-	defer root.Close()
-
-	rel, err := platform.ValidateRelPath(params.Path)
-	if err != nil {
-		return nil, protocol.NewError(protocol.ErrOutsideWorkspace, false, protocol.SideEffectNone, err.Error(), "Use a path inside the workspace root.", nil)
-	}
-	raw, _, err := readBoundedBytes(root, rel)
-	if err != nil {
-		return nil, err
-	}
-	hash := platform.SHA256Hex(raw)
-	text, format, err := decodeFileText(raw, params.Encoding)
-	if err != nil {
-		return nil, err
-	}
-	if format.IsBinary || format.Encoding == "unknown" {
-		return &protocol.FSReadResult{
-			Path:     rel,
-			SHA256:   hash,
-			Size:     int64(len(raw)),
-			Encoding: format.Encoding,
-			EOL:      format.EOL,
-			IsBinary: format.IsBinary,
-		}, nil
-	}
-
-	lines := splitLinesPreserveContent(text)
-	totalLines := len(lines)
-	start := params.Offset
-	if start <= 0 {
-		start = 1
-	}
-	limit := params.Limit
-	if limit <= 0 {
-		limit = DefaultReadLimit
-	}
-	maxBytes := params.MaxBytes
-	if maxBytes <= 0 {
-		maxBytes = DefaultReadMaxBytes
-	}
-
-	if totalLines == 0 || start > totalLines {
-		return &protocol.FSReadResult{
-			Path:       rel,
-			SHA256:     hash,
-			Size:       int64(len(raw)),
-			TotalLines: totalLines,
-			StartLine:  start,
-			EndLine:    start - 1,
-			Encoding:   format.Encoding,
-			EOL:        format.EOL,
-			Content:    "",
-			Truncated:  false,
-		}, nil
-	}
-
-	var b strings.Builder
-	end := start - 1
-	truncated := false
-	for i := start - 1; i < totalLines && (i-(start-1)) < limit; i++ {
-		line := lines[i]
-		entry := line
-		if i > start-1 {
-			entry = "\n" + line
-		}
-		if b.Len()+len(entry) > maxBytes {
-			remaining := maxBytes - b.Len()
-			if b.Len() == 0 && remaining > 0 {
-				cut, _ := TruncateUTF8Bytes(entry, remaining)
-				b.WriteString(cut)
-				end = i + 1
-			}
-			truncated = true
-			break
-		}
-		b.WriteString(entry)
-		end = i + 1
-	}
-	if end < totalLines {
-		truncated = true
-	}
-
-	return &protocol.FSReadResult{
-		Path:       rel,
-		SHA256:     hash,
-		Size:       int64(len(raw)),
-		TotalLines: totalLines,
-		StartLine:  start,
-		EndLine:    end,
-		Encoding:   format.Encoding,
-		EOL:        format.EOL,
-		Content:    b.String(),
-		Truncated:  truncated,
-	}, nil
-}
-
 // Edit applies an exact string patch guarded by expected_hash, preserving original EOL/BOM/encoding.
 func (m *Manager) Edit(wsRoot string, params protocol.FSEditParams) (*protocol.FSEditResult, error) {
 	if params.OldText == "" {
@@ -154,16 +52,15 @@ func (m *Manager) Edit(wsRoot string, params protocol.FSEditParams) (*protocol.F
 		return nil, protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, "cannot apply text edit with unknown file encoding", "Use binary transfer to inspect the original bytes.", nil)
 	}
 
-	// Support exact matching first; if file uses CRLF/CR and caller sent LF, normalize old/new to file EOL.
+	// Match verbatim first and keep replacement text in the file's newline style.
 	oldNeedle := params.OldText
 	newRepl := params.NewText
 	count := strings.Count(text, oldNeedle)
-	if count == 0 && (format.EOL == "crlf" || format.EOL == "cr") {
-		candOld := applyEOLStyle(params.OldText, format.EOL)
-		if c2 := strings.Count(text, candOld); c2 > 0 {
-			oldNeedle = candOld
-			newRepl = applyEOLStyle(params.NewText, format.EOL)
-			count = c2
+	if format.EOL == "crlf" || format.EOL == "cr" {
+		newRepl = applyEOLStyle(params.NewText, format.EOL)
+		if count == 0 {
+			oldNeedle = applyEOLStyle(params.OldText, format.EOL)
+			count = strings.Count(text, oldNeedle)
 		}
 	}
 
@@ -295,12 +192,15 @@ func (m *Manager) Stat(wsRoot string, params protocol.FSStatParams) (*protocol.F
 		Mode:    uint32(st.Mode().Perm()),
 		ModTime: st.ModTime().UTC(),
 	}
-	if !st.IsDir() {
-		if f, ferr := root.Open(rel); ferr == nil {
-			defer f.Close()
-			if h, herr := sha256Reader(f); herr == nil {
-				res.SHA256 = h
-			}
+	if st.Mode().IsRegular() {
+		f, err := root.Open(rel)
+		if err != nil {
+			return nil, mapWorkspaceErr(err, "open "+rel)
+		}
+		defer f.Close()
+		res.SHA256, err = sha256Reader(f)
+		if err != nil {
+			return nil, mapWorkspaceErr(err, "hash "+rel)
 		}
 	}
 	return res, nil

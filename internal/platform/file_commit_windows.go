@@ -7,31 +7,24 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
-	"unsafe"
 
 	"golang.org/x/sys/windows"
 
 	"github.com/infini-remote/infini-remote/pkg/protocol"
 )
 
-var (
-	kernel32DLL              = windows.NewLazySystemDLL("kernel32.dll")
-	procReplaceFileW         = kernel32DLL.NewProc("ReplaceFileW")
-)
+var kernel32DLL = windows.NewLazySystemDLL("kernel32.dll")
+var procReOpenFile = kernel32DLL.NewProc("ReOpenFile")
 
 const (
-	replaceFileWriteThrough       = 0x00000001
-	errUnableToMoveReplacement    = syscall.Errno(1176)
-	errUnableToMoveReplacement2   = syscall.Errno(1177)
-	errSharingViolation           = syscall.Errno(32)
-	errLockViolation              = syscall.Errno(33)
+	errSharingViolation = syscall.Errno(32)
+	errLockViolation    = syscall.Errno(33)
 )
 
 type windowsFileCommitter struct {
@@ -81,18 +74,18 @@ func (c *windowsFileCommitter) Commit(req CommitRequest) (*CommitResult, error) 
 	var existingHash string
 	var exists bool
 	if lst, err := root.Lstat(rel); err == nil {
-		if lst.Mode()&os.ModeSymlink != 0 {
+		if lst.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
 			return nil, protocol.NewError(protocol.ErrOutsideWorkspace, false, protocol.SideEffectNone, "refusing to commit through symlink target", "Target the real file path inside the workspace.", nil)
 		}
 		if lst.IsDir() {
 			return nil, protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, "target path is a directory", "", nil)
 		}
 		exists = true
-		curBytes, err := readAllRootWin(root, rel)
+		curHash, err := hashCommitTarget(root, rel)
 		if err != nil {
 			return nil, mapWinOSError(err, protocol.SideEffectNone, "read existing file")
 		}
-		existingHash = SHA256Hex(curBytes)
+		existingHash = curHash
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, mapWinOSError(err, protocol.SideEffectNone, "stat target file")
 	}
@@ -135,13 +128,24 @@ func (c *windowsFileCommitter) Commit(req CommitRequest) (*CommitResult, error) 
 		}
 	}()
 
-	if _, err := tmpFile.Write(req.Data); err != nil {
+	newHash, size, err := writeCommitContent(tmpFile, req)
+	if err != nil {
 		_ = tmpFile.Close()
+		var rpcErr *protocol.RPCError
+		if errors.As(err, &rpcErr) {
+			return nil, rpcErr
+		}
 		return nil, mapWinOSError(err, protocol.SideEffectNone, "write temp file")
 	}
 	if err := tmpFile.Sync(); err != nil {
 		_ = tmpFile.Close()
 		return nil, mapWinOSError(err, protocol.SideEffectNone, "sync temp file")
+	}
+	if exists {
+		if err := preserveWindowsDACL(root, rel, tmpFile); err != nil {
+			_ = tmpFile.Close()
+			return nil, mapWinOSError(err, protocol.SideEffectNone, "preserve target file permissions")
+		}
 	}
 	if err := tmpFile.Close(); err != nil {
 		return nil, mapWinOSError(err, protocol.SideEffectNone, "close temp file")
@@ -149,12 +153,12 @@ func (c *windowsFileCommitter) Commit(req CommitRequest) (*CommitResult, error) 
 
 	// Re-verify preconditions right before commit.
 	if req.ExpectedHash != "" || req.ExpectAbsent {
-		curBytes, err := readAllRootWin(root, rel)
+		curHash, err := hashCommitTarget(root, rel)
 		if req.ExpectAbsent {
 			if err == nil {
 				return nil, protocol.ConflictError("file appeared concurrently before commit", map[string]any{
 					"exists":       true,
-					"current_hash": SHA256Hex(curBytes),
+					"current_hash": curHash,
 					"path":         rel,
 				})
 			} else if !errors.Is(err, os.ErrNotExist) {
@@ -171,127 +175,88 @@ func (c *windowsFileCommitter) Commit(req CommitRequest) (*CommitResult, error) 
 				}
 				return nil, mapWinOSError(err, protocol.SideEffectNone, "recheck target")
 			}
-			recheckHash := SHA256Hex(curBytes)
-			if recheckHash != req.ExpectedHash {
+			if curHash != req.ExpectedHash {
 				return nil, protocol.ConflictError("file modified concurrently before commit", map[string]any{
 					"exists":        true,
 					"expected_hash": req.ExpectedHash,
-					"current_hash":  recheckHash,
+					"current_hash":  curHash,
 					"path":          rel,
 				})
 			}
 		}
 	}
 
-	absTmp := filepath.Join(absRoot, filepath.FromSlash(tmpRel))
-	absTarget := filepath.Join(absRoot, filepath.FromSlash(rel))
-	newHash := SHA256Hex(req.Data)
-
 	if !exists || req.ExpectAbsent {
-		// MoveFileExW without MOVEFILE_REPLACE_EXISTING fails atomically if target already exists.
-		fromPtr, err := windows.UTF16PtrFromString(absTmp)
-		if err != nil {
-			return nil, mapWinOSError(err, protocol.SideEffectNone, "encode temp path")
-		}
-		toPtr, err := windows.UTF16PtrFromString(absTarget)
-		if err != nil {
-			return nil, mapWinOSError(err, protocol.SideEffectNone, "encode target path")
-		}
-		if err := windows.MoveFileEx(fromPtr, toPtr, 0); err != nil {
-			if errors.Is(err, windows.ERROR_ALREADY_EXISTS) || errors.Is(err, windows.ERROR_FILE_EXISTS) {
-				curHash := ""
-				if cur, rerr := readAllRootWin(root, rel); rerr == nil {
-					curHash = SHA256Hex(cur)
-				}
+		// Link within the workspace without replacing a concurrent creation.
+		if err := root.Link(tmpRel, rel); err != nil {
+			if errors.Is(err, os.ErrExist) {
+				curHash, _ := hashCommitTarget(root, rel)
 				return nil, protocol.ConflictError("file created concurrently", map[string]any{
-					"exists":       true,
-					"current_hash": curHash,
-					"path":         rel,
+					"exists": true, "current_hash": curHash, "path": rel,
 				})
 			}
-			return nil, mapWinOSError(err, protocol.SideEffectNone, "create target file")
+			return nil, mapWinOSError(err, protocol.SideEffectNone, "link temp file")
 		}
-		cleanupTmp = false
 	} else {
-		// Replace existing file atomically via Win32 ReplaceFileW with short retries for transient AV/indexer sharing locks.
-		var repErr error
+		// Root.Rename resolves both parents inside the opened workspace.
+		var replaceErr error
 		for attempt := 0; attempt < 4; attempt++ {
-			repErr = replaceFileWin(absTarget, absTmp)
-			if repErr == nil {
-				cleanupTmp = false
+			replaceErr = root.Rename(tmpRel, rel)
+			if !errors.Is(replaceErr, errSharingViolation) && !errors.Is(replaceErr, errLockViolation) {
 				break
 			}
-			if errors.Is(repErr, errSharingViolation) || errors.Is(repErr, errLockViolation) {
-				time.Sleep(time.Duration(25*(attempt+1)) * time.Millisecond)
-				continue
-			}
-			break
+			time.Sleep(time.Duration(25*(attempt+1)) * time.Millisecond)
 		}
-		if repErr != nil {
-			// For ambiguous replacement errors, read back target to determine actual outcome.
-			if errors.Is(repErr, errUnableToMoveReplacement) || errors.Is(repErr, errUnableToMoveReplacement2) {
-				if cur, rerr := readAllRootWin(root, rel); rerr == nil {
-					curHash := SHA256Hex(cur)
-					if curHash == newHash {
-						cleanupTmp = false
-						return &CommitResult{
-							OldSHA256: existingHash,
-							NewSHA256: newHash,
-							Size:      int64(len(req.Data)),
-							Created:   false,
-						}, nil
-					}
-					if curHash == existingHash {
-						return nil, protocol.NewError(protocol.ErrPermissionDenied, true, protocol.SideEffectNone, fmt.Sprintf("ReplaceFileW failed while preserving original file: %v", repErr), "Close processes locking the file and retry.", map[string]any{"current_hash": curHash})
-					}
-					return nil, protocol.OutcomeUnknownError(fmt.Sprintf("ReplaceFileW returned ambiguous error (%v) and target hash changed unexpectedly", repErr), map[string]any{
-						"path":          rel,
-						"expected_hash": existingHash,
-						"new_hash":      newHash,
-						"current_hash":  curHash,
-					})
-				}
-				return nil, protocol.OutcomeUnknownError(fmt.Sprintf("ReplaceFileW returned ambiguous error (%v) and read-back failed", repErr), map[string]any{"path": rel})
-			}
-			if errors.Is(repErr, errSharingViolation) || errors.Is(repErr, errLockViolation) {
-				return nil, protocol.NewError(protocol.ErrPermissionDenied, true, protocol.SideEffectNone, fmt.Sprintf("target file is locked by another process: %v", repErr), "Close the application holding the file lock and retry; original file is intact.", map[string]any{"path": rel, "current_hash": existingHash})
-			}
-			return nil, mapWinOSError(repErr, protocol.SideEffectNone, "ReplaceFileW")
+		if replaceErr != nil {
+			return nil, mapWinOSError(replaceErr, protocol.SideEffectNone, "replace target file")
 		}
+		cleanupTmp = false
 	}
 
 	return &CommitResult{
 		OldSHA256: existingHash,
 		NewSHA256: newHash,
-		Size:      int64(len(req.Data)),
+		Size:      size,
 		Created:   !exists,
 	}, nil
 }
 
-func replaceFileWin(replacedPath, replacementPath string) error {
-	replacedPtr, err := windows.UTF16PtrFromString(replacedPath)
+func preserveWindowsDACL(root *os.Root, rel string, replacement *os.File) error {
+	target, err := root.Open(rel)
 	if err != nil {
 		return err
 	}
-	replacementPtr, err := windows.UTF16PtrFromString(replacementPath)
+	defer target.Close()
+	existing, err := windows.GetSecurityInfo(windows.Handle(target.Fd()), windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
 		return err
 	}
-	r1, _, e1 := procReplaceFileW.Call(
-		uintptr(unsafe.Pointer(replacedPtr)),
-		uintptr(unsafe.Pointer(replacementPtr)),
-		0, // lpBackupFileName
-		uintptr(replaceFileWriteThrough),
-		0,
-		0,
-	)
-	if r1 == 0 {
-		if e1 != nil && e1 != syscall.Errno(0) {
-			return e1
-		}
-		return fmt.Errorf("ReplaceFileW failed with unknown error")
+	inherited, err := windows.GetSecurityInfo(windows.Handle(replacement.Fd()), windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return err
 	}
-	return nil
+	if existing.String() == inherited.String() {
+		return nil
+	}
+	dacl, _, err := existing.DACL()
+	if err != nil {
+		return err
+	}
+	control, _, err := existing.Control()
+	if err != nil {
+		return err
+	}
+	flags := windows.SECURITY_INFORMATION(windows.DACL_SECURITY_INFORMATION | windows.UNPROTECTED_DACL_SECURITY_INFORMATION)
+	if control&windows.SE_DACL_PROTECTED != 0 {
+		flags = windows.DACL_SECURITY_INFORMATION | windows.PROTECTED_DACL_SECURITY_INFORMATION
+	}
+	fd, _, reopenErr := procReOpenFile.Call(replacement.Fd(), windows.WRITE_DAC,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, 0)
+	if windows.Handle(fd) == windows.InvalidHandle {
+		return reopenErr
+	}
+	defer windows.CloseHandle(windows.Handle(fd))
+	return windows.SetSecurityInfo(windows.Handle(fd), windows.SE_FILE_OBJECT, flags, nil, nil, dacl, nil)
 }
 
 func mkdirAllRootWin(root *os.Root, relDir string) error {
@@ -308,7 +273,7 @@ func mkdirAllRootWin(root *os.Root, relDir string) error {
 		}
 		st, err := root.Lstat(cur)
 		if err == nil {
-			if st.Mode()&os.ModeSymlink != 0 {
+			if st.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
 				return fmt.Errorf("path component %q is a symlink", cur)
 			}
 			if !st.IsDir() {
@@ -324,15 +289,6 @@ func mkdirAllRootWin(root *os.Root, relDir string) error {
 		}
 	}
 	return nil
-}
-
-func readAllRootWin(root *os.Root, rel string) ([]byte, error) {
-	f, err := root.Open(rel)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	return io.ReadAll(f)
 }
 
 func tempRelPathWin(parentRel, base string) string {

@@ -134,6 +134,11 @@ func searchWithRipgrep(ctx context.Context, rgPath, absRoot, subRel string, para
 			Truncated: lineTrunc,
 		})
 	}
+	if err := sc.Err(); err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return nil, err
+	}
 	waitErr := cmd.Wait()
 	// rg exit code 1 means "no matches", which is not an error.
 	if waitErr != nil && !truncated {

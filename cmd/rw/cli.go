@@ -180,7 +180,7 @@ func cmdWorkspace(cfg globalConfig, args []string) error {
 			return err
 		}
 		pos := fs.Args()
-		if len(pos) < 2 {
+		if len(pos) != 2 {
 			return invalidParamsError("usage: rw workspace add <host> [--setup-script ...] <name> <root_path>", "")
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
@@ -273,7 +273,7 @@ func cmdRead(cfg globalConfig, args []string) error {
 		return err
 	}
 	pos := fs.Args()
-	if len(pos) < 3 {
+	if len(pos) != 3 {
 		return invalidParamsError("usage: rw read [--offset N --limit N] <host> <workspace> <path>", "")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -313,7 +313,7 @@ func cmdEdit(cfg globalConfig, args []string) error {
 		return err
 	}
 	pos := fs.Args()
-	if len(pos) < 3 {
+	if len(pos) != 3 {
 		return invalidParamsError("usage: rw edit --hash <sha256> --old <text> --new <text> <host> <workspace> <path>", "")
 	}
 	if *reqID == "" {
@@ -356,7 +356,7 @@ func cmdWrite(cfg globalConfig, args []string) error {
 		return err
 	}
 	pos := fs.Args()
-	if len(pos) < 3 {
+	if len(pos) != 3 {
 		return invalidParamsError("usage: rw write [--content ... | --from-file ...] <host> <workspace> <path>", "")
 	}
 	body := *content
@@ -405,7 +405,7 @@ func cmdSearch(cfg globalConfig, args []string) error {
 		return err
 	}
 	pos := fs.Args()
-	if len(pos) < 3 {
+	if len(pos) != 3 {
 		return invalidParamsError("usage: rw search [flags] <host> <workspace> <query>", "")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -694,7 +694,7 @@ func cmdUpload(cfg globalConfig, args []string) error {
 		return err
 	}
 	pos := fs.Args()
-	if len(pos) < 4 {
+	if len(pos) != 4 {
 		return invalidParamsError("usage: rw upload [flags] <host> <workspace> <remote_path> <local_path>", "")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
@@ -718,7 +718,7 @@ func cmdDownload(cfg globalConfig, args []string) error {
 		return err
 	}
 	pos := fs.Args()
-	if len(pos) < 4 {
+	if len(pos) != 4 {
 		return invalidParamsError("usage: rw download [--resume] <host> <workspace> <remote_path> <local_path>", "")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
@@ -839,7 +839,7 @@ func cmdForward(cfg globalConfig, args []string) error {
 	}
 	defer pf.Close()
 	fmt.Printf("[OK] forwarding %s -> %s (%s); press Ctrl+C to stop\n", pf.ListenAddr, args[0], pf.RemoteAddr)
-	<-ctx.Done()
+	<-pf.Done()
 	return nil
 }
 

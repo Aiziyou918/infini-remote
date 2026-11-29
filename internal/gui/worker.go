@@ -286,7 +286,7 @@ func (w *Worker) dispatch(ctx context.Context, method string, raw json.RawMessag
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, err.Error(), "", nil)
 		}
-		return w.Wait(ctx, p)
+		return w.wait(ctx, p)
 	default:
 		return nil, protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, "unknown gui worker method: "+method, "", nil)
 	}
@@ -634,7 +634,7 @@ func (w *Worker) Act(params protocol.GUIActParams) (*protocol.GUIActResult, []by
 	}
 	var progress textInputProgress
 	var focusRestoreFailed bool
-	if input.Action == "type" {
+	if input.Action == "type" && acquired && duration <= 0 {
 		progress.release = func() {
 			if w.endLease(generation, "") {
 				focusRestoreFailed = true
@@ -724,6 +724,14 @@ func (w *Worker) finishAct(params protocol.GUIActParams, mech string, usedReal b
 }
 
 func (w *Worker) Wait(ctx context.Context, params protocol.GUIWaitParams) (*protocol.GUIWaitResult, error) {
+	res, err := w.wait(ctx, params)
+	if err != nil {
+		return nil, err
+	}
+	return &res.GUIWaitResult, nil
+}
+
+func (w *Worker) wait(ctx context.Context, params protocol.GUIWaitParams) (*workerWaitResult, error) {
 	usageID, err := w.useDesktop(params.UsageID, false)
 	if err != nil {
 		return nil, err
@@ -739,7 +747,7 @@ func (w *Worker) Wait(ctx context.Context, params protocol.GUIWaitParams) (*prot
 	deadline := time.Now().Add(timeout)
 
 	for {
-		obs, _, err := w.captureForUsage(protocol.GUIObserveParams{
+		obs, image, err := w.captureForUsage(protocol.GUIObserveParams{
 			WindowTitle:     params.WindowTitle,
 			IncludeControls: params.ControlName != "",
 		}, usageID)
@@ -760,7 +768,7 @@ func (w *Worker) Wait(ctx context.Context, params protocol.GUIWaitParams) (*prot
 				matched = foundCtrl
 			}
 			if matched {
-				return &protocol.GUIWaitResult{Matched: true, Snapshot: obs}, nil
+				return &workerWaitResult{GUIWaitResult: protocol.GUIWaitResult{Matched: true, Snapshot: obs}, RawImage: image}, nil
 			}
 		}
 		w.mu.Lock()
@@ -770,11 +778,11 @@ func (w *Worker) Wait(ctx context.Context, params protocol.GUIWaitParams) (*prot
 			return nil, desktopUsageEnded()
 		}
 		if time.Now().After(deadline) || ctx.Err() != nil {
-			return &protocol.GUIWaitResult{Matched: false}, nil
+			return &workerWaitResult{}, nil
 		}
 		select {
 		case <-ctx.Done():
-			return &protocol.GUIWaitResult{Matched: false}, nil
+			return &workerWaitResult{}, nil
 		case <-time.After(poll):
 		}
 	}

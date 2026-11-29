@@ -57,7 +57,7 @@ func openBoundedRoot(wsRoot string) (*os.Root, string, error) {
 	return root, absRoot, nil
 }
 
-func readBoundedBytes(root *os.Root, relPath string) ([]byte, os.FileInfo, error) {
+func openWorkspaceFile(root *os.Root, relPath string) (*os.File, os.FileInfo, error) {
 	rel, err := platform.ValidateRelPath(relPath)
 	if err != nil {
 		return nil, nil, protocol.NewError(protocol.ErrOutsideWorkspace, false, protocol.SideEffectNone, err.Error(), "Use a relative path strictly inside the workspace root.", nil)
@@ -74,19 +74,34 @@ func readBoundedBytes(root *os.Root, relPath string) ([]byte, os.FileInfo, error
 		}
 		lst = st
 	}
-	if lst.IsDir() {
-		return nil, nil, protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, fmt.Sprintf("%s is a directory", rel), "", nil)
+	if !lst.Mode().IsRegular() {
+		return nil, nil, protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, fmt.Sprintf("%s is not a regular file", rel), "", nil)
 	}
 	f, err := root.Open(rel)
 	if err != nil {
 		return nil, nil, mapWorkspaceErr(err, "open "+rel)
 	}
-	defer f.Close()
-	data, err := io.ReadAll(f)
+	return f, lst, nil
+}
+
+func readBoundedBytes(root *os.Root, rel string) ([]byte, os.FileInfo, error) {
+	f, st, err := openWorkspaceFile(root, rel)
 	if err != nil {
-		return nil, nil, mapWorkspaceErr(err, "read "+rel)
+		return nil, nil, err
 	}
-	return data, lst, nil
+	defer f.Close()
+	const maxEditBytes = 32 << 20
+	if st.Size() <= maxEditBytes {
+		data, err := io.ReadAll(io.LimitReader(f, maxEditBytes+1))
+		if err != nil {
+			return nil, nil, mapWorkspaceErr(err, "read "+rel)
+		}
+		if len(data) <= maxEditBytes {
+			return data, st, nil
+		}
+	}
+	return nil, nil, protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone,
+		"file exceeds the 32 MiB text-edit limit", "Use a verified file transfer for whole-file replacement.", nil)
 }
 
 func mapWorkspaceErr(err error, op string) *protocol.RPCError {

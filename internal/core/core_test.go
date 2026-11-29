@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -32,6 +33,105 @@ func buildTestRWD(t *testing.T) string {
 		t.Fatalf("build rwd: %v\n%s", err, string(out))
 	}
 	return bin
+}
+
+func TestUploadEmptyAndResumeStagedFiles(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	srv, err := NewServer(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	workspace := t.TempDir()
+	if _, err := srv.ledger.SaveWorkspace("ws", workspace, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv.serveConnection(ctx, serverConn)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	meta, br, err := transport.ReadHandshake(clientConn, protocol.DefaultMaxHandshakeNoiseBytes, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := transport.NewClientSession(&transport.BufferedRWC{BR: br, W: clientConn, Closer: clientConn}, meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+
+	for _, tc := range []struct{ name, content, staged string }{
+		{"empty", "", ""},
+		{"partial", "hello world", "hello"},
+		{"complete", "hello world", "hello world"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			local := filepath.Join(t.TempDir(), "input")
+			content := []byte(tc.content)
+			if err := os.WriteFile(local, content, 0600); err != nil {
+				t.Fatal(err)
+			}
+			resume := tc.staged != ""
+			if resume {
+				var init protocol.TransferInitResult
+				err := sess.Call(ctx, "transfer.upload_init", protocol.TransferInitParams{
+					Workspace: "ws", Path: tc.name, RequestID: tc.name, Size: int64(len(content)), Resume: true,
+				}, &init)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(srv.StateDir, "staging", init.Token+".part"), []byte(tc.staged), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ack, err := transport.UploadFile(ctx, sess, "ws", tc.name, local, tc.name, resume, false)
+			if err != nil || ack.Size != int64(len(content)) || ack.SHA256 != platform.SHA256Hex(content) {
+				t.Fatalf("upload: %+v, %v", ack, err)
+			}
+			result, err := os.ReadFile(filepath.Join(workspace, tc.name))
+			if err != nil || !bytes.Equal(result, content) {
+				t.Fatalf("published upload: %q, %v", result, err)
+			}
+		})
+	}
+}
+
+func TestLogPagePreservesUTF8Boundaries(t *testing.T) {
+	data := []byte("a中b")
+	if got := string(logPage(data, 3, true)); got != "a" {
+		t.Fatalf("page ended inside a rune: %q", got)
+	}
+	if got := string(logPage(data[1:], 1, true)); got != "中" {
+		t.Fatalf("small page did not make progress: %q", got)
+	}
+	if got := string(logPage(data[:3], 3, false)); got != "a" {
+		t.Fatalf("unfinished log rune was consumed: %q", got)
+	}
+}
+
+func TestWindowsWorkspaceSetupUsesQuotedScriptPath(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("cmd.exe quoting test")
+	}
+	root := t.TempDir()
+	path := filepath.Join(root, "setup with spaces.cmd")
+	if err := os.WriteFile(path, []byte("@set RWD_TEST_SCRIPT=ready\r\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	result, err := CaptureWorkspaceEnv(context.Background(), root, &protocol.WorkspaceEnvConfig{
+		Shell: "cmd.exe", SetupScript: `call "` + path + `"`,
+	})
+	if err != nil || result["RWD_TEST_SCRIPT"] != "ready" {
+		t.Fatalf("workspace setup did not capture the variable from the script: %v", err)
+	}
 }
 
 func dialLocalServe(t *testing.T, stateDir string) *transport.ClientSession {
@@ -420,6 +520,25 @@ func TestJobSurvivesDisconnectAndServeRestartPlusTimeoutsAndEnvCache(t *testing.
 	if !strings.Contains(logs, "TICK1") || !strings.Contains(logs, "TICK2") || !strings.Contains(logs, "TICK3") {
 		t.Fatalf("recovered job logs missing ticks: %q", logs)
 	}
+
+	t.Run("PTY", func(t *testing.T) {
+		if pty := platform.ProbeHostService().PTY; pty.State != protocol.CapAvailable {
+			t.Skip(pty.Reason)
+		}
+		var ptyJob protocol.JobStartResult
+		err := sess2.Call(ctx, "job.start", protocol.JobStartParams{
+			RequestID: "pty-output", Workspace: "envproj", Command: "echo RWD_PTY_MARKER", PTY: true,
+			WaitTimeoutMs: 5000, ExecutionTimeoutMs: 4000,
+		}, &ptyJob)
+		if err != nil || ptyJob.Job.State != protocol.JobStateSucceeded {
+			t.Fatalf("PTY job: %+v, %v", ptyJob, err)
+		}
+		var logs protocol.JobLogsResult
+		if err := sess2.Call(ctx, "job.logs", protocol.JobLogsParams{JobID: ptyJob.Job.JobID}, &logs); err != nil ||
+			logs.Stream != "pty" || !strings.Contains(logs.Data, "RWD_PTY_MARKER") {
+			t.Fatalf("read PTY logs: %+v, %v", logs, err)
+		}
+	})
 
 	// 3. execution_timeout_ms -> E_EXEC_TIMEOUT (applied) with terminal state and tail output.
 	var longCmd string

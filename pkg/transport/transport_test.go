@@ -185,7 +185,7 @@ func TestParseSSHConfigAndHostPath(t *testing.T) {
 	dir := t.TempDir()
 	cfg := filepath.Join(dir, "config")
 	content := `
-Host gpu-01
+Host gpu-01 gpu-alias
     HostName 10.0.0.10
     User alice
     Port 2222
@@ -205,7 +205,8 @@ Host *
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(hosts) != 2 || hosts[0].Alias != "gpu-01" || hosts[0].ProxyJump != "bastion" || hosts[1].Alias != "win-dev" {
+	if len(hosts) != 3 || hosts[0].Alias != "gpu-01" || hosts[0].ProxyJump != "bastion" ||
+		hosts[1].Alias != "gpu-alias" || hosts[1].HostName != "10.0.0.10" || hosts[2].Alias != "win-dev" {
 		t.Fatalf("unexpected parsed hosts: %+v", hosts)
 	}
 
@@ -215,6 +216,76 @@ Host *
 	}
 	if _, _, ok := ParseHostPath(`D:\code\local.txt`); ok {
 		t.Fatalf("local Windows drive path should not parse as host:path")
+	}
+}
+
+func TestPortForwardPreservesHalfCloseAndStopsWithSession(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	target, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Close()
+	go func() {
+		conn, err := target.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		data, err := io.ReadAll(conn)
+		if err == nil {
+			_, _ = conn.Write(append([]byte("reply:"), data...))
+		}
+	}()
+
+	serverPipe, clientPipe := net.Pipe()
+	defer clientPipe.Close()
+	defer serverPipe.Close()
+	go ServeYamux(ctx, serverPipe, nil, func(ctx context.Context, _ protocol.StreamHeader, stream *BufferedRWC) {
+		var dialer net.Dialer
+		conn, err := dialer.DialContext(ctx, "tcp", target.Addr().String())
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		if WriteStreamAck(stream, protocol.StreamAck{OK: true}) == nil {
+			ProxyTCPStream(ctx, conn.(*net.TCPConn), stream)
+		}
+	})
+	client, err := NewClientSession(clientPipe, &protocol.HandshakeMeta{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	forward, err := StartPortForward(ctx, client, "127.0.0.1:0", target.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer forward.Close()
+	var dialer net.Dialer
+	conn, err := dialer.DialContext(ctx, "tcp", forward.ListenAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.WriteString(conn, "request"); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	reply, err := io.ReadAll(conn)
+	if err != nil || string(reply) != "reply:request" {
+		t.Fatalf("forwarded response: %q, %v", reply, err)
+	}
+	_ = client.Close()
+	select {
+	case <-forward.Done():
+	case <-ctx.Done():
+		t.Fatal("forward stayed open after the session closed")
 	}
 }
 
@@ -262,6 +333,7 @@ func TestBootstrapCacheAndSSHExitClassification(t *testing.T) {
 		{127, "not found", true}, {49, "not found", true}, {9009, "not found", true},
 		{1, "'rwd' is not recognized as an internal or external command", true},
 		{1, "FullyQualifiedErrorId : CommandNotFoundException", true},
+		{1, "rwd: The term 'rwd' is not recognized as a name of a cmdlet, function, script file, or executable program.", true},
 	} {
 		if got := canBootstrap(&commandExitError{cause: io.EOF, exitCode: c.code, stderr: c.stderr}, "rwd"); got != c.want {
 			t.Errorf("exit %d, %q: bootstrap=%v", c.code, c.stderr, got)

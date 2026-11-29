@@ -1,9 +1,12 @@
 package platform
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -13,6 +16,8 @@ import (
 
 	"github.com/infini-remote/infini-remote/pkg/protocol"
 )
+
+var ErrServeLockBusy = errors.New("serve state is already locked")
 
 // SelfBinaryHash identifies the running rwd image in handshakes and GUI worker pings.
 var SelfBinaryHash = sync.OnceValue(func() string {
@@ -44,6 +49,10 @@ type CommitRequest struct {
 	WorkspaceRoot string
 	RelPath       string
 	Data          []byte
+	// Source is used for a streamed commit in place of Data.
+	Source        io.Reader
+	SourceSize    int64
+	SourceSHA256  string
 	ExpectedHash  string
 	ExpectAbsent  bool
 	CreateParents bool
@@ -168,6 +177,58 @@ func (pl *PathLocker) Lock(key string) func() {
 func SHA256Hex(b []byte) string {
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
+}
+
+// OpenDiagnosticLog keeps one previous generation when a daemon reopens its log.
+func OpenDiagnosticLog(name string) (*os.File, error) {
+	const rotateSize = 8 << 20
+	if st, err := os.Lstat(name); err == nil {
+		if !st.Mode().IsRegular() {
+			return nil, fmt.Errorf("diagnostic log is not a regular file: %s", name)
+		}
+		if st.Size() >= rotateSize {
+			_ = os.Rename(name, name+".1")
+		}
+	}
+	return os.OpenFile(name, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+}
+
+func writeCommitContent(dst io.Writer, req CommitRequest) (string, int64, error) {
+	if req.Source == nil {
+		n, err := io.Copy(dst, bytes.NewReader(req.Data))
+		return SHA256Hex(req.Data), n, err
+	}
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(dst, h), io.LimitReader(req.Source, req.SourceSize))
+	if err != nil {
+		return "", n, err
+	}
+	hash := hex.EncodeToString(h.Sum(nil))
+	if n != req.SourceSize || (req.SourceSHA256 != "" && hash != req.SourceSHA256) {
+		return "", n, protocol.ConflictError(fmt.Sprintf("upload verification failed (%d of %d bytes)", n, req.SourceSize),
+			map[string]any{"actual_hash": hash, "expected_hash": req.SourceSHA256})
+	}
+	return hash, n, nil
+}
+
+func hashCommitTarget(root *os.Root, rel string) (string, error) {
+	st, err := root.Lstat(rel)
+	if err != nil {
+		return "", err
+	}
+	if !st.Mode().IsRegular() {
+		return "", fmt.Errorf("target %q is not a regular file", rel)
+	}
+	f, err := root.Open(rel)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // CleanupOldBootstrappedBinaries removes older hash-versioned rwd executables in

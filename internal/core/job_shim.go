@@ -75,6 +75,7 @@ func RunJobShim(jobDir string) error {
 	if err := json.Unmarshal(raw, &spec); err != nil {
 		return fmt.Errorf("parse job spec: %w", err)
 	}
+	_ = os.Remove(specPath)
 
 	startedAt := time.Now().UTC()
 	var (

@@ -221,28 +221,40 @@ func (c *ClientSession) Call(ctx context.Context, method string, params any, out
 
 // OpenDataStream opens a dedicated yamux binary stream with header/ack handshake.
 func (c *ClientSession) OpenDataStream(hdr protocol.StreamHeader) (*BufferedRWC, protocol.StreamAck, error) {
+	return c.OpenDataStreamContext(context.Background(), hdr)
+}
+
+// OpenDataStreamContext binds the stream handshake and I/O to ctx.
+func (c *ClientSession) OpenDataStreamContext(ctx context.Context, hdr protocol.StreamHeader) (*BufferedRWC, protocol.StreamAck, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, protocol.StreamAck{}, err
+	}
 	stream, err := c.session.OpenStream()
 	if err != nil {
 		return nil, protocol.StreamAck{}, err
 	}
-	if err := WriteStreamHeader(stream, hdr); err != nil {
+	stop := context.AfterFunc(ctx, func() {
+		_ = stream.SetDeadline(time.Now())
 		_ = stream.Close()
+	})
+	data := &BufferedRWC{BR: bufio.NewReaderSize(stream, 64*1024), W: stream, Closer: stream, stop: stop}
+	if err := WriteStreamHeader(stream, hdr); err != nil {
+		_ = data.Close()
 		return nil, protocol.StreamAck{}, err
 	}
-	br := bufio.NewReaderSize(stream, 64*1024)
-	ack, err := ReadStreamAck(br)
+	ack, err := ReadStreamAck(data.BR)
 	if err != nil {
-		_ = stream.Close()
+		_ = data.Close()
 		return nil, protocol.StreamAck{}, err
 	}
 	if !ack.OK {
-		_ = stream.Close()
+		_ = data.Close()
 		if ack.Error != nil {
 			return nil, ack, ack.Error
 		}
 		return nil, ack, fmt.Errorf("stream %s rejected", hdr.Type)
 	}
-	return &BufferedRWC{BR: br, W: stream, Closer: stream}, ack, nil
+	return data, ack, nil
 }
 
 func (c *ClientSession) IsClosed() bool {
@@ -280,11 +292,14 @@ func ServeYamux(ctx context.Context, rwc io.ReadWriteCloser, rpcHandler RPCHandl
 	if err != nil {
 		return fmt.Errorf("yamux server: %w", err)
 	}
-	defer sess.Close()
-
-	go func() {
-		<-ctx.Done()
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(ctx, func() { _ = sess.Close() })
+	var active sync.WaitGroup
+	defer func() {
+		stop()
+		cancel()
 		_ = sess.Close()
+		active.Wait()
 	}()
 
 	for {
@@ -295,7 +310,7 @@ func ServeYamux(ctx context.Context, rwc io.ReadWriteCloser, rpcHandler RPCHandl
 			}
 			return err
 		}
-		go handleServerStream(ctx, stream, rpcHandler, streamHandler)
+		active.Go(func() { handleServerStream(ctx, stream, rpcHandler, streamHandler) })
 	}
 }
 

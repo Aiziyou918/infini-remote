@@ -44,6 +44,7 @@ type BufferedRWC struct {
 	BR     *bufio.Reader
 	W      io.Writer
 	Closer io.Closer
+	stop   func() bool
 }
 
 func (b *BufferedRWC) Read(p []byte) (int, error) {
@@ -55,6 +56,9 @@ func (b *BufferedRWC) Write(p []byte) (int, error) {
 }
 
 func (b *BufferedRWC) Close() error {
+	if b.stop != nil {
+		b.stop()
+	}
 	if b.Closer != nil {
 		return b.Closer.Close()
 	}

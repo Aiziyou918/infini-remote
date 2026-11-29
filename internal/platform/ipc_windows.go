@@ -4,20 +4,23 @@ package platform
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"os/user"
+	"path/filepath"
 	"runtime"
+	"unsafe"
 
 	"github.com/Microsoft/go-winio"
 	"golang.org/x/sys/windows"
 )
 
 var (
-	advapi32DLL                 = windows.NewLazySystemDLL("advapi32.dll")
-	procImpersonateNamedPipe    = advapi32DLL.NewProc("ImpersonateNamedPipeClient")
-	procRevertToSelf            = advapi32DLL.NewProc("RevertToSelf")
+	advapi32DLL              = windows.NewLazySystemDLL("advapi32.dll")
+	procImpersonateNamedPipe = advapi32DLL.NewProc("ImpersonateNamedPipeClient")
+	procRevertToSelf         = advapi32DLL.NewProc("RevertToSelf")
 )
 
 func CurrentUserIdentity() (UserIdentity, error) {
@@ -82,7 +85,96 @@ func (w *winLocalIPC) Listen(endpoint string) (net.Listener, error) {
 }
 
 func (w *winLocalIPC) Dial(ctx context.Context, endpoint string) (net.Conn, error) {
-	return winio.DialPipeContext(ctx, endpoint)
+	conn, err := winio.DialPipeContext(ctx, endpoint)
+	if err != nil {
+		return nil, err
+	}
+	if err := verifyWinPipeServer(conn); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("cannot verify named pipe server: %w", err)
+	}
+	return conn, nil
+}
+
+func verifyWinPipeServer(conn net.Conn) error {
+	pipe, ok := conn.(fdProvider)
+	if !ok {
+		return os.ErrPermission
+	}
+	var pid uint32
+	if err := windows.GetNamedPipeServerProcessId(windows.Handle(pipe.Fd()), &pid); err != nil {
+		return err
+	}
+	process, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(process)
+	var token windows.Token
+	if err := windows.OpenProcessToken(process, windows.TOKEN_QUERY, &token); err != nil {
+		return err
+	}
+	defer token.Close()
+	peer, err := token.GetTokenUser()
+	if err != nil {
+		return err
+	}
+	self, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return err
+	}
+	if !peer.User.Sid.Equals(self.User.Sid) {
+		return os.ErrPermission
+	}
+	return nil
+}
+
+func LockServe(stateDir string) (*os.File, error) {
+	file, err := os.OpenFile(filepath.Join(stateDir, "serve.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	var overlapped windows.Overlapped
+	if err := windows.LockFileEx(windows.Handle(file.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &overlapped); err != nil {
+		_ = file.Close()
+		if errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
+			return nil, ErrServeLockBusy
+		}
+		return nil, fmt.Errorf("lock serve state: %w", err)
+	}
+	return file, nil
+}
+
+func EnsureStateDir(stateDir string) error {
+	if st, err := os.Stat(stateDir); err == nil {
+		if !st.IsDir() {
+			return fmt.Errorf("state path is not a directory: %s", stateDir)
+		}
+		return nil
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(stateDir), 0700); err != nil {
+		return err
+	}
+	id, err := CurrentUserIdentity()
+	if err != nil {
+		return err
+	}
+	sd, err := windows.SecurityDescriptorFromString("D:P(A;OICI;GA;;;" + id.UserID + ")")
+	if err != nil {
+		return err
+	}
+	name, err := windows.UTF16PtrFromString(stateDir)
+	if err != nil {
+		return err
+	}
+	attributes := windows.SecurityAttributes{SecurityDescriptor: sd}
+	attributes.Length = uint32(unsafe.Sizeof(attributes))
+	if err := windows.CreateDirectory(name, &attributes); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	return nil
 }
 
 type peerVerifiedWinListener struct {

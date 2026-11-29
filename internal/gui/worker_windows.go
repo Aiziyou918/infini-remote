@@ -14,7 +14,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 	"unsafe"
 
@@ -837,7 +836,10 @@ func (b *windowsBackend) checkUIPI(hwnd uintptr) error {
 	defer windows.CloseHandle(hProc)
 	var tok windows.Token
 	if err := windows.OpenProcessToken(hProc, windows.TOKEN_QUERY, &tok); err != nil {
-		return nil
+		return protocol.CapabilityUnavailableError("gui_input", protocol.CapabilityStatus{
+			State:  protocol.CapPermissionRequired,
+			Reason: "cannot verify the target process token",
+		})
 	}
 	defer tok.Close()
 	if tok.IsElevated() {
@@ -879,21 +881,18 @@ func getClassName(hwnd uintptr) string {
 
 func findWindowByTitle(substr string) (uintptr, string, protocol.Rect, bool) {
 	want := strings.ToLower(substr)
-	var foundHwnd uintptr
-	var foundTitle string
-	var foundRect protocol.Rect
 
-	cb := syscall.NewCallback(func(hwnd uintptr, lParam uintptr) uintptr {
+	for _, hwnd := range topLevelWindows() {
 		if getClassName(hwnd) == leaseOverlayClassName {
-			return 1
+			continue
 		}
 		vis, _, _ := procIsWindowVisible.Call(hwnd)
 		if vis == 0 {
-			return 1
+			continue
 		}
 		title := getWindowText(hwnd)
 		if title == "" {
-			return 1
+			continue
 		}
 		if strings.Contains(strings.ToLower(title), want) {
 			var wr winRect
@@ -901,40 +900,36 @@ func findWindowByTitle(substr string) (uintptr, string, protocol.Rect, bool) {
 				w := int(wr.Right - wr.Left)
 				h := int(wr.Bottom - wr.Top)
 				if w > 0 && h > 0 {
-					foundHwnd = hwnd
-					foundTitle = title
-					foundRect = protocol.Rect{X: int(wr.Left), Y: int(wr.Top), W: w, H: h}
-					return 0
+					return hwnd, title, protocol.Rect{X: int(wr.Left), Y: int(wr.Top), W: w, H: h}, true
 				}
 			}
 		}
-		return 1
-	})
-	procEnumWindows.Call(cb, 0)
-	return foundHwnd, foundTitle, foundRect, foundHwnd != 0
+	}
+	return 0, "", protocol.Rect{}, false
 }
 
 func enumerateControls(rootHwnd uintptr, origin protocol.Rect, imgW, imgH int) []StoredControl {
 	var ctrls []StoredControl
-	idx := 0
 	layout := &CapturedSnapshot{ScreenBounds: origin, ImageWidth: imgW, ImageHeight: imgH}
 
-	cb := syscall.NewCallback(func(hwnd uintptr, lParam uintptr) uintptr {
+	var handles []uintptr
+	procEnumChildWindows.Call(rootHwnd, collectWindowHandle, uintptr(unsafe.Pointer(&handles)))
+	for _, hwnd := range handles {
 		if len(ctrls) >= 80 {
-			return 0
+			break
 		}
 		vis, _, _ := procIsWindowVisible.Call(hwnd)
 		if vis == 0 {
-			return 1
+			continue
 		}
 		var wr winRect
 		if r, _, _ := procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&wr))); r == 0 {
-			return 1
+			continue
 		}
 		w := int(wr.Right - wr.Left)
 		h := int(wr.Bottom - wr.Top)
 		if w <= 2 || h <= 2 {
-			return 1
+			continue
 		}
 		cls := getClassName(hwnd)
 		role := inferWinRole(cls)
@@ -943,7 +938,7 @@ func enumerateControls(rootHwnd uintptr, origin protocol.Rect, imgW, imgH int) [
 			const esPassword = 0x20
 			style, _, _ := procGetWindowLongPtrW.Call(hwnd, gwlStyle)
 			if style&esPassword != 0 {
-				return 1
+				continue
 			}
 		}
 		name := getControlTextSafe(hwnd)
@@ -952,11 +947,10 @@ func enumerateControls(rootHwnd uintptr, origin protocol.Rect, imgW, imgH int) [
 			value, valueTruncated = getControlTextBounded(hwnd, maxObservedControlValue)
 		}
 		en, _, _ := procIsWindowEnabled.Call(hwnd)
-		idx++
 		ctrls = append(ctrls, StoredControl{
 			Handle: hwnd,
 			Public: protocol.GUIControl{
-				Ref:            fmt.Sprintf("c%d", idx),
+				Ref:            fmt.Sprintf("c%d", len(ctrls)+1),
 				Name:           name,
 				Role:           role,
 				Class:          cls,
@@ -966,9 +960,7 @@ func enumerateControls(rootHwnd uintptr, origin protocol.Rect, imgW, imgH int) [
 				Enabled:        en != 0,
 			},
 		})
-		return 1
-	})
-	procEnumChildWindows.Call(rootHwnd, cb, 0)
+	}
 	return ctrls
 }
 

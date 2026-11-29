@@ -65,7 +65,7 @@ func dialOrStartServe(ctx context.Context, ipc platform.LocalIPC, stateDir, ep s
 	}
 
 	// Auto-spawn detached `rwd serve --state-dir <stateDir>`.
-	if err := os.MkdirAll(stateDir, 0700); err != nil {
+	if err := platform.EnsureStateDir(stateDir); err != nil {
 		return nil, err
 	}
 	exe, err := os.Executable()

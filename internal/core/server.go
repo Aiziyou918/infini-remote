@@ -14,7 +14,9 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 
@@ -37,9 +39,7 @@ type Server struct {
 	ledger    *Ledger
 	guiMgr    *gui.Manager
 
-	transferMu sync.Mutex
-	uploads    map[string]*uploadSession
-	downloads  map[string]*downloadSession
+	stagingLocks *platform.PathLocker
 
 	// Optional hook for fault-injection tests (e.g. crash between side effect and ledger commit).
 	OnBeforeJobLedgerFinish func(jobID string) error
@@ -47,9 +47,15 @@ type Server struct {
 	shutdownCancel context.CancelFunc
 }
 
+type transferStateKey struct{}
+
+type connectionTransfers struct {
+	mu        sync.Mutex
+	uploads   map[string]*uploadSession
+	downloads map[string]*downloadSession
+}
+
 type uploadSession struct {
-	Token         string
-	Workspace     string
 	WorkspaceRoot string
 	RelPath       string
 	TempPath      string
@@ -59,7 +65,6 @@ type uploadSession struct {
 }
 
 type downloadSession struct {
-	Token         string
 	WorkspaceRoot string
 	RelPath       string
 	Size          int64
@@ -80,16 +85,15 @@ func NewServer(stateDir string) (*Server, error) {
 	committer := platform.NewFileCommitter()
 
 	s := &Server{
-		StateDir:  stateDir,
-		SelfBin:   exe,
-		StartedAt: time.Now().UTC(),
-		ipc:       ipc,
-		committer: committer,
-		wsMgr:     workspace.NewManager(committer),
-		ledger:    ledger,
-		guiMgr:    gui.NewManager(stateDir, ipc),
-		uploads:   make(map[string]*uploadSession),
-		downloads: make(map[string]*downloadSession),
+		StateDir:     stateDir,
+		SelfBin:      exe,
+		StartedAt:    time.Now().UTC(),
+		ipc:          ipc,
+		committer:    committer,
+		wsMgr:        workspace.NewManager(committer),
+		ledger:       ledger,
+		guiMgr:       gui.NewManager(stateDir, ipc),
+		stagingLocks: platform.NewPathLocker(),
 	}
 	return s, nil
 }
@@ -133,28 +137,37 @@ func (s *Server) RecoverOnStartup(ctx context.Context) error {
 
 // Serve listens on the user-private LocalIPC endpoint, emits handshake + serves yamux on each accepted connection.
 func (s *Server) Serve(ctx context.Context) error {
-	if err := s.RecoverOnStartup(ctx); err != nil {
-		return err
-	}
-	platform.CleanupOldBootstrappedBinaries(s.SelfBin)
 	ep, err := platform.ServeEndpoint(s.StateDir)
 	if err != nil {
 		return err
 	}
+	lock, err := s.lockServeState(ctx, ep)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	ln, err := s.ipc.Listen(ep)
 	if err != nil {
 		return err
 	}
 	defer ln.Close()
+	if err := s.RecoverOnStartup(ctx); err != nil {
+		return err
+	}
+	if runtime.GOOS == "windows" {
+		platform.CleanupOldBootstrappedBinaries(s.SelfBin)
+	}
 
 	sctx, cancel := context.WithCancel(ctx)
 	s.shutdownCancel = cancel
-	defer cancel()
-
-	go func() {
-		<-sctx.Done()
-		_ = ln.Close()
+	stop := context.AfterFunc(sctx, func() { _ = ln.Close() })
+	var active sync.WaitGroup
+	defer func() {
+		cancel()
+		active.Wait()
+		stop()
 	}()
+	active.Go(func() { s.expireStagedUploads(sctx) })
 
 	for {
 		conn, err := ln.Accept()
@@ -164,16 +177,46 @@ func (s *Server) Serve(ctx context.Context) error {
 			}
 			return err
 		}
-		go s.serveConnection(sctx, conn)
+		active.Go(func() { s.serveConnection(sctx, conn) })
+	}
+}
+
+func (s *Server) lockServeState(ctx context.Context, endpoint string) (*os.File, error) {
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	for {
+		lock, err := platform.LockServe(s.StateDir)
+		if !errors.Is(err, platform.ErrServeLockBusy) {
+			return lock, err
+		}
+		probe, stop := context.WithTimeout(ctx, 50*time.Millisecond)
+		conn, dialErr := s.ipc.Dial(probe, endpoint)
+		stop()
+		if dialErr == nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, err
+		case <-time.After(50 * time.Millisecond):
+		}
 	}
 }
 
 func (s *Server) serveConnection(ctx context.Context, conn net.Conn) {
 	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	meta := s.handshakeMeta(ctx)
 	if err := transport.WriteHandshake(conn, meta); err != nil {
 		return
 	}
+	_ = conn.SetWriteDeadline(time.Time{})
+	ctx = context.WithValue(ctx, transferStateKey{}, &connectionTransfers{
+		uploads: make(map[string]*uploadSession), downloads: make(map[string]*downloadSession),
+	})
 	_ = transport.ServeYamux(ctx, conn, s.handleRPC, s.handleDataStream)
 }
 
@@ -259,7 +302,7 @@ func (s *Server) handleRPC(ctx context.Context, method string, raw json.RawMessa
 		if err != nil {
 			return nil, err
 		}
-		return s.wsMgr.Read(ws.Info.RootPath, p)
+		return s.wsMgr.ReadContext(ctx, ws.Info.RootPath, p)
 	case "fs.edit":
 		var p protocol.FSEditParams
 		if err := decodeParams(raw, &p); err != nil {
@@ -353,13 +396,13 @@ func (s *Server) handleRPC(ctx context.Context, method string, raw json.RawMessa
 		if err := decodeParams(raw, &p); err != nil {
 			return nil, err
 		}
-		return s.rpcUploadInit(p)
+		return s.rpcUploadInit(ctx, p)
 	case "transfer.download_init":
 		var p protocol.TransferInitParams
 		if err := decodeParams(raw, &p); err != nil {
 			return nil, err
 		}
-		return s.rpcDownloadInit(p)
+		return s.rpcDownloadInit(ctx, p)
 	case "artifact.register":
 		var p protocol.ArtifactRegisterParams
 		if err := decodeParams(raw, &p); err != nil {
@@ -381,7 +424,7 @@ func (s *Server) handleRPC(ctx context.Context, method string, raw json.RawMessa
 		if err := decodeParams(raw, &p); err != nil {
 			return nil, err
 		}
-		return s.rpcArtifactDownloadInit(p)
+		return s.rpcArtifactDownloadInit(ctx, p)
 
 	// GUI (R8)
 	case "gui.status":
@@ -842,30 +885,16 @@ func (s *Server) rpcJobLogs(ctx context.Context, p protocol.JobLogsParams) (*pro
 	if updated != nil {
 		j = updated
 	}
-	streamName := p.Stream
-	if streamName == "" {
-		if j.Info.PTY {
-			streamName = "pty"
-		} else {
-			streamName = "stdout"
-		}
-	}
-	var logFile string
-	switch streamName {
-	case "stdout":
-		logFile = filepath.Join(j.LogDir, "stdout.log")
-	case "stderr":
-		logFile = filepath.Join(j.LogDir, "stderr.log")
-	case "pty":
-		logFile = filepath.Join(j.LogDir, "pty.log")
-	default:
-		return nil, protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, "invalid stream: "+streamName, "Use stdout, stderr, or pty.", nil)
+	streamName, logFile, err := jobLogPath(j, p.Stream)
+	if err != nil {
+		return nil, err
 	}
 
 	maxBytes := p.MaxBytes
 	if maxBytes <= 0 {
 		maxBytes = 64 * 1024
 	}
+	maxBytes = min(maxBytes, 1<<20)
 	cursor := p.Cursor
 	if cursor < 0 {
 		cursor = 0
@@ -882,12 +911,12 @@ func (s *Server) rpcJobLogs(ctx context.Context, p protocol.JobLogsParams) (*pro
 		}
 		size = st.Size()
 		if cursor < size {
-			data = make([]byte, min(int64(maxBytes), size-cursor))
+			data = make([]byte, min(int64(maxBytes+utf8.UTFMax-1), size-cursor))
 			n, err := f.ReadAt(data, cursor)
 			if err != nil && !errors.Is(err, io.EOF) {
 				return nil, err
 			}
-			data = data[:n]
+			data = logPage(data[:n], maxBytes, isTerminalJobState(j.Info.State))
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
@@ -903,6 +932,50 @@ func (s *Server) rpcJobLogs(ctx context.Context, p protocol.JobLogsParams) (*pro
 		EOF:        eof,
 		JobState:   j.Info.State,
 	}, nil
+}
+
+func jobLogPath(j *StoredJob, streamName string) (name, file string, err error) {
+	if streamName == "" {
+		if j.Info.PTY {
+			streamName = "pty"
+		} else {
+			streamName = "stdout"
+		}
+	}
+	var logFile string
+	switch streamName {
+	case "stdout":
+		logFile = filepath.Join(j.LogDir, "stdout.log")
+	case "stderr":
+		logFile = filepath.Join(j.LogDir, "stderr.log")
+	case "pty":
+		logFile = filepath.Join(j.LogDir, "pty.log")
+	default:
+		return "", "", protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, "invalid stream: "+streamName, "Use stdout, stderr, or pty.", nil)
+	}
+
+	return streamName, logFile, nil
+}
+
+func logPage(data []byte, limit int, terminal bool) []byte {
+	end := min(len(data), limit)
+	for start := end - 1; start >= 0 && end-start <= utf8.UTFMax; start-- {
+		if !utf8.RuneStart(data[start]) {
+			continue
+		}
+		if !terminal && !utf8.FullRune(data[start:]) {
+			return data[:start]
+		}
+		_, width := utf8.DecodeRune(data[start:])
+		if start+width > end {
+			if start == 0 {
+				return data[:width]
+			}
+			return data[:start]
+		}
+		break
+	}
+	return data[:end]
 }
 
 func (s *Server) rpcJobCancel(ctx context.Context, jobID string) (*protocol.JobInfo, error) {
@@ -964,10 +1037,9 @@ func (s *Server) rpcJobInput(ctx context.Context, p protocol.JobInputParams) (ma
 }
 
 func (s *Server) reconcileJob(ctx context.Context, j *StoredJob) (*StoredJob, error) {
-	if isTerminalJobState(j.Info.State) {
+	if isTerminalJobState(j.Info.State) && j.Info.State != protocol.JobStateUnknown {
 		return j, nil
 	}
-
 	// 1. Authoritative exit.json written atomically by job-shim.
 	if rec, err := readJobExitRecord(j.LogDir); err == nil && rec != nil && rec.JobToken == j.JobToken {
 		ec := rec.ExitCode
@@ -984,18 +1056,22 @@ func (s *Server) reconcileJob(ctx context.Context, j *StoredJob) (*StoredJob, er
 	// 2. Query live shim LocalIPC endpoint and verify job_token (prevents PID reuse confusion).
 	pctx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
 	resp, err := callShimControl(pctx, s.ipc, j.ShimEndpoint, shimControlRequest{Action: "status"})
+	probeExpired := pctx.Err() != nil
 	cancel()
 	if err == nil && resp != nil && resp.OK && resp.JobToken == j.JobToken {
-		j.Info.PID = resp.PID
 		if resp.Running {
+			if j.Info.State != protocol.JobStateRunning || j.Info.PID != resp.PID {
+				_ = s.ledger.UpdateJobState(j.Info.JobID, protocol.JobStateRunning, resp.PID, nil, "", nil)
+			}
 			j.Info.State = protocol.JobStateRunning
-			_ = s.ledger.UpdateJobState(j.Info.JobID, protocol.JobStateRunning, resp.PID, nil, "", nil)
+			j.Info.PID = resp.PID
 			return j, nil
 		}
 		if resp.ExitCode != nil {
 			now := time.Now().UTC()
 			_ = s.ledger.UpdateJobState(j.Info.JobID, resp.State, resp.PID, resp.ExitCode, resp.ExitReason, &now)
 			j.Info.State = resp.State
+			j.Info.PID = resp.PID
 			j.Info.ExitCode = resp.ExitCode
 			j.Info.ExitReason = resp.ExitReason
 			j.Info.FinishedAt = &now
@@ -1018,6 +1094,10 @@ func (s *Server) reconcileJob(ctx context.Context, j *StoredJob) (*StoredJob, er
 
 	// 4. Allow the shim time to open its control socket before checking the child.
 	if time.Since(j.Info.StartedAt) < 1500*time.Millisecond {
+		return j, nil
+	}
+	missing := errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED)
+	if !missing || probeExpired || ctx.Err() != nil || j.Info.State == protocol.JobStateUnknown || platform.IsProcessAlive(j.Info.PID) {
 		return j, nil
 	}
 
@@ -1053,7 +1133,10 @@ func isTerminalJobState(st protocol.JobState) bool {
 
 // ---- Transfer & Artifact RPCs ----
 
-func (s *Server) rpcUploadInit(p protocol.TransferInitParams) (*protocol.TransferInitResult, error) {
+func (s *Server) rpcUploadInit(ctx context.Context, p protocol.TransferInitParams) (*protocol.TransferInitResult, error) {
+	if p.Size < 0 {
+		return nil, protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, "upload size must be nonnegative", "", nil)
+	}
 	ws, err := s.requireWorkspace(p.Workspace)
 	if err != nil {
 		return nil, err
@@ -1068,7 +1151,7 @@ func (s *Server) rpcUploadInit(p protocol.TransferInitParams) (*protocol.Transfe
 	}
 
 	// Deterministic staging token when resuming by request_id.
-	token := "up-" + uuid.NewString()[:12]
+	token := "up-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
 	if p.Resume && p.RequestID != "" {
 		sum := sha256.Sum256([]byte(p.Workspace + ":" + rel + ":" + p.RequestID))
 		token = "up-" + hex.EncodeToString(sum[:8])
@@ -1083,10 +1166,9 @@ func (s *Server) rpcUploadInit(p protocol.TransferInitParams) (*protocol.Transfe
 		_ = os.Remove(tmpPath)
 	}
 
-	s.transferMu.Lock()
-	s.uploads[token] = &uploadSession{
-		Token:         token,
-		Workspace:     p.Workspace,
+	transfers := ctx.Value(transferStateKey{}).(*connectionTransfers)
+	transfers.mu.Lock()
+	transfers.uploads[token] = &uploadSession{
 		WorkspaceRoot: ws.Info.RootPath,
 		RelPath:       rel,
 		TempPath:      tmpPath,
@@ -1094,7 +1176,7 @@ func (s *Server) rpcUploadInit(p protocol.TransferInitParams) (*protocol.Transfe
 		ExpectedHash:  strings.ToLower(p.SHA256),
 		CreateParents: p.CreateParents,
 	}
-	s.transferMu.Unlock()
+	transfers.mu.Unlock()
 
 	return &protocol.TransferInitResult{
 		Token:  token,
@@ -1104,7 +1186,7 @@ func (s *Server) rpcUploadInit(p protocol.TransferInitParams) (*protocol.Transfe
 	}, nil
 }
 
-func (s *Server) rpcDownloadInit(p protocol.TransferInitParams) (*protocol.TransferInitResult, error) {
+func (s *Server) rpcDownloadInit(ctx context.Context, p protocol.TransferInitParams) (*protocol.TransferInitResult, error) {
 	ws, err := s.requireWorkspace(p.Workspace)
 	if err != nil {
 		return nil, err
@@ -1117,19 +1199,19 @@ func (s *Server) rpcDownloadInit(p protocol.TransferInitParams) (*protocol.Trans
 	if err != nil {
 		return nil, err
 	}
-	if !st.Exists || st.IsDir {
+	if !st.Exists || st.IsDir || st.SHA256 == "" {
 		return nil, protocol.NewError(protocol.ErrNotFound, false, protocol.SideEffectNone, fmt.Sprintf("download target %q not found or is directory", rel), "", nil)
 	}
 	token := "dl-" + uuid.NewString()[:12]
-	s.transferMu.Lock()
-	s.downloads[token] = &downloadSession{
-		Token:         token,
+	transfers := ctx.Value(transferStateKey{}).(*connectionTransfers)
+	transfers.mu.Lock()
+	transfers.downloads[token] = &downloadSession{
 		WorkspaceRoot: ws.Info.RootPath,
 		RelPath:       rel,
 		Size:          st.Size,
 		SHA256:        st.SHA256,
 	}
-	s.transferMu.Unlock()
+	transfers.mu.Unlock()
 	return &protocol.TransferInitResult{
 		Token:  token,
 		Size:   st.Size,
@@ -1146,7 +1228,7 @@ func (s *Server) rpcArtifactRegister(p protocol.ArtifactRegisterParams) (*protoc
 	if err != nil {
 		return nil, err
 	}
-	if !st.Exists || st.IsDir {
+	if !st.Exists || st.IsDir || st.SHA256 == "" {
 		return nil, protocol.NewError(protocol.ErrNotFound, false, protocol.SideEffectNone, "artifact file not found", "", nil)
 	}
 	art := protocol.ArtifactInfo{
@@ -1164,7 +1246,7 @@ func (s *Server) rpcArtifactRegister(p protocol.ArtifactRegisterParams) (*protoc
 	return &art, nil
 }
 
-func (s *Server) rpcArtifactDownloadInit(p protocol.ArtifactDownloadParams) (*protocol.TransferInitResult, error) {
+func (s *Server) rpcArtifactDownloadInit(ctx context.Context, p protocol.ArtifactDownloadParams) (*protocol.TransferInitResult, error) {
 	art, err := s.ledger.GetArtifact(p.ArtifactID)
 	if err != nil {
 		return nil, err
@@ -1177,15 +1259,15 @@ func (s *Server) rpcArtifactDownloadInit(p protocol.ArtifactDownloadParams) (*pr
 		return nil, err
 	}
 	token := "dl-" + uuid.NewString()[:12]
-	s.transferMu.Lock()
-	s.downloads[token] = &downloadSession{
-		Token:         token,
+	transfers := ctx.Value(transferStateKey{}).(*connectionTransfers)
+	transfers.mu.Lock()
+	transfers.downloads[token] = &downloadSession{
 		WorkspaceRoot: ws.Info.RootPath,
 		RelPath:       art.Path,
 		Size:          art.Size,
 		SHA256:        art.SHA256,
 	}
-	s.transferMu.Unlock()
+	transfers.mu.Unlock()
 	return &protocol.TransferInitResult{
 		Token:  token,
 		Offset: p.Offset,
@@ -1258,11 +1340,13 @@ func replayRecord(rec *RequestRecord, out any) error {
 func (s *Server) handleDataStream(ctx context.Context, hdr protocol.StreamHeader, stream *transport.BufferedRWC) {
 	switch hdr.Type {
 	case protocol.StreamUpload:
-		s.handleUploadStream(hdr, stream)
+		s.handleUploadStream(ctx, hdr, stream)
 	case protocol.StreamDownload:
-		s.handleDownloadStream(hdr, stream)
+		s.handleDownloadStream(ctx, hdr, stream)
+	case protocol.StreamJobLogs:
+		s.handleJobLogsStream(hdr, stream)
 	case protocol.StreamPortForward:
-		s.handlePortForwardStream(hdr, stream)
+		s.handlePortForwardStream(ctx, hdr, stream)
 	case protocol.StreamGUIImage:
 		s.handleGUIImageStream(hdr, stream)
 	default:
@@ -1273,103 +1357,138 @@ func (s *Server) handleDataStream(ctx context.Context, hdr protocol.StreamHeader
 	}
 }
 
-func (s *Server) handleUploadStream(hdr protocol.StreamHeader, stream *transport.BufferedRWC) {
-	s.transferMu.Lock()
-	up, ok := s.uploads[hdr.Token]
-	s.transferMu.Unlock()
+func (s *Server) handleUploadStream(ctx context.Context, hdr protocol.StreamHeader, stream *transport.BufferedRWC) {
+	transfers := ctx.Value(transferStateKey{}).(*connectionTransfers)
+	transfers.mu.Lock()
+	up, ok := transfers.uploads[hdr.Token]
+	delete(transfers.uploads, hdr.Token)
+	transfers.mu.Unlock()
+
+	reject := func(err error) {
+		var rpcErr *protocol.RPCError
+		if !errors.As(err, &rpcErr) {
+			rpcErr = protocol.NewError(protocol.ErrInternal, false, protocol.SideEffectNone, err.Error(), "", nil)
+		}
+		_ = transport.WriteStreamAck(stream, protocol.StreamAck{Error: rpcErr})
+	}
 	if !ok {
-		_ = transport.WriteStreamAck(stream, protocol.StreamAck{
-			OK:    false,
-			Error: protocol.NewError(protocol.ErrNotFound, false, protocol.SideEffectNone, "upload token not found", "", nil),
-		})
+		reject(protocol.NewError(protocol.ErrNotFound, false, protocol.SideEffectNone, "upload token not found", "", nil))
+		return
+	}
+	if hdr.Offset < 0 || hdr.Offset > up.ExpectedSize || hdr.Size != up.ExpectedSize-hdr.Offset {
+		reject(protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, "upload offset or size disagrees with initialization", "", nil))
 		return
 	}
 
-	flags := os.O_CREATE | os.O_WRONLY
-	if hdr.Offset == 0 {
-		flags |= os.O_TRUNC
-	}
-	f, err := os.OpenFile(up.TempPath, flags, 0600)
-	if err != nil {
-		_ = transport.WriteStreamAck(stream, protocol.StreamAck{
-			OK:    false,
-			Error: protocol.NewError(protocol.ErrInternal, false, protocol.SideEffectNone, err.Error(), "", nil),
-		})
+	unlock := s.stagingLocks.Lock(up.TempPath)
+	defer unlock()
+	if ctx.Err() != nil {
 		return
 	}
-	if hdr.Offset > 0 {
-		if _, err := f.Seek(hdr.Offset, io.SeekStart); err != nil {
-			_ = f.Close()
-			_ = transport.WriteStreamAck(stream, protocol.StreamAck{
-				OK:    false,
-				Error: protocol.NewError(protocol.ErrInternal, false, protocol.SideEffectNone, err.Error(), "", nil),
-			})
+	flags := os.O_CREATE | os.O_RDWR
+	if hdr.Offset == 0 {
+		flags |= os.O_TRUNC
+	} else {
+		st, err := os.Stat(up.TempPath)
+		if err != nil || st.Size() != hdr.Offset {
+			reject(protocol.ConflictError("staged upload changed before resuming", nil))
 			return
 		}
 	}
-
-	if err := transport.WriteStreamAck(stream, protocol.StreamAck{OK: true, Offset: hdr.Offset}); err != nil {
-		_ = f.Close()
-		return
-	}
-
-	var copyErr error
-	if hdr.Size > 0 {
-		_, copyErr = io.CopyN(f, stream, hdr.Size)
-	} else {
-		_, copyErr = io.Copy(f, stream)
-	}
-	_ = f.Sync()
-	_ = f.Close()
-	if copyErr != nil {
-		return
-	}
-
-	data, err := os.ReadFile(up.TempPath)
+	f, err := os.OpenFile(up.TempPath, flags, 0600)
 	if err != nil {
-		_ = transport.WriteStreamAck(stream, protocol.StreamAck{
-			OK:    false,
-			Error: protocol.NewError(protocol.ErrInternal, false, protocol.SideEffectNone, err.Error(), "", nil),
-		})
+		reject(err)
 		return
 	}
-	actualHash := platform.SHA256Hex(data)
-	if up.ExpectedHash != "" && actualHash != up.ExpectedHash {
-		_ = transport.WriteStreamAck(stream, protocol.StreamAck{
-			OK:    false,
-			Error: protocol.NewError(protocol.ErrConflict, true, protocol.SideEffectNone, fmt.Sprintf("upload hash mismatch: got %s want %s", actualHash, up.ExpectedHash), "Re-upload or resume missing chunks.", map[string]any{"actual_hash": actualHash, "expected_hash": up.ExpectedHash}),
-		})
+	defer f.Close()
+	if _, err := f.Seek(hdr.Offset, io.SeekStart); err != nil {
+		reject(err)
 		return
 	}
-	if _, err := s.committer.Commit(platform.CommitRequest{
+	if err := transport.WriteStreamAck(stream, protocol.StreamAck{OK: true, Offset: hdr.Offset}); err != nil {
+		return
+	}
+	_, copyErr := io.CopyN(f, stream, hdr.Size)
+	if err := errors.Join(copyErr, f.Sync()); err != nil {
+		reject(err)
+		return
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		reject(err)
+		return
+	}
+
+	result, err := s.committer.Commit(platform.CommitRequest{
 		WorkspaceRoot: up.WorkspaceRoot,
 		RelPath:       up.RelPath,
-		Data:          data,
 		CreateParents: up.CreateParents,
-	}); err != nil {
-		var re *protocol.RPCError
-		if !errors.As(err, &re) {
-			re = protocol.NewError(protocol.ErrInternal, false, protocol.SideEffectUnknown, err.Error(), "", nil)
+		Source:        f,
+		SourceSize:    up.ExpectedSize,
+		SourceSHA256:  up.ExpectedHash,
+	})
+	if err != nil {
+		var conflict *protocol.RPCError
+		if errors.As(err, &conflict) && conflict.Code == protocol.ErrConflict && conflict.Details["actual_hash"] != nil {
+			_ = f.Close()
+			_ = os.Remove(up.TempPath)
 		}
-		_ = transport.WriteStreamAck(stream, protocol.StreamAck{OK: false, Error: re})
+		reject(err)
 		return
 	}
+	_ = f.Close()
 	_ = os.Remove(up.TempPath)
-	s.transferMu.Lock()
-	delete(s.uploads, hdr.Token)
-	s.transferMu.Unlock()
-
-	_ = transport.WriteStreamAck(stream, protocol.StreamAck{
-		OK:     true,
-		Size:   int64(len(data)),
-		SHA256: actualHash,
-	})
+	_ = transport.WriteStreamAck(stream, protocol.StreamAck{OK: true, Size: result.Size, SHA256: result.NewSHA256})
 }
 
-func (s *Server) handleDownloadStream(hdr protocol.StreamHeader, stream *transport.BufferedRWC) {
-	s.transferMu.Lock()
-	dl, ok := s.downloads[hdr.Token]
-	s.transferMu.Unlock()
+func (s *Server) expireStagedUploads(ctx context.Context) {
+	ticker := time.NewTicker(time.Hour)
+	defer ticker.Stop()
+	dir := filepath.Join(s.StateDir, "staging")
+	for {
+		cutoff := time.Now().Add(-7 * 24 * time.Hour)
+		entries, _ := os.ReadDir(dir)
+		for _, entry := range entries {
+			if ctx.Err() != nil {
+				return
+			}
+			name := entry.Name()
+			if !entry.Type().IsRegular() || !strings.HasPrefix(name, "up-") || !strings.HasSuffix(name, ".part") {
+				continue
+			}
+			token := strings.TrimSuffix(strings.TrimPrefix(name, "up-"), ".part")
+			if len(token) != 12 && len(token) != 16 {
+				continue
+			}
+			if len(token) == 12 && token[8] == '-' {
+				token = token[:8] + token[9:] + "0"
+			}
+			if _, err := hex.DecodeString(token); err != nil {
+				continue
+			}
+			if info, err := entry.Info(); err != nil || !info.ModTime().Before(cutoff) {
+				continue
+			}
+			file := filepath.Join(dir, name)
+			unlock := s.stagingLocks.Lock(file)
+			if info, err := os.Lstat(file); err == nil && info.Mode().IsRegular() && info.ModTime().Before(cutoff) {
+				_ = os.Remove(file)
+			}
+			unlock()
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (s *Server) handleDownloadStream(ctx context.Context, hdr protocol.StreamHeader, stream *transport.BufferedRWC) {
+	transfers := ctx.Value(transferStateKey{}).(*connectionTransfers)
+	transfers.mu.Lock()
+	dl, ok := transfers.downloads[hdr.Token]
+	delete(transfers.downloads, hdr.Token)
+	transfers.mu.Unlock()
 	if !ok {
 		_ = transport.WriteStreamAck(stream, protocol.StreamAck{
 			OK:    false,
@@ -1425,7 +1544,55 @@ func (s *Server) handleDownloadStream(hdr protocol.StreamHeader, stream *transpo
 	_, _ = io.CopyBuffer(stream, f, buf)
 }
 
-func (s *Server) handlePortForwardStream(hdr protocol.StreamHeader, stream *transport.BufferedRWC) {
+func (s *Server) handleJobLogsStream(hdr protocol.StreamHeader, stream *transport.BufferedRWC) {
+	reject := func(err *protocol.RPCError) {
+		_ = transport.WriteStreamAck(stream, protocol.StreamAck{Error: err})
+	}
+	job, err := s.ledger.GetJob(hdr.Token)
+	if err != nil {
+		reject(protocol.NewError(protocol.ErrInternal, false, protocol.SideEffectNone, err.Error(), "", nil))
+		return
+	}
+	if job == nil {
+		reject(protocol.NewError(protocol.ErrNotFound, false, protocol.SideEffectNone, "job not found", "", nil))
+		return
+	}
+	_, fileName, err := jobLogPath(job, hdr.Target)
+	if err != nil {
+		var rpcErr *protocol.RPCError
+		errors.As(err, &rpcErr)
+		reject(rpcErr)
+		return
+	}
+	if hdr.Offset < 0 || hdr.Size < 0 {
+		reject(protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, "log stream offset and size must be nonnegative", "", nil))
+		return
+	}
+	f, err := os.Open(fileName)
+	if errors.Is(err, os.ErrNotExist) {
+		_ = transport.WriteStreamAck(stream, protocol.StreamAck{OK: true, Offset: hdr.Offset})
+		return
+	}
+	if err != nil {
+		reject(protocol.NewError(protocol.ErrInternal, false, protocol.SideEffectNone, err.Error(), "", nil))
+		return
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		reject(protocol.NewError(protocol.ErrInternal, false, protocol.SideEffectNone, err.Error(), "", nil))
+		return
+	}
+	length := max(0, info.Size()-hdr.Offset)
+	if hdr.Size > 0 {
+		length = min(length, hdr.Size)
+	}
+	if err := transport.WriteStreamAck(stream, protocol.StreamAck{OK: true, Offset: hdr.Offset, Size: length}); err == nil {
+		_, _ = io.Copy(stream, io.NewSectionReader(f, hdr.Offset, length))
+	}
+}
+
+func (s *Server) handlePortForwardStream(ctx context.Context, hdr protocol.StreamHeader, stream *transport.BufferedRWC) {
 	if hdr.Target == "" {
 		_ = transport.WriteStreamAck(stream, protocol.StreamAck{
 			OK:    false,
@@ -1433,7 +1600,8 @@ func (s *Server) handlePortForwardStream(hdr protocol.StreamHeader, stream *tran
 		})
 		return
 	}
-	remoteConn, err := net.DialTimeout("tcp", hdr.Target, 5*time.Second)
+	dialer := net.Dialer{Timeout: 5 * time.Second}
+	remoteConn, err := dialer.DialContext(ctx, "tcp", hdr.Target)
 	if err != nil {
 		_ = transport.WriteStreamAck(stream, protocol.StreamAck{
 			OK:    false,
@@ -1447,23 +1615,7 @@ func (s *Server) handlePortForwardStream(hdr protocol.StreamHeader, stream *tran
 		return
 	}
 
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		_, _ = io.Copy(remoteConn, stream)
-		if tc, ok := remoteConn.(*net.TCPConn); ok {
-			_ = tc.CloseWrite()
-		} else {
-			_ = remoteConn.Close()
-		}
-	}()
-	go func() {
-		defer wg.Done()
-		_, _ = io.Copy(stream, remoteConn)
-		_ = stream.Close()
-	}()
-	wg.Wait()
+	transport.ProxyTCPStream(ctx, remoteConn.(*net.TCPConn), stream)
 }
 
 func (s *Server) handleGUIImageStream(hdr protocol.StreamHeader, stream *transport.BufferedRWC) {

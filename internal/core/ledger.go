@@ -8,13 +8,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
 
+	"github.com/infini-remote/infini-remote/internal/platform"
 	"github.com/infini-remote/infini-remote/pkg/protocol"
 )
 
@@ -54,7 +54,7 @@ type StoredJob struct {
 }
 
 func OpenLedger(stateDir string) (*Ledger, error) {
-	if err := os.MkdirAll(stateDir, 0700); err != nil {
+	if err := platform.EnsureStateDir(stateDir); err != nil {
 		return nil, fmt.Errorf("mkdir state dir: %w", err)
 	}
 	dbPath := filepath.Join(stateDir, "ledger.db")
@@ -135,6 +135,11 @@ CREATE TABLE IF NOT EXISTS artifacts (
 	sha256      TEXT NOT NULL,
 	created_at  TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS requests_by_state ON requests (state);
+CREATE INDEX IF NOT EXISTS jobs_by_state ON jobs (state);
+CREATE INDEX IF NOT EXISTS jobs_by_start ON jobs (rtrim(started_at, 'Z'));
+CREATE INDEX IF NOT EXISTS jobs_by_workspace_start ON jobs (workspace, rtrim(started_at, 'Z'));
+CREATE INDEX IF NOT EXISTS artifacts_by_creation ON artifacts (rtrim(created_at, 'Z'));
 `
 	if _, err := db.Exec(schema); err != nil {
 		_ = db.Close()
@@ -481,8 +486,9 @@ func (l *Ledger) UpdateJobState(jobID string, state protocol.JobState, pid int, 
 		fin = finishedAt.UTC().Format(time.RFC3339Nano)
 	}
 	_, err := l.db.Exec(
-		`UPDATE jobs SET state=?, pid=CASE WHEN ?>0 THEN ? ELSE pid END, exit_code=COALESCE(?, exit_code), exit_reason=CASE WHEN ?!='' THEN ? ELSE exit_reason END, finished_at=COALESCE(?, finished_at) WHERE job_id=?`,
-		string(state), pid, pid, ec, exitReason, exitReason, fin, jobID,
+		`UPDATE jobs SET state=?, pid=CASE WHEN ?>0 THEN ? ELSE pid END, exit_code=?, exit_reason=?, finished_at=?
+		 WHERE job_id=? AND (state IN ('pending','running') OR (state='unknown' AND (? IS NOT NULL OR (?='running' AND ?>0))))`,
+		string(state), pid, pid, ec, exitReason, fin, jobID, ec, string(state), pid,
 	)
 	return err
 }
@@ -499,9 +505,9 @@ func (l *Ledger) ListJobs(workspace string, limit int) ([]StoredJob, error) {
 	var rows *sql.Rows
 	var err error
 	if workspace != "" {
-		rows, err = l.db.Query(`SELECT job_id, request_id, COALESCE(workspace,''), COALESCE(command,''), COALESCE(argv_json,''), cwd, pty, state, pid, job_token, shim_endpoint, log_dir, exit_code, COALESCE(exit_reason,''), COALESCE(survival_mode,''), started_at, COALESCE(finished_at,'') FROM jobs WHERE workspace=? ORDER BY started_at DESC LIMIT ?`, workspace, limit)
+		rows, err = l.db.Query(`SELECT job_id, request_id, COALESCE(workspace,''), COALESCE(command,''), COALESCE(argv_json,''), cwd, pty, state, pid, job_token, shim_endpoint, log_dir, exit_code, COALESCE(exit_reason,''), COALESCE(survival_mode,''), started_at, COALESCE(finished_at,'') FROM jobs WHERE workspace=? ORDER BY rtrim(started_at, 'Z') DESC LIMIT ?`, workspace, limit)
 	} else {
-		rows, err = l.db.Query(`SELECT job_id, request_id, COALESCE(workspace,''), COALESCE(command,''), COALESCE(argv_json,''), cwd, pty, state, pid, job_token, shim_endpoint, log_dir, exit_code, COALESCE(exit_reason,''), COALESCE(survival_mode,''), started_at, COALESCE(finished_at,'') FROM jobs ORDER BY started_at DESC LIMIT ?`, limit)
+		rows, err = l.db.Query(`SELECT job_id, request_id, COALESCE(workspace,''), COALESCE(command,''), COALESCE(argv_json,''), cwd, pty, state, pid, job_token, shim_endpoint, log_dir, exit_code, COALESCE(exit_reason,''), COALESCE(survival_mode,''), started_at, COALESCE(finished_at,'') FROM jobs ORDER BY rtrim(started_at, 'Z') DESC LIMIT ?`, limit)
 	}
 	if err != nil {
 		return nil, err
@@ -614,7 +620,7 @@ func (l *Ledger) ListArtifacts(workspace, jobID string) ([]protocol.ArtifactInfo
 		query += ` AND job_id=?`
 		args = append(args, jobID)
 	}
-	query += ` ORDER BY created_at DESC LIMIT 100`
+	query += ` ORDER BY rtrim(created_at, 'Z') DESC LIMIT 100`
 	rows, err := l.db.Query(query, args...)
 	if err != nil {
 		return nil, err

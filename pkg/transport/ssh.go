@@ -68,7 +68,7 @@ func parseSSHConfigRecursive(cfgPath string, visited map[string]bool, out *[]SSH
 	defer f.Close()
 
 	baseDir := filepath.Dir(abs)
-	var current []*SSHHostEntry
+	var current []int
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
@@ -100,28 +100,32 @@ func parseSSHConfigRecursive(cfgPath string, visited map[string]bool, out *[]SSH
 					continue
 				}
 				*out = append(*out, SSHHostEntry{Alias: alias})
-				current = append(current, &(*out)[len(*out)-1])
+				current = append(current, len(*out)-1)
 			}
 		case "hostname":
-			for _, e := range current {
+			for _, i := range current {
+				e := &(*out)[i]
 				if e.HostName == "" {
 					e.HostName = vals[0]
 				}
 			}
 		case "user":
-			for _, e := range current {
+			for _, i := range current {
+				e := &(*out)[i]
 				if e.User == "" {
 					e.User = vals[0]
 				}
 			}
 		case "port":
-			for _, e := range current {
+			for _, i := range current {
+				e := &(*out)[i]
 				if e.Port == "" {
 					e.Port = vals[0]
 				}
 			}
 		case "proxyjump":
-			for _, e := range current {
+			for _, i := range current {
+				e := &(*out)[i]
 				if e.ProxyJump == "" {
 					e.ProxyJump = strings.Join(vals, ",")
 				}
@@ -212,6 +216,13 @@ func Dial(ctx context.Context, opts DialOptions) (*ClientSession, error) {
 	remoteBin := opts.RemoteRWDBin
 	if remoteBin == "" {
 		remoteBin = "rwd"
+	}
+	if strings.IndexFunc(remoteBin, func(r rune) bool {
+		return !(unicode.IsLetter(r) || unicode.IsDigit(r) || strings.ContainsRune(`-._:/\`, r))
+	}) >= 0 || strings.HasPrefix(remoteBin, "-") {
+		return nil, protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone,
+			"remote rwd executable must be a shell-safe command or path",
+			"Use rwd on the remote PATH or a path without spaces and shell metacharacters.", nil)
 	}
 
 	cacheFile := bootstrapCachePath(opts)
@@ -346,7 +357,9 @@ func canBootstrap(err error, remoteBin string) bool {
 		// executable is the quoted first field even in localized diagnostics.
 		stderr := strings.ToLower(exit.stderr)
 		bin := strings.ToLower(strings.Trim(remoteBin, `"'`))
-		return strings.HasPrefix(stderr, "'"+bin+"'") || strings.Contains(stderr, "is not recognized as an internal or external command")
+		return strings.HasPrefix(stderr, "'"+bin+"'") ||
+			strings.Contains(stderr, "is not recognized as an internal or external command") ||
+			(strings.Contains(stderr, "'"+bin+"'") && strings.Contains(stderr, "is not recognized as a name of a cmdlet"))
 	}
 	return false
 }
@@ -542,7 +555,7 @@ func bootstrapRemoteRWD(ctx context.Context, opts DialOptions) (bootstrapTarget,
 		batch.WriteString(fmt.Sprintf("chmod 755 \"%s\"\n", remotePath))
 	}
 
-	sftpArgs := append([]string{"-b", "-", "-o", "BatchMode=yes"}, opts.SSHArgs...)
+	sftpArgs := append([]string{"-b", "-", "-o", "BatchMode=yes"}, sftpSSHArgs(opts.SSHArgs)...)
 	sftpArgs = append(sftpArgs, "--", opts.Host)
 	sftpCmd := exec.CommandContext(ctx, sftpBin, sftpArgs...)
 	sftpCmd.Stdin = strings.NewReader(batch.String())
@@ -554,6 +567,26 @@ func bootstrapRemoteRWD(ctx context.Context, opts DialOptions) (bootstrapTarget,
 		return bootstrapTarget{}, fmt.Errorf("uploaded rwd binary failed remote SHA-256 verification (%s)", fullHash)
 	}
 	return installed, nil
+}
+
+func sftpSSHArgs(sshArgs []string) []string {
+	args := make([]string, 0, len(sshArgs))
+	nextIsValue := false
+	for _, arg := range sshArgs {
+		if nextIsValue {
+			args = append(args, arg)
+			nextIsValue = false
+			continue
+		}
+		if strings.HasPrefix(arg, "-p") {
+			nextIsValue = arg == "-p"
+			arg = "-P" + arg[2:]
+		} else {
+			nextIsValue = len(arg) == 2 && strings.ContainsRune("BbcDEeFIiJLlmOoQRSWw", rune(arg[1]))
+		}
+		args = append(args, arg)
+	}
+	return args
 }
 
 func probeRemotePlatform(ctx context.Context, sshBin string, extra []string, host string) (string, string, error) {

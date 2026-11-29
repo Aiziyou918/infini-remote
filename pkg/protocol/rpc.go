@@ -12,6 +12,8 @@ const (
 )
 
 // StreamHeader is written as a single JSON line at the start of every yamux stream.
+// For job_logs, Token is the job ID, Target selects stdout, stderr, or pty,
+// Offset is the byte cursor, and Size optionally limits the bytes returned.
 type StreamHeader struct {
 	Type   string         `json:"type"`
 	Token  string         `json:"token,omitempty"`

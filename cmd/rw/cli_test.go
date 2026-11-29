@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
+	"strings"
 	"testing"
 
 	"github.com/infini-remote/infini-remote/pkg/protocol"
@@ -23,6 +25,8 @@ func TestCLIFlagValidationAndHelp(t *testing.T) {
 		{"job logs unknown flag", func() error { return cmdJob(cfg, []string{"logs", "host", "--bogus", "j1"}) }},
 		{"upload unknown flag", func() error { return cmdUpload(cfg, []string{"--bogus", "host", "ws", "a", "b"}) }},
 		{"download unknown flag", func() error { return cmdDownload(cfg, []string{"--bogus", "host", "ws", "a", "b"}) }},
+		{"write trailing guard", func() error { return cmdWrite(cfg, []string{"host", "ws", "a", "--expect-absent"}) }},
+		{"edit trailing option", func() error { return cmdEdit(cfg, []string{"host", "ws", "a", "--replace-all"}) }},
 		{"workspace add unknown flag", func() error { return cmdWorkspace(cfg, []string{"add", "host", "--bogus", "ws", "."}) }},
 		{"run unknown flag", func() error { return cmdRun(cfg, []string{"--bogus", "host", "echo", "hi"}) }},
 		{"gui missing args", func() error { return cmdGUI(cfg, nil) }},
@@ -66,5 +70,23 @@ func TestCLIFlagValidationAndHelp(t *testing.T) {
 				t.Fatalf("expected flag.ErrHelp, got %v", err)
 			}
 		})
+	}
+}
+
+func TestMCPRejectsMalformedWriteArgumentsBeforeDial(t *testing.T) {
+	mcp := NewMCPServer(globalConfig{SSHBin: "missing-ssh-never-dialed"}, nil)
+	defer mcp.Close()
+	result := mcp.callTool(context.Background(), "remote_write", []byte(`{"host":"host","workspace":"ws","path":"file","content":"text","expect_absent":"yes"}`))
+	if !result.IsError || len(result.Content) != 1 || !strings.Contains(result.Content[0].Text, string(protocol.ErrInvalidParams)) {
+		t.Fatalf("malformed write: %+v", result)
+	}
+}
+
+func TestMCPRequiresAnAuthorizedDirectoryBeforeTransfer(t *testing.T) {
+	mcp := NewMCPServer(globalConfig{SSHBin: "missing-ssh-never-dialed"}, nil)
+	defer mcp.Close()
+	result := mcp.callTool(context.Background(), "remote_transfer", []byte(`{"host":"host","action":"upload","workspace":"ws","local_path":"input","remote_path":"file"}`))
+	if !result.IsError || len(result.Content) != 1 || !strings.Contains(result.Content[0].Text, string(protocol.ErrOutsideWorkspace)) {
+		t.Fatalf("unconfigured transfer directory: %+v", result)
 	}
 }
