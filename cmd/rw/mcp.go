@@ -27,6 +27,7 @@ import (
 type MCPServer struct {
 	cfg           globalConfig
 	directHostMap map[string][]string
+	disableGUI    bool
 	ctx           context.Context
 	stop          context.CancelFunc
 
@@ -231,6 +232,7 @@ func (m *MCPServer) maintainHost(ctx context.Context, host, action string) mcpCa
 func cmdMCPServe(cfg globalConfig, args []string) error {
 	fs := flag.NewFlagSet("mcp-serve", flag.ContinueOnError)
 	directHostsJSON := fs.String("direct-hosts-json", os.Getenv("RW_DIRECT_HOSTS_JSON"), "optional JSON map of host->argv for local testing")
+	disableGUI := fs.Bool("disable-gui", false, "hide remote_gui_* tools from MCP for code/headless sessions")
 	var localRoots []string
 	fs.Func("local-transfer-root", "allow local transfers under this directory (repeatable)", func(value string) error {
 		if strings.TrimSpace(value) == "" {
@@ -249,6 +251,7 @@ func cmdMCPServe(cfg globalConfig, args []string) error {
 		}
 	}
 	srv := NewMCPServer(cfg, directMap)
+	srv.disableGUI = *disableGUI
 	defer srv.Close()
 	srv.localRoots = make(map[string]*os.Root)
 	for _, name := range localRoots {
@@ -413,12 +416,13 @@ func (m *MCPServer) handleMCPRequest(ctx context.Context, req mcpRequest) mcpRes
 					"name":    "infini-remote",
 					"version": protocol.BuildVersion,
 				},
+				"instructions": mcpInstructions(m.disableGUI),
 			},
 		}
 	case "ping":
 		return mcpResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}}
 	case "tools/list":
-		return mcpResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"tools": mcpTools}}
+		return mcpResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"tools": m.visibleTools()}}
 	case "tools/call":
 		var p struct {
 			Name      string          `json:"name"`
@@ -439,6 +443,12 @@ func (m *MCPServer) handleMCPRequest(ctx context.Context, req mcpRequest) mcpRes
 }
 
 func (m *MCPServer) callTool(ctx context.Context, name string, rawArgs json.RawMessage) mcpCallResult {
+	if m.disableGUI && isGUIMCPTool(name) {
+		return mcpErr(protocol.CapabilityUnavailableError(name, protocol.CapabilityStatus{
+			State:  protocol.CapUnsupportedInCurrentMode,
+			Reason: "GUI tools are disabled by --disable-gui",
+		}))
+	}
 	var args map[string]any
 	if len(rawArgs) > 0 {
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
@@ -532,7 +542,7 @@ func (m *MCPServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 			}
 			return mcpJSONOK(out)
 		default:
-			return mcpErr(fmt.Errorf("unknown workspace action %q", action))
+			return mcpErr(invalidParamsError(fmt.Sprintf("unknown workspace action %q", action), "Use register, list, reload_env, or remove."))
 		}
 
 	case "remote_read":
@@ -694,7 +704,7 @@ func (m *MCPServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 			}
 			return mcpJSONOK(out)
 		default:
-			return mcpErr(fmt.Errorf("unknown job action %q", action))
+			return mcpErr(invalidParamsError(fmt.Sprintf("unknown job action %q", action), "Use inspect, list, wait, logs, cancel, or input."))
 		}
 
 	case "remote_transfer":
@@ -748,7 +758,7 @@ func (m *MCPServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 			}
 			return mcpJSONOK(res)
 		default:
-			return mcpErr(fmt.Errorf("unknown transfer action %q", action))
+			return mcpErr(invalidParamsError(fmt.Sprintf("unknown transfer action %q", action), "Use upload, download, artifact_register, artifact_download, or artifact_list."))
 		}
 
 	case "remote_forward":
@@ -813,7 +823,7 @@ func (m *MCPServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 			m.mu.Unlock()
 			return mcpJSONOK(map[string]any{"forwards": list})
 		default:
-			return mcpErr(fmt.Errorf("unknown forward action %q", action))
+			return mcpErr(invalidParamsError(fmt.Sprintf("unknown forward action %q", action), "Use open, list, or close."))
 		}
 
 	case "remote_gui_observe":
@@ -888,7 +898,7 @@ func (m *MCPServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 		return mcpImageResult(cctx, sess, out, out.Snapshot)
 
 	default:
-		return mcpErr(fmt.Errorf("unknown tool: %s", name))
+		return mcpErr(invalidParamsError("unknown tool: "+name, "Call tools/list to inspect available remote_* tools."))
 	}
 }
 
@@ -950,11 +960,105 @@ func mcpErr(err error) mcpCallResult {
 	if !errors.As(err, &re) {
 		re = protocol.NewError(protocol.ErrInternal, false, protocol.SideEffectUnknown, err.Error(), "", nil)
 	}
-	b, _ := json.Marshal(map[string]any{"error": re})
+	b, _ := json.Marshal(map[string]any{"error": translateMCPError(re)})
 	return mcpCallResult{
 		IsError: true,
 		Content: []mcpContent{{Type: "text", Text: string(b)}},
 	}
+}
+
+type rpcToolReplacement struct {
+	rpc  string
+	tool string
+}
+
+var mcpRPCToolReplacements = []rpcToolReplacement{
+	{"workspace.env_reload", `remote_workspace (action="reload_env")`},
+	{"workspace.register", `remote_workspace (action="register")`},
+	{"workspace.remove", `remote_workspace (action="remove")`},
+	{"workspace.list", `remote_workspace (action="list")`},
+	{"transfer.download_init", `remote_transfer (action="download")`},
+	{"transfer.upload_init", `remote_transfer (action="upload")`},
+	{"artifact.download_init", `remote_transfer (action="artifact_download")`},
+	{"artifact.register", `remote_transfer (action="artifact_register")`},
+	{"artifact.list", `remote_transfer (action="artifact_list")`},
+	{"gui.lease_acquire", `remote_gui_lease (action="acquire")`},
+	{"gui.lease_release", `remote_gui_lease (action="release")`},
+	{"gui.use_begin", `remote_gui_lease (action="begin_use")`},
+	{"gui.use_end", `remote_gui_lease (action="end_use")`},
+	{"gui.observe", "remote_gui_observe"},
+	{"gui.status", `remote_gui_lease (action="status")`},
+	{"gui.wait", "remote_gui_wait"},
+	{"gui.act", "remote_gui_act"},
+	{"job.inspect", `remote_job (action="inspect")`},
+	{"job.cancel", `remote_job (action="cancel")`},
+	{"job.start", "remote_run"},
+	{"job.input", `remote_job (action="input")`},
+	{"job.wait", `remote_job (action="wait")`},
+	{"job.logs", `remote_job (action="logs")`},
+	{"job.list", `remote_job (action="list")`},
+	{"fs.search", "remote_search"},
+	{"fs.write", "remote_write"},
+	{"fs.read", "remote_read"},
+	{"fs.edit", "remote_edit"},
+	{"fs.glob", "remote_glob"},
+}
+
+func translateMCPError(re *protocol.RPCError) *protocol.RPCError {
+	if re == nil {
+		return nil
+	}
+	msg := replaceRPCNamesForMCP(re.Message)
+	hint := replaceRPCNamesForMCP(re.RecoveryHint)
+	if msg == re.Message && hint == re.RecoveryHint {
+		return re
+	}
+	cloned := *re
+	cloned.Message = msg
+	cloned.RecoveryHint = hint
+	return &cloned
+}
+
+func replaceRPCNamesForMCP(text string) string {
+	if text == "" {
+		return text
+	}
+	var b strings.Builder
+	for i := 0; i < len(text); {
+		replaced := false
+		if i == 0 || !isRPCTokenEdgeChar(text[i-1]) {
+			for _, item := range mcpRPCToolReplacements {
+				end := i + len(item.rpc)
+				if end <= len(text) && text[i:end] == item.rpc && hasRPCTokenRightBoundary(text, end) {
+					b.WriteString(item.tool)
+					i = end
+					replaced = true
+					break
+				}
+			}
+		}
+		if !replaced {
+			b.WriteByte(text[i])
+			i++
+		}
+	}
+	return b.String()
+}
+
+func isRPCTokenEdgeChar(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+		c == '_' || c == '.' || c == '/' || c == '\\' || c == '-'
+}
+
+func hasRPCTokenRightBoundary(text string, end int) bool {
+	if end >= len(text) {
+		return true
+	}
+	c := text[end]
+	if c == '.' {
+		return end+1 >= len(text) || !isRPCTokenEdgeChar(text[end+1])
+	}
+	return !isRPCTokenEdgeChar(c)
 }
 
 func strArg(m map[string]any, key string) string {
@@ -969,6 +1073,37 @@ func boolArg(m map[string]any, key string) bool {
 
 var mcpTools = mcpToolDefinitions()
 
+func isGUIMCPTool(name string) bool {
+	return strings.HasPrefix(name, "remote_gui_")
+}
+
+func (m *MCPServer) visibleTools() []map[string]any {
+	if !m.disableGUI {
+		return mcpTools
+	}
+	filtered := make([]map[string]any, 0, len(mcpTools))
+	for _, tool := range mcpTools {
+		if name, _ := tool["name"].(string); !isGUIMCPTool(name) {
+			filtered = append(filtered, tool)
+		}
+	}
+	return filtered
+}
+
+func mcpInstructions(disableGUI bool) string {
+	base := "Infini Remote operates one or more remote SSH hosts from a single thread. " +
+		"Whenever a task targets a remote host, use remote_* tools instead of running local ssh/scp commands. " +
+		"Workflow: (1) call remote_hosts to list SSH aliases (or action=doctor/shutdown to inspect or upgrade rwd); " +
+		"(2) call remote_workspace (action=list or register) before file tools; " +
+		"(3) call remote_read to obtain sha256 before remote_edit (pass as expected_hash), and on E_CONFLICT use the returned current_hash and context_snippet; " +
+		"(4) run remote_search/remote_glob on the target host and remote_run for builds/tests (uses cached workspace env and survives disconnects; if E_WAIT_TIMEOUT returns job_id, follow up with remote_job); " +
+		"(5) use remote_transfer for binary files/artifacts and remote_forward for loopback services."
+	if disableGUI {
+		return base
+	}
+	return base + " (6) For remote desktop work, call remote_gui_observe first, prefer control_ref actions (set_text/invoke) before allow_real_input=true, and call remote_gui_lease (action=end_use) with usage_id when done."
+}
+
 func validateMCPArgumentTypes(name string, args map[string]any) error {
 	for _, tool := range mcpTools {
 		if tool["name"] != name {
@@ -978,7 +1113,8 @@ func validateMCPArgumentTypes(name string, args map[string]any) error {
 		props := schema["properties"].(map[string]any)
 		required, _ := schema["required"].([]string)
 		for key, value := range args {
-			if value == nil && !slices.Contains(required, key) {
+			isReq := slices.Contains(required, key)
+			if value == nil && !isReq {
 				continue
 			}
 			spec, ok := props[key].(map[string]any)
@@ -1002,6 +1138,21 @@ func validateMCPArgumentTypes(name string, args map[string]any) error {
 			if !valid {
 				return invalidParamsError(fmt.Sprintf("%s must be of type %s", key, spec["type"]), "")
 			}
+			if allowed, ok := spec["enum"].([]string); ok && len(allowed) > 0 {
+				s, _ := value.(string)
+				if s == "" && !isReq {
+					continue
+				}
+				if key == "format" && (strings.EqualFold(s, "png") || strings.EqualFold(s, "jpeg") || strings.EqualFold(s, "jpg")) {
+					continue
+				}
+				if !slices.Contains(allowed, s) {
+					return invalidParamsError(
+						fmt.Sprintf("%s must be one of: %s", key, strings.Join(allowed, ", ")),
+						fmt.Sprintf("Pass a valid %s value for %s.", key, name),
+					)
+				}
+			}
 		}
 		break
 	}
@@ -1016,58 +1167,163 @@ func mcpToolDefinitions() []map[string]any {
 		}
 		return s
 	}
+	prop := func(typ, desc string, enum ...string) map[string]any {
+		s := map[string]any{"type": typ}
+		if desc != "" {
+			s["description"] = desc
+		}
+		if len(enum) > 0 {
+			s["enum"] = enum
+		}
+		return s
+	}
 	str := map[string]any{"type": "string"}
 	num := map[string]any{"type": "integer"}
 	bl := map[string]any{"type": "boolean"}
-	strings := map[string]any{"type": "array", "items": str}
+	strArr := map[string]any{"type": "array", "items": str}
+	hostProp := prop("string", "SSH host alias from ~/.ssh/config or user@hostname")
 
 	return []map[string]any{
 		{"name": "remote_hosts", "description": "List SSH hosts by default. With a host, doctor inspects the running runtime and its version, and shutdown explicitly stops it so the next call can start the selected version.", "inputSchema": obj(map[string]any{
-			"action": map[string]any{"type": "string", "enum": []string{"list", "doctor", "shutdown"}}, "host": str,
+			"action": prop("string", "Default list", "list", "doctor", "shutdown"),
+			"host":   prop("string", "Required for doctor and shutdown"),
 		})},
-		{"name": "remote_workspace", "description": "List workspace configuration, register or replace it, reload its environment snapshot, or remove a workspace.", "inputSchema": obj(map[string]any{
-			"host": str, "action": map[string]any{"type": "string", "enum": []string{"register", "list", "reload_env", "remove"}}, "name": str, "root_path": str,
-			"env_config": obj(map[string]any{"setup_script": str, "shell": str, "vars": map[string]any{"type": "object", "additionalProperties": str}}),
+		{"name": "remote_workspace", "description": "List workspace configuration, register or replace a workspace root, reload its environment snapshot, or remove a workspace.", "inputSchema": obj(map[string]any{
+			"host":      hostProp,
+			"action":    prop("string", "Workspace operation", "register", "list", "reload_env", "remove"),
+			"name":      prop("string", "Workspace name"),
+			"root_path": prop("string", "Remote absolute directory path (for register)"),
+			"env_config": obj(map[string]any{
+				"setup_script": str,
+				"shell":        str,
+				"vars":         map[string]any{"type": "object", "additionalProperties": str},
+			}),
 		}, "host", "action")},
-		{"name": "remote_read", "description": "Read paginated lines from a remote workspace file with sha256, encoding, and EOL.", "inputSchema": obj(map[string]any{
-			"host": str, "workspace": str, "path": str, "offset": num, "limit": num, "max_bytes": num, "encoding": str,
+		{"name": "remote_read", "description": "Read paginated lines from a remote workspace file. Returns sha256 (required as expected_hash for remote_edit), encoding, and EOL.", "inputSchema": obj(map[string]any{
+			"host":      hostProp,
+			"workspace": str,
+			"path":      prop("string", "Workspace-relative file path"),
+			"offset":    prop("integer", "1-based start line"),
+			"limit":     prop("integer", "Max lines to return"),
+			"max_bytes": num,
+			"encoding":  prop("string", "Optional encoding override, e.g. iso-8859-1"),
 		}, "host", "workspace", "path")},
-		{"name": "remote_edit", "description": "Apply exact unique string replacement guarded by expected_hash; preserves EOL and BOM.", "inputSchema": obj(map[string]any{
-			"host": str, "workspace": str, "path": str, "expected_hash": str, "old_text": str, "new_text": str, "replace_all": bl, "request_id": str, "encoding": str,
+		{"name": "remote_edit", "description": "Apply exact unique string replacement guarded by expected_hash; preserves EOL and BOM. Call remote_read first to obtain expected_hash.", "inputSchema": obj(map[string]any{
+			"host":          hostProp,
+			"workspace":     str,
+			"path":          prop("string", "Workspace-relative file path"),
+			"expected_hash": prop("string", "sha256 from remote_read"),
+			"old_text":      prop("string", "Exact existing text to replace"),
+			"new_text":      str,
+			"replace_all":   bl,
+			"request_id":    prop("string", "Reuse when retrying an interrupted edit"),
+			"encoding":      prop("string", "Match encoding used in remote_read"),
 		}, "host", "workspace", "path", "expected_hash", "old_text", "new_text")},
-		{"name": "remote_write", "description": "Atomically create or replace a remote workspace file guarded by expected_hash or expect_absent.", "inputSchema": obj(map[string]any{
-			"host": str, "workspace": str, "path": str, "content": str, "expected_hash": str, "expect_absent": bl, "create_parents": bl, "request_id": str,
+		{"name": "remote_write", "description": "Atomically create or replace a remote workspace file. Pass expect_absent=true for new files or expected_hash to guard overwrites.", "inputSchema": obj(map[string]any{
+			"host":           hostProp,
+			"workspace":      str,
+			"path":           prop("string", "Workspace-relative file path"),
+			"content":        str,
+			"expected_hash":  prop("string", "Expected sha256 when replacing an existing file"),
+			"expect_absent":  prop("boolean", "Fail if file already exists"),
+			"create_parents": bl,
+			"request_id":     prop("string", "Reuse when retrying an interrupted write"),
 		}, "host", "workspace", "path", "content")},
-		{"name": "remote_search", "description": "Search workspace files using ripgrep or builtin scanner with ignore rules and byte-capped UTF-8 lines.", "inputSchema": obj(map[string]any{
-			"host": str, "workspace": str, "query": str, "path": str, "regex": bl, "case_sensitive": bl, "max_matches": num, "max_line_bytes": num, "globs": strings,
+		{"name": "remote_search", "description": "Search workspace files on the target host using ripgrep or builtin scanner with ignore rules and byte-capped UTF-8 lines.", "inputSchema": obj(map[string]any{
+			"host":           hostProp,
+			"workspace":      str,
+			"query":          str,
+			"path":           prop("string", "Optional workspace-relative subdirectory"),
+			"regex":          bl,
+			"case_sensitive": bl,
+			"max_matches":    num,
+			"max_line_bytes": num,
+			"globs":          strArr,
 		}, "host", "workspace", "query")},
-		{"name": "remote_glob", "description": "Find files matching a glob pattern inside a remote workspace.", "inputSchema": obj(map[string]any{
-			"host": str, "workspace": str, "pattern": str, "max_results": num,
+		{"name": "remote_glob", "description": "Find files matching a glob pattern (supports **) inside a remote workspace.", "inputSchema": obj(map[string]any{
+			"host":        hostProp,
+			"workspace":   str,
+			"pattern":     str,
+			"max_results": num,
 		}, "host", "workspace", "pattern")},
-		{"name": "remote_run", "description": "Run a supervised command or PTY job on a host with request_id deduplication and disconnect survival.", "inputSchema": obj(map[string]any{
-			"host": str, "workspace": str, "command": str, "argv": strings, "cwd": str, "pty": bl, "wait_timeout_ms": num, "execution_timeout_ms": num, "request_id": str,
-			"env": map[string]any{"type": "object", "additionalProperties": str},
+		{"name": "remote_run", "description": "Run a supervised command or PTY job on a host using its cached workspace env, with request_id deduplication and disconnect survival. Follow up with remote_job if wait_timeout_ms elapses.", "inputSchema": obj(map[string]any{
+			"host":                 hostProp,
+			"workspace":            str,
+			"command":              prop("string", "Shell command string (provide command or argv)"),
+			"argv":                 map[string]any{"type": "array", "items": str, "description": "Direct argv list (alternative to command)"},
+			"cwd":                  prop("string", "Workspace-relative or absolute working directory"),
+			"pty":                  bl,
+			"wait_timeout_ms":      prop("integer", "Wait budget in ms before returning job_id; 0 for immediate async"),
+			"execution_timeout_ms": prop("integer", "Hard execution timeout in ms"),
+			"request_id":           prop("string", "Reuse to deduplicate retries of the same job"),
+			"env":                  map[string]any{"type": "object", "additionalProperties": str},
 		}, "host")},
 		{"name": "remote_job", "description": "Inspect, list, wait, read cursor logs, cancel, or send PTY input to a remote job.", "inputSchema": obj(map[string]any{
-			"host": str, "action": str, "job_id": str, "stream": str, "cursor": num, "max_bytes": num, "wait_timeout_ms": num, "data": str,
+			"host":            hostProp,
+			"action":          prop("string", "Job operation", "inspect", "list", "wait", "logs", "cancel", "input"),
+			"job_id":          prop("string", "Required for inspect, wait, logs, cancel, and input"),
+			"stream":          prop("string", "Log stream for action=logs", "stdout", "stderr", "pty"),
+			"cursor":          prop("integer", "Byte offset cursor from previous logs call"),
+			"max_bytes":       num,
+			"wait_timeout_ms": num,
+			"data":            prop("string", "PTY input text for action=input"),
 		}, "host", "action")},
 		{"name": "remote_transfer", "description": "Upload/download workspace files or register/download verified artifacts over binary streams.", "inputSchema": obj(map[string]any{
-			"host": str, "action": map[string]any{"type": "string", "enum": []string{"upload", "download", "artifact_register", "artifact_download", "artifact_list"}}, "workspace": str, "remote_path": str, "local_path": str, "artifact_id": str, "job_id": str, "resume": bl, "request_id": str,
+			"host":        hostProp,
+			"action":      prop("string", "Transfer operation", "upload", "download", "artifact_register", "artifact_download", "artifact_list"),
+			"workspace":   str,
+			"remote_path": str,
+			"local_path":  prop("string", "Local path inside a configured --local-transfer-root"),
+			"artifact_id": str,
+			"job_id":      str,
+			"resume":      bl,
+			"request_id":  prop("string", "Reuse across resumed uploads"),
 		}, "host", "action")},
-		{"name": "remote_forward", "description": "Open, list, or close local-to-remote TCP port forwards over the existing multiplexed connection.", "inputSchema": obj(map[string]any{
-			"host": str, "action": str, "listen_addr": str, "remote_addr": str, "forward_id": str,
+		{"name": "remote_forward", "description": "Open, list, or close local-to-remote TCP loopback port forwards over the existing multiplexed connection.", "inputSchema": obj(map[string]any{
+			"host":        hostProp,
+			"action":      prop("string", "Forward operation", "open", "list", "close"),
+			"listen_addr": prop("string", "Local loopback host:port (default 127.0.0.1:0)"),
+			"remote_addr": prop("string", "Target loopback host:port (required for open)"),
+			"forward_id":  prop("string", "Forward id from open (required for close)"),
 		}, "action")},
 		{"name": "remote_gui_observe", "description": "Capture a desktop or window and show the desktop-use notice. Pass usage_id to continue a specific use.", "inputSchema": obj(map[string]any{
-			"host": str, "usage_id": str, "window_title": str, "include_controls": bl, "max_width": num, "format": str,
+			"host":             hostProp,
+			"usage_id":         str,
+			"window_title":     prop("string", "Window title substring; omit for full desktop"),
+			"include_controls": prop("boolean", "Include accessible control refs"),
+			"max_width":        num,
+			"format":           prop("string", "Screenshot image format", "png", "jpeg"),
 		}, "host")},
-		{"name": "remote_gui_act", "description": "Perform GUI actions with shared-desktop protection. Restore or maximize a window-scoped snapshot. Re-observe the control before resuming partial or unverified keyboard input.", "inputSchema": obj(map[string]any{
-			"host": str, "request_id": str, "snapshot_id": str, "session_epoch": str, "action": str, "control_ref": str, "x": num, "y": num, "text": str, "keys": str, "allow_real_input": bl, "observe_after": bl, "lease_duration_ms": num, "scroll_delta": num,
+		{"name": "remote_gui_act", "description": "Perform GUI actions on a snapshot from remote_gui_observe with shared-desktop protection. Prefer control_ref actions before allow_real_input=true. Restore or maximize require a window-scoped snapshot. Re-observe before resuming partial or unverified text input.", "inputSchema": obj(map[string]any{
+			"host":              hostProp,
+			"request_id":        str,
+			"snapshot_id":       prop("string", "Snapshot id from remote_gui_observe"),
+			"session_epoch":     prop("string", "Session epoch from remote_gui_observe"),
+			"action":            prop("string", "GUI action", "click", "double_click", "right_click", "type", "set_text", "invoke", "key", "scroll", "move", "focus", "restore", "maximize"),
+			"control_ref":       prop("string", "Control ref from remote_gui_observe"),
+			"x":                 num,
+			"y":                 num,
+			"text":              str,
+			"keys":              prop("string", "Shortcut combo, e.g. Ctrl+S or Command+S"),
+			"allow_real_input":  prop("boolean", "Allow real keyboard/mouse injection under a short desktop lease"),
+			"observe_after":     bl,
+			"lease_duration_ms": num,
+			"scroll_delta":      num,
 		}, "host", "snapshot_id", "action")},
 		{"name": "remote_gui_lease", "description": "Begin or end desktop use, get status, or manage a short keyboard/mouse lease. Call end_use with the usage_id when the desktop part of the task is complete. After a user ends use, begin_use is required for a new task.", "inputSchema": obj(map[string]any{
-			"host": str, "usage_id": str, "action": map[string]any{"type": "string", "enum": []string{"status", "acquire", "release", "begin_use", "end_use"}}, "duration_ms": num, "reason": str,
+			"host":        hostProp,
+			"usage_id":    str,
+			"action":      prop("string", "Lease/usage operation", "status", "acquire", "release", "begin_use", "end_use"),
+			"duration_ms": num,
+			"reason":      str,
 		}, "host", "action")},
 		{"name": "remote_gui_wait", "description": "Wait for a window title or control name to appear on a target desktop.", "inputSchema": obj(map[string]any{
-			"host": str, "usage_id": str, "window_title": str, "control_name": str, "timeout_ms": num, "poll_ms": num,
+			"host":         hostProp,
+			"usage_id":     str,
+			"window_title": str,
+			"control_name": str,
+			"timeout_ms":   num,
+			"poll_ms":      num,
 		}, "host")},
 	}
 }

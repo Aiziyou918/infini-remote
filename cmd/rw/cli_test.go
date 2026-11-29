@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"io"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -127,5 +129,196 @@ func TestMCPStdioEOFStopsPendingCalls(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("closing stdin did not stop the MCP server")
+	}
+}
+
+func TestMCPInitializeInstructionsAndToolSchemas(t *testing.T) {
+	srv := NewMCPServer(globalConfig{SSHBin: "missing-ssh-never-dialed"}, nil)
+	defer srv.Close()
+
+	initResp := srv.handleMCPRequest(context.Background(), mcpRequest{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage("1"),
+		Method:  "initialize",
+		Params:  json.RawMessage(`{"protocolVersion":"2024-11-05"}`),
+	})
+	initMap, ok := initResp.Result.(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected initialize result: %#v", initResp)
+	}
+	instructions, _ := initMap["instructions"].(string)
+	for _, want := range []string{"remote_*", "remote_hosts", "remote_workspace", "remote_read", "remote_edit", "remote_run", "remote_gui_observe", "remote_gui_lease"} {
+		if !strings.Contains(instructions, want) {
+			t.Fatalf("initialize instructions missing %q: %s", want, instructions)
+		}
+	}
+
+	listResp := srv.handleMCPRequest(context.Background(), mcpRequest{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage("2"),
+		Method:  "tools/list",
+	})
+	tools := listResp.Result.(map[string]any)["tools"].([]map[string]any)
+	if len(tools) != 15 {
+		t.Fatalf("expected 15 MCP tools, got %d", len(tools))
+	}
+
+	wantEnums := map[string]map[string][]string{
+		"remote_job":         {"action": {"inspect", "list", "wait", "logs", "cancel", "input"}, "stream": {"stdout", "stderr", "pty"}},
+		"remote_forward":     {"action": {"open", "list", "close"}},
+		"remote_gui_observe": {"format": {"png", "jpeg"}},
+		"remote_gui_act":     {"action": {"click", "double_click", "right_click", "type", "set_text", "invoke", "key", "scroll", "move", "focus", "restore", "maximize"}},
+	}
+
+	for _, tool := range tools {
+		name, _ := tool["name"].(string)
+		if desc, _ := tool["description"].(string); strings.TrimSpace(desc) == "" {
+			t.Fatalf("tool %s missing description", name)
+		}
+		schema := tool["inputSchema"].(map[string]any)
+		props := schema["properties"].(map[string]any)
+		for propName, rawSpec := range props {
+			spec := rawSpec.(map[string]any)
+			if spec["type"] == "array" {
+				if _, hasItems := spec["items"]; !hasItems {
+					t.Fatalf("tool %s array property %s missing items schema", name, propName)
+				}
+			}
+		}
+		if expectedFields, ok := wantEnums[name]; ok {
+			for field, want := range expectedFields {
+				spec := props[field].(map[string]any)
+				got, _ := spec["enum"].([]string)
+				if !slices.Equal(got, want) {
+					t.Fatalf("tool %s.%s enum = %v, want %v", name, field, got, want)
+				}
+			}
+		}
+	}
+}
+
+func TestMCPDisableGUIHidesAndRejectsGUITools(t *testing.T) {
+	srv := NewMCPServer(globalConfig{SSHBin: "missing-ssh-never-dialed"}, nil)
+	srv.disableGUI = true
+	defer srv.Close()
+
+	initResp := srv.handleMCPRequest(context.Background(), mcpRequest{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage("1"),
+		Method:  "initialize",
+	})
+	instructions, _ := initResp.Result.(map[string]any)["instructions"].(string)
+	if strings.Contains(instructions, "remote_gui_") {
+		t.Fatalf("disableGUI instructions should not mention remote_gui_*: %s", instructions)
+	}
+
+	listResp := srv.handleMCPRequest(context.Background(), mcpRequest{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage("2"),
+		Method:  "tools/list",
+	})
+	tools := listResp.Result.(map[string]any)["tools"].([]map[string]any)
+	if len(tools) != 11 {
+		t.Fatalf("expected 11 non-GUI tools, got %d", len(tools))
+	}
+	for _, tool := range tools {
+		if name, _ := tool["name"].(string); isGUIMCPTool(name) {
+			t.Fatalf("GUI tool %s leaked when --disable-gui is set", name)
+		}
+	}
+
+	res := srv.callTool(context.Background(), "remote_gui_observe", []byte(`{"host":"host"}`))
+	if !res.IsError || len(res.Content) != 1 || !strings.Contains(res.Content[0].Text, string(protocol.ErrCapabilityUnavailable)) {
+		t.Fatalf("expected E_CAPABILITY_UNAVAILABLE for disabled GUI tool, got %+v", res)
+	}
+}
+
+func TestMCPEnumValidationAndUnknownTool(t *testing.T) {
+	srv := NewMCPServer(globalConfig{SSHBin: "missing-ssh-never-dialed"}, nil)
+	defer srv.Close()
+
+	badCases := []struct {
+		name string
+		tool string
+		args string
+		want string
+	}{
+		{"invalid job action", "remote_job", `{"host":"h","action":"tail"}`, "inspect, list, wait, logs, cancel, input"},
+		{"invalid job stream", "remote_job", `{"host":"h","action":"logs","stream":"all"}`, "stdout, stderr, pty"},
+		{"invalid forward action", "remote_forward", `{"action":"start"}`, "open, list, close"},
+		{"invalid gui action", "remote_gui_act", `{"host":"h","snapshot_id":"s1","action":"tap"}`, "click, double_click"},
+		{"invalid gui format", "remote_gui_observe", `{"host":"h","format":"bmp"}`, "png, jpeg"},
+		{"unknown tool", "remote_nonexistent", `{}`, "unknown tool"},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := srv.callTool(context.Background(), tc.tool, []byte(tc.args))
+			if !res.IsError || len(res.Content) != 1 {
+				t.Fatalf("expected error result, got %+v", res)
+			}
+			txt := res.Content[0].Text
+			if !strings.Contains(txt, string(protocol.ErrInvalidParams)) || !strings.Contains(txt, tc.want) {
+				t.Fatalf("unexpected error text: %s (want %s and %q)", txt, protocol.ErrInvalidParams, tc.want)
+			}
+		})
+	}
+
+	// Optional empty enum fields and legacy jpg alias remain valid.
+	if err := validateMCPArgumentTypes("remote_hosts", map[string]any{"action": ""}); err != nil {
+		t.Fatalf("empty optional remote_hosts action rejected: %v", err)
+	}
+	if err := validateMCPArgumentTypes("remote_job", map[string]any{"action": "logs", "stream": ""}); err != nil {
+		t.Fatalf("empty optional remote_job stream rejected: %v", err)
+	}
+	if err := validateMCPArgumentTypes("remote_gui_observe", map[string]any{"format": "jpg"}); err != nil {
+		t.Fatalf("jpg format alias rejected: %v", err)
+	}
+}
+
+func TestMCPErrorTranslatesRPCMethodHints(t *testing.T) {
+	orig := protocol.NewError(
+		protocol.ErrInvalidParams,
+		false,
+		protocol.SideEffectNone,
+		"expected_hash is required for fs.edit; keep file fs.read.txt and my_fs.read.go intact",
+		"Read the file first with fs.read. Or register via workspace.register, inspect via job.wait, job.inspect, job.logs, or call gui.observe and gui.use_begin.",
+		map[string]any{"context_snippet": "fs.read should stay untouched in snippet"},
+	)
+
+	res := mcpErr(orig)
+	if !res.IsError || len(res.Content) != 1 {
+		t.Fatalf("unexpected mcpErr result: %+v", res)
+	}
+	var payload struct {
+		Error protocol.RPCError `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(res.Content[0].Text), &payload); err != nil {
+		t.Fatalf("decode error JSON: %v", err)
+	}
+
+	// Original error must not be mutated.
+	if !strings.Contains(orig.Message, "fs.edit") || !strings.Contains(orig.RecoveryHint, "workspace.register") {
+		t.Fatalf("original error was mutated: %+v", orig)
+	}
+
+	got := payload.Error
+	if !strings.Contains(got.Message, "remote_edit") || !strings.Contains(got.Message, "fs.read.txt") || !strings.Contains(got.Message, "my_fs.read.go") {
+		t.Fatalf("unexpected translated message: %q", got.Message)
+	}
+	for _, want := range []string{
+		"remote_read.",
+		`remote_workspace (action="register")`,
+		`remote_job (action="wait")`,
+		`remote_job (action="inspect")`,
+		`remote_job (action="logs")`,
+		"remote_gui_observe",
+		`remote_gui_lease (action="begin_use")`,
+	} {
+		if !strings.Contains(got.RecoveryHint, want) {
+			t.Fatalf("translated recovery_hint missing %q: %q", want, got.RecoveryHint)
+		}
+	}
+	if got.Details["context_snippet"] != "fs.read should stay untouched in snippet" {
+		t.Fatalf("Details should not be altered: %+v", got.Details)
 	}
 }

@@ -29,7 +29,7 @@ Infini Remote 是给 AI 用的 SSH Remote。工作电脑上的 AI 在一个线�
 
 只通过 MCP 操作时，在 `remote_hosts` 中指定 `host`，用 `action: "doctor"` 查看版本，准备好后用 `action: "shutdown"` 停止旧实例。下一次普通工具调用会启动所选版本。旧版连接程序有时只能确认服务已接受停止请求，此时返回 `shutting_down: true`。
 
-启动 MCP 时，用可重复指定的 `rw mcp-serve --local-transfer-root <目录>` 授权上传和下载使用的本地目录。所有端口转发的远端目标均须为回环地址，MCP 的本地监听地址也须为回环地址。上传续传时保留原 `request_id`。未完成的上传暂存保留七天。
+启动 MCP 时，用可重复指定的 `rw mcp-serve --local-transfer-root <目录>` 授权上传和下载使用的本地目录；不需要远程桌面工具时可加 `--disable-gui` 隐藏 `remote_gui_*` 工具。MCP 握手返回精简的 `instructions`，需要给 Claude Code、Codex、Cursor 等 Agent 提供完整触发与使用指引时，可将 [skills/infini-remote/SKILL.md](skills/infini-remote/SKILL.md) 安装到对应 Agent 的 skills 目录。所有端口转发的远端目标均须为回环地址，MCP 的本地监听地址也须为回环地址。上传续传时保留原 `request_id`。未完成的上传暂存保留七天。
 
 `rw upload` 和 `rw download` 都使用 `<host> <workspace> <remote_path> <local_path>`。`rw run` 用 `--cwd` 指定单次任务的工作目录，用可重复的 `--env NAME=VALUE` 覆盖环境变量。
 
