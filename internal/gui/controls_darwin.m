@@ -574,9 +574,10 @@ static BOOL editableTextArea(id item) {
            axSettable(element, kAXValueAttribute);
 }
 
-int ir_ax_text_area_at(struct ir_target_window target, const char *title, int x, int y) {
+void *ir_ax_text_area_at(struct ir_target_window target, const char *title, int x, int y) {
     @autoreleasepool {
-        return editableTextArea(windowElementAt(target, title, x, y));
+        id item = windowElementAt(target, title, x, y);
+        return editableTextArea(item) ? (void *)CFBridgingRetain(@{@"element":item}) : NULL;
     }
 }
 

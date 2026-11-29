@@ -439,6 +439,7 @@ func (b *darwinBackend) ActCoordinate(snap *StoredSnapshot, x, y int, params pro
 	defer C.free(unsafe.Pointer(title))
 	text := normalizeControlText(params.Text)
 	multiline := strings.ContainsRune(text, '\n')
+	var textArea unsafe.Pointer
 	if params.X != nil && params.Y != nil {
 		hitsWindow := func() bool {
 			return C.ir_window_at(target, title, C.int(x), C.int(y)) != 0 && C.ir_usage_button_at(C.int(x), C.int(y)) == 0
@@ -463,8 +464,12 @@ func (b *darwinBackend) ActCoordinate(snap *StoredSnapshot, x, y int, params pro
 		if !hitsWindow() {
 			return protocol.StaleGUIRefError("the window at the macOS input point changed", nil)
 		}
-		if params.Action == "type" && multiline && C.ir_ax_text_area_at(target, title, C.int(x), C.int(y)) == 0 {
-			return macUnsupported("multiline typing requires a writable macOS text area")
+		if params.Action == "type" && multiline {
+			textArea = C.ir_ax_text_area_at(target, title, C.int(x), C.int(y))
+			if textArea == nil {
+				return macUnsupported("multiline typing requires a writable macOS text area")
+			}
+			defer C.ir_ax_free_text(textArea)
 		}
 	}
 	if err := macInputGuard(checkLease); err != nil {
@@ -498,7 +503,6 @@ func (b *darwinBackend) ActCoordinate(snap *StoredSnapshot, x, y int, params pro
 		}
 		return awaitMacFocus(target, title, checkLease)
 	}
-	clicked := false
 	if params.Action == "type" && params.X != nil {
 		C.ir_note_activation(target.pid)
 		posted := C.ir_emit_mouse(C.IR_MOUSE_CLICK, C.int(x), C.int(y), 0)
@@ -508,7 +512,9 @@ func (b *darwinBackend) ActCoordinate(snap *StoredSnapshot, x, y int, params pro
 		if posted == 0 {
 			return macBusy()
 		}
-		clicked = true
+		if textArea != nil {
+			return macTypeMultiline(target, title, text, textArea, progress, checkLease)
+		}
 		if err := awaitMacFocus(target, title, checkLease); err != nil {
 			return protocol.OutcomeUnknownError("the Mac click was posted but keyboard focus could not be confirmed", nil)
 		}
@@ -534,7 +540,7 @@ func (b *darwinBackend) ActCoordinate(snap *StoredSnapshot, x, y int, params pro
 	if !multiline {
 		return macTypeSegment(target, title, text, nil, false, progress, checkLease)
 	}
-	return macTypeMultiline(target, title, text, clicked, progress, checkLease)
+	return macTypeMultiline(target, title, text, nil, progress, checkLease)
 }
 
 func macTextExpectation(target C.struct_ir_target_window, title *C.char, text string, multiline bool, previous unsafe.Pointer) unsafe.Pointer {
@@ -547,13 +553,31 @@ func macTextExpectation(target C.struct_ir_target_window, title *C.char, text st
 	return C.ir_ax_expected_text(target, title, typed, requireTextArea, previous)
 }
 
-func macTypeMultiline(target C.struct_ir_target_window, title *C.char, text string, clicked bool, progress *textInputProgress, checkLease func() error) error {
-	field := macTextExpectation(target, title, "\n", true, nil)
-	if field == nil {
-		if clicked {
-			return protocol.OutcomeUnknownError("the Mac click was posted but a writable multiline text area could not be verified", nil)
+func macTypeMultiline(target C.struct_ir_target_window, title *C.char, text string, clickedArea unsafe.Pointer, progress *textInputProgress, checkLease func() error) error {
+	var field unsafe.Pointer
+	deadline := time.Now().Add(400 * time.Millisecond)
+	for {
+		if err := macInputGuard(checkLease); err != nil {
+			if clickedArea != nil {
+				var details map[string]any
+				if rpc, ok := err.(*protocol.RPCError); ok {
+					details = rpc.Details
+				}
+				return protocol.OutcomeUnknownError("the Mac click was posted before text input was interrupted", details)
+			}
+			return err
 		}
-		return macUnsupported("multiline typing requires a writable macOS text area with readable text and selection")
+		field = macTextExpectation(target, title, "\n", true, clickedArea)
+		if field != nil {
+			break
+		}
+		if clickedArea == nil {
+			return macUnsupported("multiline typing requires a writable macOS text area with readable text and selection")
+		}
+		if !time.Now().Before(deadline) {
+			return protocol.OutcomeUnknownError("the Mac click was posted but focus in the clicked text area could not be verified", nil)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 	defer C.ir_ax_free_text(field)
 	for {
