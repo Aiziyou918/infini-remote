@@ -30,7 +30,6 @@ func StartManagedProcess(cfg ProcessConfig) (*ManagedProcess, error) {
 		return nil, err
 	}
 	pid := cmd.Process.Pid
-	pgid := pid
 
 	return &ManagedProcess{
 		PID: pid,
@@ -52,23 +51,26 @@ func StartManagedProcess(cfg ProcessConfig) (*ManagedProcess, error) {
 			return -1, err
 		},
 		killFn: func() error {
-			// Graceful SIGTERM to entire process group first, then SIGKILL.
-			_ = syscall.Kill(-pgid, syscall.SIGTERM)
-			deadline := time.Now().Add(400 * time.Millisecond)
-			for time.Now().Before(deadline) {
-				if err := syscall.Kill(-pgid, 0); errors.Is(err, syscall.ESRCH) {
-					return nil
-				}
-				time.Sleep(25 * time.Millisecond)
-			}
-			err := syscall.Kill(-pgid, syscall.SIGKILL)
-			if errors.Is(err, syscall.ESRCH) {
-				return nil
-			}
-			return err
+			return terminateUnixProcessGroup(pid)
 		},
 		closeFn: func() error { return nil },
 	}, nil
+}
+
+func terminateUnixProcessGroup(pgid int) error {
+	_ = syscall.Kill(-pgid, syscall.SIGTERM)
+	deadline := time.Now().Add(400 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(-pgid, 0); errors.Is(err, syscall.ESRCH) {
+			return nil
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	err := syscall.Kill(-pgid, syscall.SIGKILL)
+	if errors.Is(err, syscall.ESRCH) || (errors.Is(err, syscall.EPERM) && processGroupHasNoLiveMembers(pgid)) {
+		return nil
+	}
+	return err
 }
 
 func buildUnixCommand(cfg ProcessConfig) (*exec.Cmd, error) {

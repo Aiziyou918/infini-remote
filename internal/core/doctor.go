@@ -73,7 +73,7 @@ func buildDoctorReport(ctx context.Context, stateDir string, startedAt time.Time
 		Status:  guiStatus,
 		Message: fmt.Sprintf("[%s] %s", guiObs.State, guiObs.Reason),
 	})
-	if includeGUITask && runtime.GOOS == "windows" {
+	if includeGUITask && gui.SupportsOnDemandWorker() {
 		checks = append(checks, protocol.DoctorCheck{Name: "gui_worker_task", Status: "INFO", Message: guiMgr.LaunchStatus(ctx)})
 	}
 

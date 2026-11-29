@@ -25,10 +25,8 @@ func (w *Worker) useDesktop(requestedID string, explicit bool) (string, error) {
 		return "", desktopUsageEnded()
 	}
 	if id == "" {
-		if avail, reason := w.backend.Available(); !avail {
-			return "", protocol.CapabilityUnavailableError("gui_observe", protocol.CapabilityStatus{
-				State: protocol.CapSessionUnavailable, Reason: reason,
-			})
+		if capability := w.captureCapability(); capability.State != protocol.CapAvailable {
+			return "", protocol.CapabilityUnavailableError("gui_observe", capability)
 		}
 		id = uuid.NewString()
 		w.mu.Lock()

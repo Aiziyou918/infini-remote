@@ -29,6 +29,53 @@ type mockGUIBackend struct {
 	invocations        int
 }
 
+type captureOnlyTestBackend struct {
+	mockGUIBackend
+	capture protocol.CapabilityStatus
+}
+
+func (m *captureOnlyTestBackend) captureCapability() protocol.CapabilityStatus { return m.capture }
+
+func TestCaptureOnlyWorkerSeparatesObservationAndInput(t *testing.T) {
+	backend := &captureOnlyTestBackend{capture: protocol.CapabilityStatus{
+		State: protocol.CapPermissionRequired, Reason: "Screen Recording permission required",
+	}}
+	worker := NewWorker(backend, nil)
+	t.Cleanup(func() { worker.endUsage("", false) })
+
+	result, err := worker.dispatch(context.Background(), "worker.ping", nil, false)
+	status, ok := result.(workerStatus)
+	if err != nil || !ok || status.Available || !status.CaptureOnly || status.CaptureState != protocol.CapPermissionRequired {
+		t.Fatalf("worker ping did not report Screen Recording permission: %+v, %v", result, err)
+	}
+
+	assertUnavailable := func(err error, want protocol.CapabilityState) {
+		t.Helper()
+		var rpcErr *protocol.RPCError
+		if !errors.As(err, &rpcErr) || rpcErr.Code != protocol.ErrCapabilityUnavailable || rpcErr.Details["state"] != want {
+			t.Fatalf("expected unavailable capability %q, got %v", want, err)
+		}
+	}
+	_, _, err = worker.Observe(protocol.GUIObserveParams{})
+	assertUnavailable(err, protocol.CapPermissionRequired)
+	if worker.Status().UsageID != "" {
+		t.Fatal("permission denied observation started desktop use")
+	}
+
+	backend.capture.State = protocol.CapAvailable
+	snapshot, _, err := worker.Observe(protocol.GUIObserveParams{})
+	if err != nil || snapshot.ImageToken == "" || !snapshot.OverlayVisible {
+		t.Fatalf("observation did not return a screenshot with a desktop notice: %+v, %v", snapshot, err)
+	}
+	_, _, err = worker.Act(protocol.GUIActParams{SnapshotID: snapshot.SnapshotID, Action: "key", Keys: "ENTER", AllowRealInput: true})
+	assertUnavailable(err, protocol.CapUnsupported)
+	_, err = worker.AcquireLease(protocol.GUILeaseParams{UsageID: snapshot.UsageID})
+	assertUnavailable(err, protocol.CapUnsupported)
+	if backend.leaseStarts != 0 || worker.Status().Active {
+		t.Fatal("capture-only worker activated an input lease")
+	}
+}
+
 func (m *mockGUIBackend) Name() string              { return "mock_gui" }
 func (m *mockGUIBackend) Available() (bool, string) { return true, "mock desktop active" }
 func (m *mockGUIBackend) Observe(params protocol.GUIObserveParams) (*CapturedSnapshot, error) {

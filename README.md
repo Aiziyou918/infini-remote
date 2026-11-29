@@ -41,6 +41,10 @@ Infini Remote 是给 AI 用的 SSH Remote。工作电脑上的 AI 在一个线�
 
 `rw doctor` 显示 Windows 计划任务指向的 `rwd`，后台 worker 日志写入状态目录的 `gui-worker.log`。
 
+macOS 14 或更新版本可通过原生 worker 截取主显示器或按标题匹配的可见窗口。使用 macOS SDK 和 `MACOSX_DEPLOYMENT_TARGET=14.0 CGO_ENABLED=1 go build -a -o bin/rwd ./cmd/rwd` 构建，在 SSH 使用的同一用户已登录桌面时运行 `bin/rwd gui-worker --install`。在系统设置的「隐私与安全性 → 屏幕与系统音频录制」给实际启动的 `rwd` 授权后，重新运行安装命令以重启 worker。使用自定义目录时，注册和连接都要指定同一个 `--state-dir`。
+
+调用 `rw gui observe <host> --window '<窗口标题>' --controls=false --out <local_path>` 获取窗口截图。省略 `--window` 会截取主显示器。macOS worker 会在桌面显示观察提示，可从提示上的「结束」按钮关闭本次观察。该版本支持截图，键鼠操作和控件枚举仍待实现。
+
 首次 `rw gui observe <host>` 会显示桌面使用提示。可以用 `rw gui begin <host>` 显式开始，用 `rw gui end <host> --usage-id <id>` 结束。真人从桌面提示上结束使用后，需要重新执行 `begin` 才能继续观察。
 
 Linux → Windows 的桌面工具调用流程、截图坐标约定和首轮实机验收见[桌面控制可行性评估](docs/desktop-feasibility.md)。

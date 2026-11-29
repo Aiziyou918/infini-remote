@@ -1,0 +1,153 @@
+//go:build darwin && cgo
+
+package gui
+
+/*
+#cgo CFLAGS: -fobjc-arc -fblocks
+#cgo LDFLAGS: -framework AppKit -framework Foundation -framework CoreGraphics -framework ImageIO -framework QuartzCore -framework ScreenCaptureKit -framework UniformTypeIdentifiers
+#include <stdlib.h>
+#include "desktop_darwin.h"
+*/
+import "C"
+
+import (
+	"fmt"
+	"runtime"
+	"runtime/cgo"
+	"strings"
+	"sync"
+	"unsafe"
+
+	"github.com/infini-remote/infini-remote/pkg/protocol"
+)
+
+const nativeDarwinDesktop = true
+
+func init() {
+	// AppKit must run on the initial OS thread.
+	runtime.LockOSThread()
+}
+
+type darwinBackend struct {
+	stubBackend
+	captureMu sync.Mutex
+	usage     cgo.Handle
+}
+
+func NewPlatformBackend() Backend {
+	return &darwinBackend{}
+}
+
+func (b *darwinBackend) Name() string { return "macos_screencapturekit" }
+
+func (b *darwinBackend) Available() (bool, string) {
+	status := b.captureCapability()
+	return status.State == protocol.CapAvailable, status.Reason
+}
+
+func (b *darwinBackend) captureCapability() protocol.CapabilityStatus {
+	return macCaptureCapability(C.ir_screen_status())
+}
+
+func macCaptureCapability(status C.enum_ir_capture_status) protocol.CapabilityStatus {
+	switch status {
+	case C.IR_CAPTURE_OK:
+		return protocol.CapabilityStatus{State: protocol.CapAvailable, Reason: "ScreenCaptureKit is available"}
+	case C.IR_CAPTURE_UNSUPPORTED:
+		return protocol.CapabilityStatus{State: protocol.CapUnsupported, Reason: "ScreenCaptureKit screenshots require macOS 14 or later"}
+	case C.IR_CAPTURE_PERMISSION:
+		return protocol.CapabilityStatus{State: protocol.CapPermissionRequired, Reason: "allow rwd in System Settings > Privacy & Security > Screen & System Audio Recording, then restart the desktop worker"}
+	default:
+		return protocol.CapabilityStatus{State: protocol.CapSessionUnavailable, Reason: "the worker needs the active macOS desktop session for its user"}
+	}
+}
+
+func (b *darwinBackend) Observe(params protocol.GUIObserveParams) (*CapturedSnapshot, error) {
+	if !b.captureMu.TryLock() {
+		return nil, protocol.NewError(protocol.ErrInternal, true, protocol.SideEffectNone, "another macOS screenshot is in progress", "Retry the observation.", nil)
+	}
+	defer b.captureMu.Unlock()
+
+	if strings.ContainsRune(params.WindowTitle, 0) {
+		return nil, protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, "window title contains a NUL byte", "", nil)
+	}
+	title := C.CString(params.WindowTitle)
+	defer C.free(unsafe.Pointer(title))
+
+	maxWidth := params.MaxWidth
+	if maxWidth <= 0 {
+		maxWidth = 1280
+	}
+	maxWidth = min(maxWidth, 4096)
+	mime := "image/png"
+	var jpeg C.int
+	if strings.EqualFold(params.Format, "jpeg") || strings.EqualFold(params.Format, "jpg") {
+		jpeg = 1
+		mime = "image/jpeg"
+	}
+	result := C.ir_capture(title, C.int(maxWidth), jpeg)
+	defer C.ir_capture_free(result)
+
+	switch result.status {
+	case C.IR_CAPTURE_OK:
+	case C.IR_CAPTURE_NOT_FOUND:
+		return nil, protocol.NewError(protocol.ErrNotFound, false, protocol.SideEffectNone, fmt.Sprintf("visible window matching %q not found", params.WindowTitle), "Check the window title or observe the main display.", nil)
+	case C.IR_CAPTURE_FAILED:
+		return nil, protocol.NewError(protocol.ErrInternal, true, protocol.SideEffectNone, C.GoString(result.error), "Check that the desktop is unlocked and active.", nil)
+	default:
+		return nil, protocol.CapabilityUnavailableError("gui_observe", macCaptureCapability(result.status))
+	}
+
+	bounds := protocol.Rect{X: int(result.x), Y: int(result.y), W: int(result.width), H: int(result.height)}
+	snapshot := &CapturedSnapshot{
+		ImageBytes:      C.GoBytes(result.data, C.int(result.size)),
+		ImageMime:       mime,
+		ImageWidth:      int(result.image_width),
+		ImageHeight:     int(result.image_height),
+		ScreenBounds:    bounds,
+		DPIScale:        float64(result.scale),
+		WindowHandle:    uintptr(result.window_id),
+		WindowProcessID: uint32(result.window_pid),
+	}
+	if result.window_id != 0 {
+		snapshot.WindowTitle = C.GoString(result.title)
+		snapshot.WindowBounds = &bounds
+	}
+	return snapshot, nil
+}
+
+func (b *darwinBackend) runDesktop(serve func() error) error {
+	done := make(chan error, 1)
+	go func() {
+		done <- serve()
+		C.ir_stop_app()
+	}()
+	C.ir_run_app()
+	return <-done
+}
+
+func (b *darwinBackend) StartUsage(onUserEnd func()) error {
+	handle := cgo.NewHandle(onUserEnd)
+	if C.ir_show_usage(C.uintptr_t(handle)) == 0 {
+		handle.Delete()
+		return fmt.Errorf("could not display the desktop usage notice")
+	}
+	b.usage = handle
+	return nil
+}
+
+func (b *darwinBackend) StopUsage() {
+	if b.usage != 0 {
+		C.ir_hide_usage()
+		b.usage.Delete()
+		b.usage = 0
+	}
+}
+
+func (b *darwinBackend) OverlayVisible() bool { return C.ir_usage_visible() != 0 }
+
+//export irDarwinEndUsage
+func irDarwinEndUsage(handle C.uintptr_t) {
+	onUserEnd := cgo.Handle(handle).Value().(func())
+	go onUserEnd()
+}

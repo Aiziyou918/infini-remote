@@ -63,6 +63,30 @@ type Backend interface {
 	Close()
 }
 
+// captureBackend supports desktop observation independently of input.
+type captureBackend interface {
+	captureCapability() protocol.CapabilityStatus
+}
+
+func (w *Worker) captureCapability() protocol.CapabilityStatus {
+	if backend, ok := w.backend.(captureBackend); ok {
+		return backend.captureCapability()
+	}
+	available, reason := w.backend.Available()
+	state := protocol.CapSessionUnavailable
+	if available {
+		state = protocol.CapAvailable
+	}
+	return protocol.CapabilityStatus{State: state, Reason: reason}
+}
+
+func (w *Worker) rejectUnsupportedInput() error {
+	if _, ok := w.backend.(captureBackend); ok {
+		return protocol.CapabilityUnavailableError("gui_input", captureOnlyInput)
+	}
+	return nil
+}
+
 type textInputProgress struct {
 	injected     int
 	confirmed    *int
@@ -171,6 +195,14 @@ func (w *Worker) stopLease(generation uint64, humanReason string) bool {
 }
 
 // Serve listens on the user-private GUI worker IPC endpoint until ctx is cancelled.
+// RunDesktop runs a worker in its interactive session. AppKit owns the main thread on macOS.
+func (w *Worker) RunDesktop(ctx context.Context, endpoint string, managed bool) error {
+	if runner, ok := w.backend.(interface{ runDesktop(func() error) error }); ok {
+		return runner.runDesktop(func() error { return w.Serve(ctx, endpoint, managed) })
+	}
+	return w.Serve(ctx, endpoint, managed)
+}
+
 func (w *Worker) Serve(ctx context.Context, endpoint string, managed bool) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -231,11 +263,16 @@ func (w *Worker) handleConn(ctx context.Context, conn net.Conn, managed bool, sh
 func (w *Worker) dispatch(ctx context.Context, method string, raw json.RawMessage, managed bool) (any, error) {
 	switch method {
 	case "worker.ping":
-		avail, reason := w.backend.Available()
-		return workerStatus{
-			Available: avail, Reason: reason, Backend: w.backend.Name(), SessionEpoch: w.SessionEpoch(),
+		capture := w.captureCapability()
+		status := workerStatus{
+			Available: capture.State == protocol.CapAvailable, Reason: capture.Reason, Backend: w.backend.Name(), SessionEpoch: w.SessionEpoch(),
 			Version: protocol.BuildVersion, Hash: platform.SelfBinaryHash(), Managed: managed,
-		}, nil
+		}
+		if _, ok := w.backend.(captureBackend); ok {
+			status.CaptureOnly = true
+			status.CaptureState = capture.State
+		}
+		return status, nil
 	case "gui.status":
 		return w.Status(), nil
 	case "gui.lease_acquire":
@@ -319,6 +356,9 @@ func (w *Worker) Status() *protocol.GUILeaseStatus {
 }
 
 func (w *Worker) AcquireLease(params protocol.GUILeaseParams) (*protocol.GUILeaseStatus, error) {
+	if err := w.rejectUnsupportedInput(); err != nil {
+		return nil, err
+	}
 	id, err := w.useDesktop(params.UsageID, false)
 	if err != nil {
 		return nil, err
@@ -417,11 +457,8 @@ func (w *Worker) ReleaseLease() *protocol.GUILeaseStatus {
 }
 
 func (w *Worker) Observe(params protocol.GUIObserveParams) (*protocol.GUIObserveResult, []byte, error) {
-	if avail, reason := w.backend.Available(); !avail {
-		return nil, nil, protocol.CapabilityUnavailableError("gui_observe", protocol.CapabilityStatus{
-			State:  protocol.CapSessionUnavailable,
-			Reason: reason,
-		})
+	if capability := w.captureCapability(); capability.State != protocol.CapAvailable {
+		return nil, nil, protocol.CapabilityUnavailableError("gui_observe", capability)
 	}
 	usageID, err := w.useDesktop(params.UsageID, false)
 	if err != nil {
@@ -518,6 +555,9 @@ func (w *Worker) captureForUsage(params protocol.GUIObserveParams, usageID strin
 }
 
 func (w *Worker) Act(params protocol.GUIActParams) (*protocol.GUIActResult, []byte, error) {
+	if err := w.rejectUnsupportedInput(); err != nil {
+		return nil, nil, err
+	}
 	w.actMu.Lock()
 	defer w.actMu.Unlock()
 	if avail, reason := w.backend.Available(); !avail {

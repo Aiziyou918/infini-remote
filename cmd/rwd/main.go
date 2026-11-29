@@ -124,7 +124,7 @@ func cmdGUIWorker(args []string) error {
 	fs := flag.NewFlagSet("gui-worker", flag.ExitOnError)
 	stateDir := fs.String("state-dir", "", "state directory")
 	encodedStateDir := fs.String("state-dir-base64", "", "state directory encoded as URL-safe base64")
-	install := fs.Bool("install", false, "register on-demand launch for the current Windows desktop user")
+	install := fs.Bool("install", false, "register on-demand launch for the current desktop user")
 	uninstall := fs.Bool("uninstall", false, "remove on-demand launch for the current Windows desktop user")
 	background := fs.Bool("background", false, "write worker logs to the state directory")
 	_ = fs.Parse(args)
@@ -163,7 +163,7 @@ func cmdGUIWorker(args []string) error {
 		log = f
 	}
 	fmt.Fprintf(log, "%s rwd %s gui-worker starting on %s (epoch=%s)\n", time.Now().Format(time.RFC3339), protocol.BuildVersion, ep, worker.SessionEpoch())
-	err = worker.Serve(ctx, ep, *background)
+	err = worker.RunDesktop(ctx, ep, *background)
 	if err != nil && *background {
 		fmt.Fprintln(log, err)
 	}

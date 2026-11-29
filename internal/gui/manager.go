@@ -38,13 +38,23 @@ type workerWaitResult struct {
 }
 
 type workerStatus struct {
-	Available    bool   `json:"available"`
-	SessionEpoch string `json:"session_epoch"`
-	Reason       string `json:"reason"`
-	Backend      string `json:"backend"`
-	Version      string `json:"rwd_version"`
-	Hash         string `json:"rwd_hash"`
-	Managed      bool   `json:"managed"`
+	Available    bool                     `json:"available"`
+	SessionEpoch string                   `json:"session_epoch"`
+	Reason       string                   `json:"reason"`
+	Backend      string                   `json:"backend"`
+	Version      string                   `json:"rwd_version"`
+	Hash         string                   `json:"rwd_hash"`
+	Managed      bool                     `json:"managed"`
+	CaptureOnly  bool                     `json:"capture_only,omitempty"`
+	CaptureState protocol.CapabilityState `json:"capture_state,omitempty"`
+}
+
+var captureOnlyInput = protocol.CapabilityStatus{
+	State: protocol.CapUnsupported, Reason: "this desktop worker supports screenshots only",
+}
+
+func SupportsOnDemandWorker() bool {
+	return runtime.GOOS == "windows" || nativeDarwinDesktop
 }
 
 func NewManager(stateDir string, ipc platform.LocalIPC) *Manager {
@@ -60,10 +70,6 @@ func NewManager(stateDir string, ipc platform.LocalIPC) *Manager {
 
 // ProbeCapabilities queries the live GUI worker (if running) and reports honest desktop capabilities.
 func (m *Manager) ProbeCapabilities(ctx context.Context) (observe, input, isolated protocol.CapabilityStatus, epoch string) {
-	if runtime.GOOS != "windows" {
-		status := protocol.CapabilityStatus{State: protocol.CapUnsupported, Reason: "desktop worker is only available on Windows"}
-		return status, status, status, ""
-	}
 	ep, err := platform.GUIWorkerEndpoint(m.stateDir)
 	if err != nil {
 		st := protocol.CapabilityStatus{State: protocol.CapSessionUnavailable, Reason: err.Error()}
@@ -74,17 +80,29 @@ func (m *Manager) ProbeCapabilities(ctx context.Context) (observe, input, isolat
 
 	var status workerStatus
 	if err := m.callWorker(pctx, ep, "worker.ping", nil, &status); err != nil {
+		if !SupportsOnDemandWorker() {
+			unsupported := protocol.CapabilityStatus{State: protocol.CapUnsupported, Reason: "no native desktop worker in this build"}
+			return unsupported, unsupported, unsupported, ""
+		}
 		unavail := protocol.CapabilityStatus{
 			State:  protocol.CapSessionUnavailable,
 			Reason: "no interactive gui-worker connected; see the GUI worker task check in doctor",
 		}
-		return unavail, unavail, protocol.CapabilityStatus{
+		input := unavail
+		if nativeDarwinDesktop {
+			input = captureOnlyInput
+		}
+		return unavail, input, protocol.CapabilityStatus{
 			State:  protocol.CapUnsupported,
 			Reason: "isolated virtual desktop input is not enabled",
 		}, ""
 	}
 	if !status.Available {
 		st := protocol.CapabilityStatus{State: protocol.CapSessionUnavailable, Reason: status.Reason}
+		if status.CaptureOnly {
+			st.State = status.CaptureState
+			return st, captureOnlyInput, captureOnlyInput, status.SessionEpoch
+		}
 		return st, st, protocol.CapabilityStatus{State: protocol.CapUnsupported, Reason: "isolated input unsupported"}, status.SessionEpoch
 	}
 	if status.Hash != platform.SelfBinaryHash() || status.Version != protocol.BuildVersion {
@@ -95,6 +113,9 @@ func (m *Manager) ProbeCapabilities(ctx context.Context) (observe, input, isolat
 		State:   protocol.CapAvailable,
 		Reason:  fmt.Sprintf("gui-worker connected (%s)", status.Backend),
 		Details: map[string]any{"session_epoch": status.SessionEpoch, "rwd_version": status.Version, "rwd_hash": status.Hash},
+	}
+	if status.CaptureOnly {
+		return avail, captureOnlyInput, captureOnlyInput, status.SessionEpoch
 	}
 	return avail, avail, protocol.CapabilityStatus{
 		State:  protocol.CapUnsupported,
@@ -241,7 +262,7 @@ func (m *Manager) GetImage(token string) ([]byte, string, string, bool) {
 func (m *Manager) callWorker(ctx context.Context, endpoint, method string, params any, out any) error {
 	var conn net.Conn
 	var err error
-	if (method == "gui.observe" || method == "gui.use_begin" || method == "gui.wait") && runtime.GOOS == "windows" {
+	if (method == "gui.observe" || method == "gui.use_begin" || method == "gui.wait") && SupportsOnDemandWorker() {
 		conn, err = m.dialWorkerForObserve(ctx, endpoint)
 	} else {
 		conn, err = m.dialWorker(ctx, endpoint)

@@ -12,10 +12,6 @@ import (
 
 type stubBackend struct{}
 
-func NewPlatformBackend() Backend {
-	return &stubBackend{}
-}
-
 func (s *stubBackend) Name() string { return runtime.GOOS + "_stub" }
 
 func (s *stubBackend) Available() (bool, string) {

@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"syscall"
-	"time"
 
 	"github.com/creack/pty"
 )
@@ -44,7 +43,6 @@ func startUnixPTYProcess(cmd *exec.Cmd, cfg ProcessConfig) (*ManagedProcess, err
 	}
 	pid := cmd.Process.Pid
 	// pty.StartWithSize sets Setsid=true, making pid its own process group leader.
-	pgid := pid
 	handle := &unixPTYHandle{f: ptmx}
 
 	return &ManagedProcess{
@@ -68,19 +66,7 @@ func startUnixPTYProcess(cmd *exec.Cmd, cfg ProcessConfig) (*ManagedProcess, err
 			return -1, err
 		},
 		killFn: func() error {
-			_ = syscall.Kill(-pgid, syscall.SIGTERM)
-			deadline := time.Now().Add(400 * time.Millisecond)
-			for time.Now().Before(deadline) {
-				if err := syscall.Kill(-pgid, 0); errors.Is(err, syscall.ESRCH) {
-					return nil
-				}
-				time.Sleep(25 * time.Millisecond)
-			}
-			err := syscall.Kill(-pgid, syscall.SIGKILL)
-			if errors.Is(err, syscall.ESRCH) {
-				return nil
-			}
-			return err
+			return terminateUnixProcessGroup(pid)
 		},
 		closeFn: func() error {
 			return ptmx.Close()
