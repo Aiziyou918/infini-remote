@@ -7,7 +7,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"time"
 
@@ -34,11 +33,6 @@ func ConnectStdio(ctx context.Context, stateDir string, in io.Reader, out io.Wri
 		return err
 	}
 	defer conn.Close()
-	if runtime.GOOS == "windows" {
-		if exe, eerr := os.Executable(); eerr == nil {
-			platform.CleanupOldBootstrappedBinaries(exe)
-		}
-	}
 
 	var wg sync.WaitGroup
 	wg.Add(2)

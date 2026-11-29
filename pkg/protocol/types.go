@@ -448,13 +448,15 @@ type GUILeaseParams struct {
 }
 
 type GUILeaseStatus struct {
-	UsageID          string     `json:"usage_id,omitempty"`
-	UsageEndedByUser bool       `json:"usage_ended_by_user,omitempty"`
-	Active           bool       `json:"active"`
-	SessionEpoch     string     `json:"session_epoch"`
-	ExpiresAt        *time.Time `json:"expires_at,omitempty"`
-	HumanYielded     bool       `json:"human_yielded"`
-	YieldReason      string     `json:"yield_reason,omitempty"`
-	EmergencyKey     string     `json:"emergency_key,omitempty"`
-	OverlayVisible   bool       `json:"overlay_visible"`
+	UsageID            string     `json:"usage_id,omitempty"`
+	UsageEndedByUser   bool       `json:"usage_ended_by_user,omitempty"`
+	Active             bool       `json:"active"`
+	SessionEpoch       string     `json:"session_epoch"`
+	ExpiresAt          *time.Time `json:"expires_at,omitempty"`
+	HumanYielded       bool       `json:"human_yielded"`
+	YieldReason        string     `json:"yield_reason,omitempty"`
+	EmergencyKey       string     `json:"emergency_key,omitempty"`
+	OverlayVisible     bool       `json:"overlay_visible"`
+	FocusRestoreFailed bool       `json:"focus_restore_failed,omitempty"`
+	Warning            string     `json:"warning,omitempty"`
 }

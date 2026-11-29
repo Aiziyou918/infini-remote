@@ -3,7 +3,10 @@ package test
 import (
 	"bufio"
 	"bytes"
+	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -13,6 +16,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/infini-remote/infini-remote/pkg/protocol"
+	"github.com/infini-remote/infini-remote/pkg/transport"
 )
 
 func buildBinaries(t *testing.T) (rwBin, rwdBin string) {
@@ -32,6 +38,83 @@ func buildBinaries(t *testing.T) (rwBin, rwdBin string) {
 		t.Fatalf("build rw: %v\n%s", err, string(out))
 	}
 	return rwBin, rwdBin
+}
+
+func TestSelectedRWDBinaryRequiresExplicitServeRestart(t *testing.T) {
+	rwBinary, oldBinary := buildBinaries(t)
+	newBinary := filepath.Join(t.TempDir(), filepath.Base(oldBinary))
+	const newVersion = "upgrade-regression-v2"
+	build := exec.Command("go", "build", "-ldflags",
+		"-X github.com/infini-remote/infini-remote/pkg/protocol.BuildVersion="+newVersion, "-o", newBinary, "../cmd/rwd")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build second rwd: %v\n%s", err, out)
+	}
+	newBytes, err := os.ReadFile(newBinary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newHash := fmt.Sprintf("%x", sha256.Sum256(newBytes))
+	stateDir := t.TempDir()
+	options := func(binary string) transport.DialOptions {
+		return transport.DialOptions{LocalRWDBinPath: binary, DirectCommand: []string{binary, "connect", "--stdio", "--state-dir", stateDir}}
+	}
+	shutdown := options(newBinary)
+	shutdown.AllowServeBinaryMismatch = true
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if sess, err := transport.Dial(ctx, shutdown); err == nil {
+			_ = sess.Call(ctx, "system.shutdown", nil, nil)
+			_ = sess.Close()
+			time.Sleep(220 * time.Millisecond)
+		}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	old, err := transport.Dial(ctx, options(oldBinary))
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldHash := old.Meta.RWDHash
+	_ = old.Close()
+
+	_, err = transport.Dial(ctx, options(newBinary))
+	var mismatch *protocol.RPCError
+	if !errors.As(err, &mismatch) || mismatch.Code != protocol.ErrVersionMismatch ||
+		mismatch.Details["running_rwd_hash"] != oldHash || mismatch.Details["expected_rwd_hash"] != newHash {
+		t.Fatalf("new connector silently accepted old serve: %v", err)
+	}
+	direct := fmt.Sprintf("%s connect --stdio --state-dir %s", newBinary, stateDir)
+	doctor := runRWJSON(t, rwBinary, direct, "--local-rwd-bin", newBinary, "doctor", "local")
+	doctorJSON, _ := json.Marshal(doctor)
+	if doctor["ok"] != true || !bytes.Contains(doctorJSON, []byte(`"name":"serve_binary","status":"WARN"`)) ||
+		!bytes.Contains(doctorJSON, []byte(newHash)) {
+		t.Fatalf("doctor did not explain why the old serve was running: %s", doctorJSON)
+	}
+	maintenance, err := transport.Dial(ctx, shutdown)
+	if err != nil || maintenance.ServeBinaryMismatch == nil || maintenance.Meta.RWDHash != oldHash {
+		t.Fatalf("maintenance could not reach the old serve: %v", err)
+	}
+	if err := maintenance.Call(ctx, "system.shutdown", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	_ = maintenance.Close()
+
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		current, err := transport.Dial(ctx, options(newBinary))
+		if err == nil {
+			defer current.Close()
+			if current.Meta.RWDHash != newHash || current.Meta.RWDVersion != newVersion {
+				t.Fatalf("unexpected serve after the restart: %+v", current.Meta)
+			}
+			break
+		}
+		if !errors.As(err, &mismatch) || mismatch.Code != protocol.ErrVersionMismatch || !time.Now().Before(deadline) {
+			t.Fatalf("the new serve did not take over after explicit shutdown: %v", err)
+		}
+		time.Sleep(70 * time.Millisecond)
+	}
 }
 
 func runRWJSON(t *testing.T, rwBin string, directCmd string, args ...string) map[string]any {

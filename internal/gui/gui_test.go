@@ -144,6 +144,30 @@ func TestWindowAndInvokeActionsRequireQuietDesktop(t *testing.T) {
 	}
 }
 
+func TestInvokesCanShareLeaseUntilRelease(t *testing.T) {
+	backend := &mockGUIBackend{}
+	worker := NewWorker(backend, nil)
+	t.Cleanup(func() { worker.endUsage("", false) })
+	snapshot, _, err := worker.Observe(protocol.GUIObserveParams{IncludeControls: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := protocol.GUIActParams{SnapshotID: snapshot.SnapshotID, ControlRef: "c1", Action: "invoke", LeaseDurationMs: 1500, ObserveAfter: true}
+	opened, _, err := worker.Act(first)
+	if err != nil || !worker.Status().Active || opened.ObservedAfter == nil || !opened.ObservedAfter.LeaseActive {
+		t.Fatalf("opening a menu did not retain the lease and observe its controls: %+v, %v", opened, err)
+	}
+	second := protocol.GUIActParams{SnapshotID: opened.ObservedAfter.SnapshotID, ControlRef: "c1", Action: "invoke"}
+	if _, _, err := worker.Act(second); err != nil || backend.leaseStarts != 1 || backend.invocations != 2 || !worker.Status().Active {
+		t.Fatalf("the follow-up control did not use the same lease: %v", err)
+	}
+	backend.focusRestoreFailed = true
+	released := worker.ReleaseLease()
+	if released.Active || !backend.leaseStopped || !released.FocusRestoreFailed || released.Warning == "" {
+		t.Fatalf("release did not report the focus outcome: %+v", released)
+	}
+}
+
 func (m *mockGUIBackend) ValidateInput(snap *StoredSnapshot, screenX, screenY int, params protocol.GUIActParams) error {
 	if m.occluded {
 		return protocol.StaleGUIRefError("target coordinate is occluded by noVNC", nil)

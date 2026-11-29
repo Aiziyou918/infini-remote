@@ -19,13 +19,33 @@ const (
 	textBackpressureDrain   = 350 * time.Millisecond
 	textRestoreHeadroom     = 300 * time.Millisecond
 	textMaxInFlightRunes    = 24
+	textMaxUnreadableRunes  = 24
 	textReadbackTimeout     = 2500 * time.Millisecond
 	textReadbackQuiet       = 300 * time.Millisecond
 	textResumeHint          = "Re-observe the current control value before resuming. Readback counts describe an observation, and pending input may still reach the control."
 	textLongInputResumeHint = "Re-observe the current control value before resuming, or prefer the set_text control action for long text."
 )
 
-var errTextLeaseLimit = errors.New("the input lease reached its text time limit")
+var (
+	errTextLeaseLimit      = errors.New("the input lease reached its text time limit")
+	errTextReadbackChanged = errors.New("the control value stopped matching the submitted text")
+)
+
+const (
+	textASCII = iota
+	textUnicode
+	textNewline
+)
+
+func textInputClass(r rune) int {
+	if r == '\n' {
+		return textNewline
+	}
+	if r < 128 {
+		return textASCII
+	}
+	return textUnicode
+}
 
 func typeDesktopText(target uintptr, text string, expires time.Time, progress *textInputProgress, guard func() error) error {
 	want := []rune(text)
@@ -53,11 +73,20 @@ func typeDesktopTextWithSender(
 	read func() (string, bool),
 	sendBatch func(units []uint16) (int, error),
 ) error {
+	want = []rune(normalizeControlText(string(want)))
 	progress.verification = protocol.GUITextUnavailable
 	var before string
 	known := false
-	if read != nil && !slices.Contains(want, '\r') {
+	if read != nil {
 		before, known = read()
+	}
+	if !known && len(want) > textMaxUnreadableRunes {
+		if progress.release != nil {
+			progress.release()
+		}
+		return protocol.NewError(protocol.ErrCapabilityUnavailable, false, protocol.SideEffectNone,
+			"long keyboard input requires a readable target control", textLongInputResumeHint,
+			map[string]any{"text_runes_requested": len(want), "text_verification": progress.verification})
 	}
 	baseline := []rune(normalizeControlText(before))
 	totalBudget := max(0, time.Until(expires))
@@ -85,97 +114,92 @@ func typeDesktopTextWithSender(
 		return confirmedTextPrefix(baseline, afterRunes, want[:injected])
 	}
 
-	units := utf16.Encode(want)
-	unitsDelivered := 0
-	lastConfirmed := 0
-	trackBackpressure := known
+	lastConfirmed, previousClass := 0, -1
 	startedAt := time.Now()
+	unitsSubmitted := 0
 	var sendErr error
-
-	for unitsDelivered < len(units) {
-		if err := guard(); err != nil {
-			sendErr = err
-			break
+	waitForReadback := func(maxInFlight int, deadline time.Time) error {
+		for {
+			if err := guard(); err != nil {
+				return err
+			}
+			count, trackable := readConfirmed(progress.injected)
+			if !trackable || count < lastConfirmed {
+				return errTextReadbackChanged
+			}
+			lastConfirmed = count
+			if progress.injected-lastConfirmed <= maxInFlight {
+				return nil
+			}
+			if !time.Now().Before(deadline) {
+				return errTextLeaseLimit
+			}
+			time.Sleep(min(8*time.Millisecond, time.Until(deadline)))
+		}
+	}
+	for progress.injected < len(want) {
+		start := progress.injected
+		class := textInputClass(want[start])
+		end := start + 1
+		for class != textNewline && end < min(len(want), start+8) && textInputClass(want[end]) == class {
+			end++
+		}
+		if known && start > 0 {
+			maxInFlight := textMaxInFlightRunes - (end - start)
+			// Separate ASCII, non-ASCII, and newlines by an application readback.
+			// Some input methods deliver those groups through different paths.
+			if class != previousClass || class == textNewline {
+				maxInFlight = 0
+			}
+			if start-lastConfirmed > maxInFlight {
+				if sendErr = waitForReadback(maxInFlight, injectDeadline); sendErr != nil {
+					break
+				}
+			}
 		}
 		if !time.Now().Before(injectDeadline) {
 			sendErr = errTextLeaseLimit
 			break
 		}
-		for trackBackpressure && progress.injected-lastConfirmed >= textMaxInFlightRunes {
-			count, trackable := readConfirmed(progress.injected)
-			if !trackable {
-				trackBackpressure = false
-				perUnitDelay = 3 * time.Millisecond
-				break
-			}
-			lastConfirmed = count
-			if progress.injected-lastConfirmed < textMaxInFlightRunes {
-				break
-			}
-			if !time.Now().Before(injectDeadline) {
-				sendErr = errTextLeaseLimit
-				break
-			}
-			time.Sleep(15 * time.Millisecond)
-			if err := guard(); err != nil {
-				sendErr = err
-				break
-			}
-		}
-		if sendErr != nil {
+		if sendErr = guard(); sendErr != nil {
 			break
 		}
-		end := min(len(units), unitsDelivered+8)
-		if end < len(units) && units[end-1] >= 0xd800 && units[end-1] <= 0xdbff {
-			end++
-		}
-		delivered, err := sendBatch(units[unitsDelivered:end])
-		unitsDelivered += delivered
-		progress.injected = completedTextRunes(units[:unitsDelivered])
+		units := utf16.Encode(want[start:end])
+		delivered, err := sendBatch(units)
+		unitsSubmitted += delivered
+		progress.injected += completedTextRunes(units[:delivered])
+		previousClass = class
 		if err != nil {
 			sendErr = err
 			break
 		}
-		if unitsDelivered < len(units) {
-			targetTime := startedAt.Add(time.Duration(unitsDelivered) * perUnitDelay)
-			if wait := time.Until(targetTime); wait > 0 {
-				time.Sleep(wait)
-			}
+		if delivered != len(units) {
+			sendErr = protocol.OutcomeUnknownError("Windows did not accept every event in the text batch", nil)
+			break
+		}
+		if progress.injected < len(want) {
+			nextBatch := startedAt.Add(time.Duration(unitsSubmitted) * perUnitDelay)
+			time.Sleep(time.Until(nextBatch))
 		}
 	}
 
-	leaseLimitHit := errors.Is(sendErr, errTextLeaseLimit)
-	if progress.injected > 0 && (sendErr == nil || leaseLimitHit) {
+	readbackChanged := errors.Is(sendErr, errTextReadbackChanged)
+	if progress.injected > 0 && (sendErr == nil || errors.Is(sendErr, errTextLeaseLimit) || readbackChanged) {
 		// Wait for already queued keystrokes to land in the target control before
 		// restoring foreground focus, preventing dropped characters or cross-window leaks.
-		if trackBackpressure {
-			for {
-				if count, trackable := readConfirmed(progress.injected); !trackable {
-					trackBackpressure = false
-					break
-				} else if count >= progress.injected {
-					break
-				}
-				if !time.Now().Before(drainDeadline) {
-					break
-				}
-				time.Sleep(15 * time.Millisecond)
-				if err := guard(); err != nil {
+		if known && !readbackChanged {
+			if err := waitForReadback(0, drainDeadline); err != nil {
+				readbackChanged = errors.Is(err, errTextReadbackChanged)
+				if !errors.Is(err, errTextLeaseLimit) {
 					sendErr = err
-					leaseLimitHit = false
-					break
 				}
 			}
 		}
-		if !trackBackpressure && (sendErr == nil || leaseLimitHit) {
-			blindEnd := time.Now().Add(min(textInputDrain, max(0, time.Until(drainDeadline))))
-			for time.Now().Before(blindEnd) {
-				time.Sleep(15 * time.Millisecond)
-				if err := guard(); err != nil {
-					sendErr = err
-					leaseLimitHit = false
-					break
-				}
+		if !known || readbackChanged {
+			// Stop sending immediately on a divergence. Give only the input
+			// already submitted a bounded chance to finish before restoring focus.
+			if err := waitWhileLeased(guard, min(drainBudget, max(0, time.Until(drainDeadline)))); err != nil {
+				sendErr = err
 			}
 		}
 	}
@@ -189,7 +213,7 @@ func typeDesktopTextWithSender(
 		return nil
 	}
 	if progress.injected == 0 {
-		if leaseLimitHit {
+		if errors.Is(sendErr, errTextLeaseLimit) {
 			return protocol.StaleGUIRefError(errTextLeaseLimit.Error(), nil)
 		}
 		return sendErr
@@ -202,12 +226,17 @@ func typeDesktopTextWithSender(
 		details["text_runes_confirmed"] = *progress.confirmed
 		details["text_runes_delivered"] = *progress.confirmed
 	}
+	if readbackChanged {
+		details["text_runes_last_matching"] = lastConfirmed
+	}
 	if sendErr != nil {
 		cause := sendErr
 		hint := textResumeHint
-		if leaseLimitHit {
+		if errors.Is(sendErr, errTextLeaseLimit) {
 			cause = protocol.StaleGUIRefError(errTextLeaseLimit.Error(), nil)
 			hint = textLongInputResumeHint
+		} else if errors.Is(sendErr, errTextReadbackChanged) {
+			cause = protocol.NewError(protocol.ErrOutcomeUnknown, false, protocol.SideEffectApplied, errTextReadbackChanged.Error(), hint, nil)
 		}
 		err := partialGUIError(cause, "text input did not complete", details)
 		var rpcErr *protocol.RPCError

@@ -524,10 +524,6 @@ func controlUnavailable(reason string) error {
 	return protocol.CapabilityUnavailableError("gui_input", protocol.CapabilityStatus{State: protocol.CapUnsupported, Reason: reason})
 }
 
-func normalizeControlText(text string) string {
-	return strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\r", "\n")
-}
-
 func snapshotTarget(snap *StoredSnapshot) uintptr {
 	if snap.Captured.WindowHandle != 0 {
 		return snap.Captured.WindowHandle
@@ -643,6 +639,11 @@ func (b *windowsBackend) ActCoordinate(snap *StoredSnapshot, screenX, screenY in
 	}
 
 	target := snapshotTarget(snap)
+	if snap.Captured.WindowHandle != 0 {
+		if err := lease.checkControlTarget(rootWindow(target)); err != nil {
+			return err
+		}
+	}
 	pointed := params.X != nil && params.Y != nil && params.Action != "key"
 	var activated bool
 	var directVisible bool
@@ -685,6 +686,9 @@ func (b *windowsBackend) ActCoordinate(snap *StoredSnapshot, screenX, screenY in
 		}
 		if snap.Captured.WindowHandle == 0 {
 			target = hit
+			if err := lease.checkControlTarget(rootWindow(target)); err != nil {
+				return err
+			}
 			if params.Action != "move" {
 				if err := b.desktopActivationAllowed(hit); err != nil {
 					return err
@@ -761,13 +765,22 @@ func (b *windowsBackend) ActCoordinate(snap *StoredSnapshot, screenX, screenY in
 		}
 		return partial(err)
 	case "key":
+		if err := lease.checkControlTarget(rootWindow(target)); err != nil {
+			return partial(err)
+		}
 		if err := b.validateForeground(target); err != nil {
 			return partial(err)
 		}
 		if err := guard(); err != nil {
 			return partial(err)
 		}
-		return partial(sendNamedKey(params.Keys))
+		if err := sendNamedKey(params.Keys); err != nil {
+			return partial(err)
+		}
+		if err := waitWhileLeased(guard, 200*time.Millisecond); err != nil {
+			return partialGUIError(err, "the key was submitted before the desktop was interrupted", nil)
+		}
+		return nil
 	}
 	return nil
 }
@@ -1163,6 +1176,11 @@ func sendUnicodeBatch(units []uint16) (int, error) {
 	}
 	inputs := make([]winInput, 0, 2*len(units))
 	for _, unit := range units {
+		if unit == '\n' {
+			// Edit controls receive a literal carriage return as WM_CHAR.
+			// Keep this a Unicode packet instead of a physical Enter command.
+			unit = '\r'
+		}
 		inputs = append(inputs, keyboardInput(0, unit, keyEventUnicode), keyboardInput(0, unit, keyEventUnicode|keyEventKeyUp))
 	}
 	if err := sendInputs(inputs); err != nil {

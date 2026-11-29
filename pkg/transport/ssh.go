@@ -173,25 +173,34 @@ func ParseHostPath(spec string) (host, remotePath string, ok bool) {
 
 // DialOptions configures how rw connects to a target host.
 type DialOptions struct {
-	Host              string
-	SSHBin            string
-	SFTPBin           string
-	SSHArgs           []string
-	RemoteRWDBin      string
-	LocalRWDBinDir    string // directory containing prebuilt rwd-<os>-<arch>[.exe] binaries for auto-bootstrap
-	LocalRWDBinPath   string // explicit rwd binary to upload if remote is missing or mismatched
-	BootstrapCacheDir string // overrides the per-user bootstrap cache location
-	StateDir          string
-	DirectCommand     []string // if non-empty, spawns this local command instead of ssh (used for local/testing)
-	HandshakeTimeout  time.Duration
-	AutoBootstrap     bool
+	Host                     string
+	SSHBin                   string
+	SFTPBin                  string
+	SSHArgs                  []string
+	RemoteRWDBin             string
+	LocalRWDBinDir           string // directory containing prebuilt rwd-<os>-<arch>[.exe] binaries for auto-bootstrap
+	LocalRWDBinPath          string // explicit rwd binary to upload if remote is missing or mismatched
+	BootstrapCacheDir        string // overrides the per-user bootstrap cache location
+	StateDir                 string
+	DirectCommand            []string // if non-empty, spawns this local command instead of ssh (used for local/testing)
+	HandshakeTimeout         time.Duration
+	AutoBootstrap            bool
+	AllowServeBinaryMismatch bool // for diagnostics and explicit shutdown of the existing serve
 }
 
 // Dial connects to a target host via system ssh -T (or DirectCommand), performs handshake, and opens yamux.
 func Dial(ctx context.Context, opts DialOptions) (*ClientSession, error) {
 	if len(opts.DirectCommand) > 0 {
 		sess, err := dialCommand(ctx, opts.DirectCommand[0], opts.DirectCommand[1:], opts.HandshakeTimeout)
-		return sess, connectError(err)
+		if err != nil {
+			return nil, connectError(err)
+		}
+		expected, err := configuredRWDHash(opts, sess.Meta)
+		if err != nil {
+			_ = sess.Close()
+			return nil, err
+		}
+		return checkServeBinary(sess, expected, opts.AllowServeBinaryMismatch)
 	}
 	if err := validateSSHHost(opts.Host); err != nil {
 		return nil, err
@@ -207,40 +216,102 @@ func Dial(ctx context.Context, opts DialOptions) (*ClientSession, error) {
 
 	cacheFile := bootstrapCachePath(opts)
 	if opts.AutoBootstrap {
-		if cached, ok := readBootstrapCache(cacheFile); ok && cached.matchesLocalBinary(opts) {
-			cachedBin := bootstrapShellPath(cached.remotePath())
-			args := buildSSHConnectArgs(opts.SSHArgs, opts.Host, cachedBin, opts.StateDir)
-			sess, err := dialCommand(ctx, sshBin, args, opts.HandshakeTimeout)
-			if err == nil {
-				return sess, nil
+		if cached, ok := readBootstrapCache(cacheFile); ok {
+			if cached.matchesLocalBinary(opts) {
+				cachedBin := bootstrapShellPath(cached.remotePath())
+				args := buildSSHConnectArgs(opts.SSHArgs, opts.Host, cachedBin, opts.StateDir)
+				sess, err := dialCommand(ctx, sshBin, args, opts.HandshakeTimeout)
+				if err == nil {
+					return checkServeBinary(sess, cached.Hash, opts.AllowServeBinaryMismatch)
+				}
+				if !canBootstrap(err, cachedBin) {
+					return nil, connectError(err)
+				}
+				return dialBootstrapped(ctx, opts, sshBin, cacheFile, err)
 			}
-			if !canBootstrap(err, cachedBin) {
-				return nil, connectError(err)
-			}
+			// Start the selected version after shutdown even when rwd on PATH
+			// still points at the previous version.
+			return dialBootstrapped(ctx, opts, sshBin, cacheFile, nil)
 		}
 	}
 
 	args := buildSSHConnectArgs(opts.SSHArgs, opts.Host, remoteBin, opts.StateDir)
 	sess, err := dialCommand(ctx, sshBin, args, opts.HandshakeTimeout)
 	if err == nil {
-		return sess, nil
+		expected := ""
+		if opts.LocalRWDBinPath != "" || opts.LocalRWDBinDir != "" {
+			expected, err = configuredRWDHash(opts, sess.Meta)
+			if err != nil {
+				_ = sess.Close()
+				return nil, err
+			}
+		} else if opts.AutoBootstrap && (opts.RemoteRWDBin == "" || opts.RemoteRWDBin == "rwd") {
+			expected, _ = localRWDBinaryHash(opts, sess.Meta.OS, sess.Meta.Arch)
+		}
+		if mismatch := serveBinaryMismatch(sess.Meta, expected); opts.AutoBootstrap && mismatch != nil {
+			_ = sess.Close()
+			return dialBootstrapped(ctx, opts, sshBin, cacheFile, mismatch)
+		}
+		return checkServeBinary(sess, expected, opts.AllowServeBinaryMismatch)
 	}
 	if !opts.AutoBootstrap || !canBootstrap(err, remoteBin) {
 		return nil, connectError(err)
 	}
 
-	// Auto-bootstrap: detect target OS/arch, upload matching rwd binary via sftp, verify hash, and connect.
+	return dialBootstrapped(ctx, opts, sshBin, cacheFile, err)
+}
+
+func configuredRWDHash(opts DialOptions, meta *protocol.HandshakeMeta) (string, error) {
+	if opts.LocalRWDBinPath == "" && opts.LocalRWDBinDir == "" {
+		return "", nil
+	}
+	hash, err := localRWDBinaryHash(opts, meta.OS, meta.Arch)
+	if err != nil {
+		return "", protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone,
+			fmt.Sprintf("cannot verify the selected local rwd executable: %v", err), "Select a readable rwd executable for this target.", nil)
+	}
+	return hash, nil
+}
+
+func dialBootstrapped(ctx context.Context, opts DialOptions, sshBin, cacheFile string, previousErr error) (*ClientSession, error) {
 	installed, berr := bootstrapRemoteRWD(ctx, opts)
 	if berr != nil {
-		return nil, connectError(fmt.Errorf("connect failed (%v); auto-bootstrap also failed: %w", err, berr))
+		if previousErr == nil {
+			return nil, connectError(fmt.Errorf("auto-bootstrap failed: %w", berr))
+		}
+		return nil, connectError(fmt.Errorf("connect failed (%v); auto-bootstrap also failed: %w", previousErr, berr))
 	}
 	bootstrappedPath := bootstrapShellPath(installed.remotePath())
 	args2 := buildSSHConnectArgs(opts.SSHArgs, opts.Host, bootstrappedPath, opts.StateDir)
-	sess, err = dialCommand(ctx, sshBin, args2, opts.HandshakeTimeout)
-	if err == nil {
-		writeBootstrapCache(cacheFile, installed)
+	sess, err := dialCommand(ctx, sshBin, args2, opts.HandshakeTimeout)
+	if err != nil {
+		return nil, connectError(err)
 	}
-	return sess, connectError(err)
+	// The executable is already verified. Cache it even when serve is older,
+	// so the same connector starts the selected binary after shutdown.
+	writeBootstrapCache(cacheFile, installed)
+	return checkServeBinary(sess, installed.Hash, opts.AllowServeBinaryMismatch)
+}
+
+func serveBinaryMismatch(meta *protocol.HandshakeMeta, expected string) *protocol.RPCError {
+	if expected == "" || strings.EqualFold(meta.RWDHash, expected) {
+		return nil
+	}
+	return protocol.NewError(protocol.ErrVersionMismatch, false, protocol.SideEffectNone,
+		"the running rwd serve binary does not match the selected rwd executable",
+		"Use rw doctor with the same connection options for details. When ready to restart serve, run rw shutdown with those options, then reconnect.",
+		map[string]any{"running_rwd_version": meta.RWDVersion, "running_rwd_hash": meta.RWDHash, "expected_rwd_hash": expected})
+}
+
+func checkServeBinary(sess *ClientSession, expected string, maintenance bool) (*ClientSession, error) {
+	if mismatch := serveBinaryMismatch(sess.Meta, expected); mismatch != nil {
+		if !maintenance {
+			_ = sess.Close()
+			return nil, mismatch
+		}
+		sess.ServeBinaryMismatch = mismatch
+	}
+	return sess, nil
 }
 
 type commandExitError struct {

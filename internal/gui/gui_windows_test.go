@@ -381,6 +381,72 @@ func TestWindowsTextBackpressureAndDrainBeforeRelease(t *testing.T) {
 	}
 }
 
+func TestWindowsTextDivergenceStopsAtLastMatchingPrefix(t *testing.T) {
+	want := []rune("abcdefgh测一测二测三测四" + strings.Repeat("ijklmnop", 3))
+	visible := ""
+	batches := 0
+	var progress textInputProgress
+	err := typeDesktopTextWithSender(want, time.Now().Add(3*time.Second), &progress, func() error { return nil },
+		func() (string, bool) { return visible, true },
+		func(units []uint16) (int, error) {
+			batches++
+			if batches == 1 {
+				visible += string(utf16.Decode(units))
+			} else {
+				visible += "hgfedcba"
+			}
+			return len(units), nil
+		})
+	var rpcErr *protocol.RPCError
+	if !errors.As(err, &rpcErr) || rpcErr.Code != protocol.ErrOutcomeUnknown || rpcErr.Details["text_runes_last_matching"] != 8 ||
+		batches != 2 || progress.injected != 16 || progress.confirmed != nil {
+		t.Fatalf("typing continued or reported a guessed count after divergence: batches=%d progress=%+v err=%v", batches, progress, err)
+	}
+	var blocked textInputProgress
+	err = typeDesktopTextWithSender(want, time.Now().Add(3*time.Second), &blocked, func() error { return nil }, nil,
+		func([]uint16) (int, error) { t.Fatal("unreadable long text reached SendInput"); return 0, nil })
+	if !errors.As(err, &rpcErr) || rpcErr.Code != protocol.ErrCapabilityUnavailable || rpcErr.SideEffectState != protocol.SideEffectNone {
+		t.Fatalf("expected a rejection before injecting unreadable long text: %v", err)
+	}
+}
+
+func TestWindowsMixedTextSeparatesGroupsAndNormalizesNewlines(t *testing.T) {
+	var visible string
+	var batches []string
+	var progress textInputProgress
+	err := typeDesktopTextWithSender([]rune("第2轮🙂abc\r\n下一行\r结束"), time.Now().Add(2*time.Second), &progress, func() error { return nil },
+		func() (string, bool) { return visible, true },
+		func(units []uint16) (int, error) {
+			batch := string(utf16.Decode(units))
+			visible += batch
+			batches = append(batches, batch)
+			return len(units), nil
+		})
+	if want := []string{"第", "2", "轮🙂", "abc", "\n", "下一行", "\n", "结束"}; !slices.Equal(batches, want) ||
+		err != nil || progress.verification != protocol.GUITextSettled {
+		t.Fatalf("mixed input groups or readback were wrong: %q, %+v, %v", batches, progress, err)
+	}
+}
+
+func TestWindowsMultilineEditAcceptsLiteralCarriageReturn(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	class, empty := windows.StringToUTF16Ptr("Edit"), windows.StringToUTF16Ptr("")
+	const multiline, wantReturn, wmChar = 0x4, 0x1000, 0x0102
+	hwnd, _, err := procCreateWindowExW.Call(0, uintptr(unsafe.Pointer(class)), uintptr(unsafe.Pointer(empty)),
+		wsPopup|multiline|wantReturn, 0, 0, 80, 40, 0, 0, 0, 0)
+	if hwnd == 0 {
+		t.Skipf("the Windows session cannot create an edit control: %v", err)
+	}
+	defer procDestroyWindow.Call(hwnd)
+	for _, r := range "甲\rx" {
+		procSendMessageW.Call(hwnd, wmChar, uintptr(r), 1)
+	}
+	if value := normalizeControlText(getControlTextSafe(hwnd)); value != "甲\nx" {
+		t.Fatalf("the native multiline edit did not interpret the literal carriage return as a newline: %q", value)
+	}
+}
+
 func TestWindowsActivationFailureClassification(t *testing.T) {
 	// Zero input sent and foreground unchanged -> E_CAPABILITY_UNAVAILABLE with SideEffectNone.
 	rpcErr := classifyActivationFailure(controlUnavailable("the verified taskbar button is no longer clickable"), false, false, true)
@@ -615,6 +681,7 @@ func TestWindowsLeaseRestoresForegroundAndStacking(t *testing.T) {
 	started := make(chan testWindows, 1)
 	done := make(chan struct{})
 	focused := make(chan struct{}, 1)
+	shortcutFocus := make(chan bool, 1)
 	const wmFocusTestEdit = 0x8070
 	const targetTitle = "Infini Remote focus target"
 	go func() {
@@ -646,7 +713,7 @@ func TestWindowsLeaseRestoresForegroundAndStacking(t *testing.T) {
 		editClass := windows.StringToUTF16Ptr("Edit")
 		empty := windows.StringToUTF16Ptr("")
 		fixture.edit, _, _ = procCreateWindowExW.Call(0, uintptr(unsafe.Pointer(editClass)), uintptr(unsafe.Pointer(empty)),
-			0x50000080, 5, 5, 120, 26, fixture.hwnd[0], 0, 0, 0)
+			0x50001084, 5, 5, 120, 26, fixture.hwnd[0], 0, 0, 0) // ES_MULTILINE | ES_WANTRETURN
 		started <- fixture
 		var msg winMsg
 		for {
@@ -658,6 +725,12 @@ func TestWindowsLeaseRestoresForegroundAndStacking(t *testing.T) {
 				user32DLL.NewProc("SetFocus").Call(fixture.edit)
 				focused <- struct{}{}
 				continue
+			}
+			if msg.Hwnd == fixture.edit && msg.Message == 0x0100 && msg.WParam == 'W' { // WM_KEYDOWN
+				time.AfterFunc(90*time.Millisecond, func() {
+					foreground, _, _ := procGetForegroundWindow.Call()
+					shortcutFocus <- rootWindow(foreground) == fixture.hwnd[0]
+				})
 			}
 			procTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
 			procDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
@@ -748,20 +821,28 @@ func TestWindowsLeaseRestoresForegroundAndStacking(t *testing.T) {
 		}
 	}
 	var text string
-	for _, repeats := range []int{30, 100} {
+	for _, chunk := range []string{strings.Repeat("1234567890", 30), strings.Repeat("1234567890", 100), "第2轮测试xyz，\r\n下一行🙂abc"} {
 		lease, guard := startTyping()
-		chunk := strings.Repeat("1234567890", repeats)
 		full := textInputProgress{release: release}
 		err := typeDesktopText(target, chunk, lease.expires, &full, guard)
 		if releaseReason != "" && releaseReason != "input_monitor_unverified" {
 			t.Skipf("the user took back the desktop during the test: %s", releaseReason)
 		}
-		if err != nil || full.injected != len(chunk) || full.confirmed == nil || *full.confirmed != len(chunk) ||
+		normalized := normalizeControlText(chunk)
+		runes := []rune(normalized)
+		var leaseErr *protocol.RPCError
+		cutByLease := len(runes) == 1000 && full.injected > 0 && full.injected < len(runes) && errors.As(err, &leaseErr) &&
+			leaseErr.Code == protocol.ErrStaleGUIRef && strings.Contains(leaseErr.Message, errTextLeaseLimit.Error())
+		wantCount := len(runes)
+		if cutByLease {
+			wantCount = full.injected
+		}
+		if (!cutByLease && err != nil) || full.injected != wantCount || full.confirmed == nil || *full.confirmed != wantCount ||
 			full.verification != protocol.GUITextSettled {
 			t.Fatalf("text of length %d was not verified: injected=%d confirmed=%v verification=%s err=%v",
-				len(chunk), full.injected, full.confirmed, full.verification, err)
+				len(runes), full.injected, full.confirmed, full.verification, err)
 		}
-		text += chunk
+		text += string(runes[:wantCount])
 		verifyRestored()
 	}
 	lease, guard := startTyping()
@@ -775,6 +856,7 @@ func TestWindowsLeaseRestoresForegroundAndStacking(t *testing.T) {
 		return guard()
 	})
 	value, _ := getControlTextBounded(fixture.edit, maxObservedControlValue)
+	value = normalizeControlText(value)
 	if err == nil || part.injected != 8 || part.confirmed == nil || *part.confirmed != 8 || value != text+"abcdefgh" {
 		t.Fatalf("partial progress and the edit value differ: injected=%d confirmed=%v value length=%d err=%v", part.injected, part.confirmed, len(value), err)
 	}
@@ -784,10 +866,26 @@ func TestWindowsLeaseRestoresForegroundAndStacking(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !slices.ContainsFunc(fresh.Controls, func(control StoredControl) bool {
-		return control.Handle == fixture.edit && control.Public.Value == value && !control.Public.ValueTruncated
+		return control.Handle == fixture.edit && normalizeControlText(control.Public.Value) == value && !control.Public.ValueTruncated
 	}) {
 		t.Fatal("a fresh observation did not expose the complete edit value for recovery")
 	}
+	t.Run("shortcut is processed before restoring focus", func(t *testing.T) {
+		_, guard := startTyping()
+		if err := backend.ActCoordinate(&StoredSnapshot{Captured: fresh}, 0, 0, protocol.GUIActParams{Action: "key", Keys: "Ctrl+W"}, &textInputProgress{}, guard); err != nil {
+			t.Fatal(err)
+		}
+		release()
+		verifyRestored()
+		select {
+		case hadFocus := <-shortcutFocus:
+			if !hadFocus {
+				t.Fatal("the target lost focus before processing the shortcut")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("the target did not receive the shortcut")
+		}
+	})
 	t.Run("taskbar fallback", func(t *testing.T) {
 		if _, ok := findTaskbarButton(target); !ok {
 			t.Skip("the interactive shell did not expose the fixture's taskbar button")

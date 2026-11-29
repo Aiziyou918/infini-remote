@@ -96,7 +96,9 @@ func cmdDoctor(cfg globalConfig, args []string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	sess, err := connectHost(ctx, cfg, args[0])
+	opts := cfg.dialOptions(args[0])
+	opts.AllowServeBinaryMismatch = true
+	sess, err := transport.Dial(ctx, opts)
 	if err != nil {
 		return err
 	}
@@ -105,6 +107,13 @@ func cmdDoctor(cfg globalConfig, args []string) error {
 	var rep protocol.DoctorReport
 	if err := sess.Call(ctx, "system.doctor", nil, &rep); err != nil {
 		return err
+	}
+	if mismatch := sess.ServeBinaryMismatch; mismatch != nil {
+		rep.Checks = append(rep.Checks, protocol.DoctorCheck{
+			Name: "serve_binary", Status: "WARN",
+			Message: fmt.Sprintf("%s (running %s, expected %s). %s", mismatch.Message,
+				sess.Meta.RWDHash, mismatch.Details["expected_rwd_hash"], mismatch.RecoveryHint),
+		})
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "host=%s rwd=%s (%s/%s) mode=%s user=%s", args[0], rep.Info.RWDVersion, rep.Info.OS, rep.Info.Arch, rep.Info.RunMode, rep.Info.User)
@@ -123,7 +132,9 @@ func cmdShutdown(cfg globalConfig, args []string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	sess, err := connectHost(ctx, cfg, args[0])
+	opts := cfg.dialOptions(args[0])
+	opts.AllowServeBinaryMismatch = true
+	sess, err := transport.Dial(ctx, opts)
 	if err != nil {
 		return err
 	}
@@ -1047,7 +1058,11 @@ func cmdGUI(cfg globalConfig, args []string) error {
 		if err := sess.Call(ctx, "gui.lease_release", nil, &out); err != nil {
 			return err
 		}
-		return outputData(cfg, out, fmt.Sprintf("[OK] lease released active=%v", out.Active))
+		display := fmt.Sprintf("[OK] lease released active=%v", out.Active)
+		if out.Warning != "" {
+			display += "\n[WARN] " + out.Warning
+		}
+		return outputData(cfg, out, display)
 	default:
 		return invalidParamsError(fmt.Sprintf("unknown gui action: %s", action), "Use rw gui <status|begin|end|observe|act|wait|lease-acquire|lease-release> <host> ...")
 	}

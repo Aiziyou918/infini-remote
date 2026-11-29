@@ -42,14 +42,26 @@ type desktopLease struct {
 	yieldReason        atomic.Pointer[string]
 	activated          atomic.Uintptr
 	previousWindow     atomic.Uintptr
-	protectedControl   atomic.Bool
 	pointerUsed        atomic.Bool
 	focusRestoreFailed atomic.Bool
-	existingRelated    map[uintptr]struct{}
+	control            atomic.Pointer[desktopControlBaseline]
 	initialWindow      uintptr
 	initialPointer     winPoint
 	pointerKnown       bool
 	initialInput       uint32
+}
+
+type desktopControlBaseline struct {
+	target          uintptr
+	previousWindow  uintptr
+	existingRelated map[uintptr]struct{}
+}
+
+func (l *desktopLease) checkControlTarget(target uintptr) error {
+	if baseline := l.control.Load(); baseline != nil && !windowRelatedTo(target, baseline.target) {
+		return protocol.StaleGUIRefError("release the current desktop lease before using another application", nil)
+	}
+	return nil
 }
 
 func (l *desktopLease) yield(reason string) {

@@ -77,8 +77,10 @@ func ReadStreamAck(br *bufio.Reader) (protocol.StreamAck, error) {
 
 // ClientSession multiplexes JSON-RPC control calls and independent binary streams over a single yamux session.
 type ClientSession struct {
-	Meta    *protocol.HandshakeMeta
-	session *yamux.Session
+	Meta *protocol.HandshakeMeta
+	// ServeBinaryMismatch is populated only for explicitly allowed maintenance sessions.
+	ServeBinaryMismatch *protocol.RPCError
+	session             *yamux.Session
 
 	ctrlStream netOrYamuxStream
 	ctrlWmu    sync.Mutex

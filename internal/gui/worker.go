@@ -85,22 +85,23 @@ type Worker struct {
 	backend Backend
 	ipc     platform.LocalIPC
 
-	mu              sync.Mutex
-	actMu           sync.Mutex
-	leaseMu         sync.Mutex
-	leaseGeneration uint64
-	leaseTimer      *time.Timer
-	sessionEpoch    string
-	snapshots       map[string]*StoredSnapshot
-	leaseActive     bool
-	leaseExpiresAt  time.Time
-	humanYielded    bool
-	yieldReason     string
-	usageID         string
-	usageBlocked    bool
-	usageTimer      *time.Timer
-	usageDeadline   time.Time
-	usageTimeout    time.Duration
+	mu                 sync.Mutex
+	actMu              sync.Mutex
+	leaseMu            sync.Mutex
+	leaseGeneration    uint64
+	leaseTimer         *time.Timer
+	sessionEpoch       string
+	snapshots          map[string]*StoredSnapshot
+	leaseActive        bool
+	leaseExpiresAt     time.Time
+	humanYielded       bool
+	yieldReason        string
+	focusRestoreFailed bool
+	usageID            string
+	usageBlocked       bool
+	usageTimer         *time.Timer
+	usageDeadline      time.Time
+	usageTimeout       time.Duration
 }
 
 func NewWorker(backend Backend, ipc platform.LocalIPC) *Worker {
@@ -128,6 +129,11 @@ func (w *Worker) SessionEpoch() string {
 const humanInputCooldown = 2 * time.Second
 
 const maxDesktopLeaseMs = 3000
+const focusRestoreWarning = "Windows did not return keyboard focus to the previous foreground window after the action"
+
+func normalizeControlText(text string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\r", "\n")
+}
 
 // endLease serializes monitor teardown with any new acquisition. Each hook and timer
 // is bound to the generation that created it.
@@ -151,13 +157,14 @@ func (w *Worker) stopLease(generation uint64, humanReason string) bool {
 	if humanReason == "" {
 		humanReason = observed
 	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.focusRestoreFailed = focusRestoreFailed && humanReason == ""
 	if humanReason != "" {
-		w.mu.Lock()
 		w.humanYielded = true
 		w.yieldReason = humanReason
 		w.sessionEpoch = uuid.NewString()
 		clear(w.snapshots)
-		w.mu.Unlock()
 		return false
 	}
 	return focusRestoreFailed
@@ -293,17 +300,22 @@ func (w *Worker) Status() *protocol.GUILeaseStatus {
 		t := w.leaseExpiresAt
 		exp = &t
 	}
-	return &protocol.GUILeaseStatus{
-		UsageID:          w.usageID,
-		UsageEndedByUser: w.usageBlocked,
-		Active:           w.leaseActive,
-		SessionEpoch:     w.sessionEpoch,
-		ExpiresAt:        exp,
-		HumanYielded:     w.humanYielded,
-		YieldReason:      w.yieldReason,
-		EmergencyKey:     "Move the physical mouse or press any physical key",
-		OverlayVisible:   w.backend.OverlayVisible(),
+	status := &protocol.GUILeaseStatus{
+		UsageID:            w.usageID,
+		UsageEndedByUser:   w.usageBlocked,
+		Active:             w.leaseActive,
+		SessionEpoch:       w.sessionEpoch,
+		ExpiresAt:          exp,
+		HumanYielded:       w.humanYielded,
+		YieldReason:        w.yieldReason,
+		EmergencyKey:       "Move the physical mouse or press any physical key",
+		OverlayVisible:     w.backend.OverlayVisible(),
+		FocusRestoreFailed: w.focusRestoreFailed,
 	}
+	if status.FocusRestoreFailed {
+		status.Warning = focusRestoreWarning
+	}
+	return status
 }
 
 func (w *Worker) AcquireLease(params protocol.GUILeaseParams) (*protocol.GUILeaseStatus, error) {
@@ -393,6 +405,7 @@ func (w *Worker) acquireLease(params protocol.GUILeaseParams, preflight func() e
 	w.leaseTimer = time.AfterFunc(time.Until(expiresAt), func() { w.endLease(generation, "") })
 	w.humanYielded = false
 	w.yieldReason = ""
+	w.focusRestoreFailed = false
 	w.mu.Unlock()
 
 	return generation, true, nil
@@ -567,12 +580,14 @@ func (w *Worker) Act(params protocol.GUIActParams) (*protocol.GUIActResult, []by
 			if err := validate(); err != nil {
 				return nil, nil, err
 			}
-			generation, _, checkLease, leaseErr := w.startActionLease(snap, usageID, params.LeaseDurationMs, validate)
+			generation, acquired, checkLease, leaseErr := w.startActionLease(snap, usageID, params.LeaseDurationMs, validate)
 			if leaseErr != nil {
 				return nil, nil, leaseErr
 			}
 			mechanism, err = w.backend.ActControl(snap, ctrl, params, checkLease)
-			focusRestoreFailed = w.endLease(generation, "")
+			if err != nil || (acquired && params.LeaseDurationMs <= 0) {
+				focusRestoreFailed = w.endLease(generation, "")
+			}
 		} else {
 			mechanism, err = w.backend.ActControl(snap, ctrl, params, nil)
 		}
@@ -687,7 +702,7 @@ func (w *Worker) finishAct(params protocol.GUIActParams, mech string, usedReal b
 	}
 	if focusRestoreFailed && !yielded {
 		res.FocusRestoreFailed = true
-		res.Warning = "Windows did not return keyboard focus to the previous foreground window after the action"
+		res.Warning = focusRestoreWarning
 	}
 	if usedReal && params.Action == "type" {
 		res.TextRunesInjected = &progress.injected
@@ -695,7 +710,7 @@ func (w *Worker) finishAct(params protocol.GUIActParams, mech string, usedReal b
 		res.TextRunesDelivered = progress.confirmed
 		res.TextVerification = progress.verification
 		res.Delivered = progress.verification == protocol.GUITextSettled &&
-			progress.confirmed != nil && *progress.confirmed == utf8.RuneCountInString(params.Text)
+			progress.confirmed != nil && *progress.confirmed == utf8.RuneCountInString(normalizeControlText(params.Text))
 	}
 	var rawImg []byte
 	if params.ObserveAfter && !yielded {

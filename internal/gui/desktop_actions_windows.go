@@ -370,10 +370,14 @@ func placeWindowAfter(hwnd, insertAfter uintptr) {
 
 func (b *windowsBackend) restoreDesktopFocus(lease *desktopLease, quiet func() bool) {
 	target := lease.activated.Load()
+	insertAfter := lease.previousWindow.Load()
 	fg, _, _ := procGetForegroundWindow.Call()
 	rootForeground, original := rootWindow(fg), rootWindow(lease.initialWindow)
-	protected := lease.protectedControl.Load()
-	if target == 0 || (!protected && (target == original || (rootForeground != target && !windowRelatedTo(rootForeground, target)))) || !quiet() {
+	control := lease.control.Load()
+	if control != nil {
+		target, insertAfter = control.target, control.previousWindow
+	}
+	if target == 0 || (control == nil && (target == original || (rootForeground != target && !windowRelatedTo(rootForeground, target)))) || !quiet() {
 		return
 	}
 	focusTaken := rootForeground != original && (rootForeground == target || windowRelatedTo(rootForeground, target))
@@ -418,7 +422,6 @@ func (b *windowsBackend) restoreDesktopFocus(lease *desktopLease, quiet func() b
 	if target == original || !quiet() {
 		return
 	}
-	insertAfter := lease.previousWindow.Load()
 	if insertAfter == 0 || insertAfter == target {
 		insertAfter = original
 	} else if exists, _, _ := procIsWindow.Call(insertAfter); exists == 0 {
@@ -428,12 +431,12 @@ func (b *windowsBackend) restoreDesktopFocus(lease *desktopLease, quiet func() b
 		return
 	}
 	placeWindowAfter(target, insertAfter)
-	if protected {
+	if control != nil {
 		popupAnchor := insertAfter
 		if windowRelatedTo(popupAnchor, target) {
 			popupAnchor = original
 		}
-		popups := newRelatedWindows(target, original, lease.existingRelated)
+		popups := newRelatedWindows(target, original, control.existingRelated)
 		for i := len(popups) - 1; i >= 0; i-- {
 			if !quiet() {
 				return
@@ -474,6 +477,14 @@ func waitForActivation(matches func() bool, guard func() error, timeout time.Dur
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
+}
+
+func waitWhileLeased(guard func() error, duration time.Duration) error {
+	err := waitForActivation(func() bool { return false }, guard, duration)
+	if errors.Is(err, errForegroundTimeout) {
+		return nil
+	}
+	return err
 }
 
 func waitForVisiblePoint(check func() (uintptr, error), guard func() error, timeout time.Duration) (uintptr, error) {

@@ -35,7 +35,11 @@ Linux 调用方通过 `rw` 的 CLI 或 MCP 入口发起请求，`rwd serve` 把�
 
 控件写入会回读活跃值，并返回 `save_verification_required`。应用的未保存标记和关闭提示取决于应用自身，涉及持久化时还应验证文件已保存。
 
-键盘文本分段注入，`text_runes_injected` 表示系统接受的字符数。可读控件上会按控件消费进度背压节流，并在交还前台前等待已入队字符落入目标控件（避免丢字或串入原前台窗口）；交还桌面后在最多 2.5 秒内只读核对。读回值与已注入的文字匹配并持续稳定 300 毫秒时，`text_verification` 为 `settled`。超时或结果仍可能变化时为 `pending`，没有可读控件时为 `unavailable`。结果或错误明细中的 `text_runes_confirmed` 与兼容字段 `text_runes_delivered` 都是一次观察的匹配前缀长度。部分完成、让出或核对超时后，先重新读取当前控件值再决定是否续写，长文本优先使用控件接口 `set_text`。观察结果里的 `value_truncated` 表示返回的控件值只是一部分。
+键盘文本按 ASCII、非 ASCII 和换行分组提交，换行统一按一个字符计数。对可读控件，worker 按消费进度节流，等上一组读回后才切换字符类型。一旦控件读回与已提交前缀不匹配，立即停止提交。错误明细里的 `text_runes_last_matching` 表示发生分歧前最后一次匹配的长度。交还前台前给已入队字符留出处理时间，交还后再只读核对。读回与已注入文字匹配并稳定 300 毫秒时为 `settled`，仍可能变化时为 `pending`，缺少可读控件时为 `unavailable`。
+
+`text_runes_injected` 是系统接受的字符数，`text_runes_confirmed` 与兼容字段 `text_runes_delivered` 是只读核对观察到的匹配前缀长度。部分完成、让出或核对超时后，先重新读取控件值再决定是否续写。不可读控件的单次键盘文本限 24 个字符，长文本优先使用 `set_text`。观察结果里的 `value_truncated` 表示返回的控件值只是一部分。
+
+后台多级菜单可在首次 `invoke` 时传入 `lease_duration_ms` 和 `observe_after`，例如 2500 毫秒。用这次观察返回的控件引用调用下一项，再用 `gui.lease_release` 交还前台。后续调用沿用同一租约的截止时间。单次 `key` 会在发出按键后短暂等待应用处理，再进入原有的前台恢复流程。
 
 控件写入（`set_text`）、按钮调用、窗口还原和最大化都可能移动前台焦点或打开弹窗。这些动作先等桌面空闲，使用短租约，并在结束时恢复原前台窗口、目标窗口及动作期间新打开关联窗口的叠放顺序；若系统仍未把焦点还回原前台，结果通过 `focus_restore_failed` 与 `warning` 明确提示。按标题观察最小化窗口时返回 `window_minimized: true`，没有截图和坐标。可对这次窗口快照调用 `gui.act` 的 `restore` 或 `maximize`，动作完成后重新观察。[Microsoft Invoke 模式](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-implementinginvoke)
 

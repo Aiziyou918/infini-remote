@@ -52,10 +52,26 @@ func (b *windowsBackend) ActControl(snap *StoredSnapshot, ctrl *StoredControl, p
 		if err := guard(); err != nil {
 			return err
 		}
-		lease.previousWindow.Store(previousApplicationWindow(target))
-		lease.activated.Store(target)
-		lease.protectedControl.Store(true)
-		lease.existingRelated = visibleRelatedWindows(target)
+		if err := lease.checkControlTarget(target); err != nil {
+			return err
+		}
+		if lease.control.Load() == nil {
+			previous := previousApplicationWindow(target)
+			if touched := lease.activated.Load(); touched != 0 {
+				if touched != target && !windowRelatedTo(touched, target) {
+					return protocol.StaleGUIRefError("release the current desktop lease before using another application", nil)
+				}
+				if touched == target {
+					previous = lease.previousWindow.Load()
+				}
+			}
+			lease.control.Store(&desktopControlBaseline{
+				target: target, previousWindow: previous, existingRelated: visibleRelatedWindows(target),
+			})
+		}
+		if err := guard(); err != nil {
+			return err
+		}
 		lease.input.beginControlAction()
 		called = true
 		return nil
@@ -76,8 +92,8 @@ func (b *windowsBackend) ActControl(snap *StoredSnapshot, ctrl *StoredControl, p
 		if textAction {
 			settleWait = 50 * time.Millisecond
 		}
-		settleErr := waitForActivation(func() bool { return false }, guard, settleWait)
-		if err == nil && settleErr != nil && !errors.Is(settleErr, errForegroundTimeout) {
+		settleErr := waitWhileLeased(guard, settleWait)
+		if err == nil && settleErr != nil {
 			err = partialGUIError(settleErr, "the control was invoked before the desktop was interrupted", nil)
 		}
 	}

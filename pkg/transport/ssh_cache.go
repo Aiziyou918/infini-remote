@@ -34,18 +34,28 @@ func (target bootstrapTarget) remotePath() string {
 }
 
 func (target bootstrapTarget) matchesLocalBinary(opts DialOptions) bool {
-	file, err := resolveLocalRWDBinary(opts, target.OS, target.Arch)
+	hash, err := localRWDBinaryHash(opts, target.OS, target.Arch)
 	if err != nil {
 		return opts.LocalRWDBinPath == "" && opts.LocalRWDBinDir == ""
 	}
+	return hash == target.Hash
+}
+
+func localRWDBinaryHash(opts DialOptions, targetOS, targetArch string) (string, error) {
+	file, err := resolveLocalRWDBinary(opts, targetOS, targetArch)
+	if err != nil {
+		return "", err
+	}
 	f, err := os.Open(file)
 	if err != nil {
-		return false
+		return "", err
 	}
 	defer f.Close()
 	h := sha256.New()
-	_, err = io.Copy(h, f)
-	return err == nil && hex.EncodeToString(h.Sum(nil)) == target.Hash
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func bootstrapCachePath(opts DialOptions) string {
