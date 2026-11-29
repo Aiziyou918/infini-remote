@@ -51,7 +51,7 @@ static SCWindow *matchingWindow(NSArray<SCWindow *> *windows, NSString *title) {
     SCWindow *best = nil;
     int bestMatch = -1;
     for (SCWindow *window in windows) {
-        if (window.windowLayer != 0 || window.title.length == 0 ||
+        if (!window.isOnScreen || window.windowLayer != 0 || window.title.length == 0 ||
             window.owningApplication.processID == getpid()) {
             continue;
         }
@@ -59,11 +59,8 @@ static SCWindow *matchingWindow(NSArray<SCWindow *> *windows, NSString *title) {
         if (!exact && [window.title rangeOfString:title options:NSCaseInsensitiveSearch].location == NSNotFound) {
             continue;
         }
-        int rank = (exact ? 2 : 0) + (window.isOnScreen ? 1 : 0);
+        int rank = exact ? 2 : 1;
         if (rank <= bestMatch) {
-            continue;
-        }
-        if (!window.isOnScreen && !ir_window_minimized(targetWindow(window), window.title.UTF8String)) {
             continue;
         }
         best = window;
@@ -188,7 +185,7 @@ static struct ir_capture_result captureImage(NSString *title, int maxWidth, BOOL
     dispatch_semaphore_t contentReady = dispatch_semaphore_create(0);
     __block SCShareableContent *content;
     __block NSError *contentError;
-    [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:title.length == 0
+    [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:YES
         completionHandler:^(SCShareableContent *result, NSError *error) {
             content = result;
             contentError = error;
@@ -208,17 +205,18 @@ static struct ir_capture_result captureImage(NSString *title, int maxWidth, BOOL
     NSArray<SCDisplay *> *displays = @[];
     if (title.length != 0) {
         window = matchingWindow(content.windows, title);
+        if (window == nil || [window.title caseInsensitiveCompare:title] != NSOrderedSame) {
+            struct ir_capture_result minimized;
+            if (ir_find_minimized_window(title.UTF8String, window != nil, &minimized)) {
+                if (!ir_usage_active() || ir_screen_status() != IR_CAPTURE_OK) {
+                    ir_capture_free(minimized);
+                    return (struct ir_capture_result){.status = IR_CAPTURE_NO_SESSION};
+                }
+                return minimized;
+            }
+        }
         if (window == nil) {
             return (struct ir_capture_result){.status = IR_CAPTURE_NOT_FOUND};
-        }
-        if (!window.isOnScreen) {
-            struct ir_target_window target = targetWindow(window);
-            return (struct ir_capture_result){
-                .status = IR_CAPTURE_OK, .window_id = target.id, .window_pid = target.pid,
-                .window_x = target.x, .window_y = target.y, .window_width = target.width,
-                .window_height = target.height, .window_minimized = 1,
-                .title = strdup(window.title.UTF8String),
-            };
         }
         [filters addObject:[[SCContentFilter alloc] initWithDesktopIndependentWindow:window]];
         bounds = CGRectIntegral(window.frame);

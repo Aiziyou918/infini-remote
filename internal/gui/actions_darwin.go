@@ -158,6 +158,7 @@ func (b *darwinBackend) ValidateSnapshotStillValid(snap *StoredSnapshot) error {
 		if C.ir_window_minimized(target, title) != 0 {
 			return nil
 		}
+		return protocol.StaleGUIRefError("the observed macOS window is no longer minimized", nil)
 	}
 	if C.ir_window_valid(target) == 0 {
 		return protocol.StaleGUIRefError("the observed window moved, closed, or left the visible desktop", nil)

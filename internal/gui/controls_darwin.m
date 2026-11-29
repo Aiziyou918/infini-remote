@@ -81,6 +81,11 @@ static NSDictionary *currentWindow(struct ir_target_window target) {
     return windows.firstObject;
 }
 
+static NSArray<NSDictionary *> *desktopWindows(void) {
+    return CFBridgingRelease(CGWindowListCopyWindowInfo(
+        kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+}
+
 int ir_window_valid(struct ir_target_window target) {
     @autoreleasepool {
         NSDictionary *window = currentWindow(target);
@@ -162,8 +167,8 @@ int ir_window_at(struct ir_target_window target, const char *title, int x, int y
     }
 }
 
-static id axWindow(struct ir_target_window target, NSString *title, BOOL allowMinimized) {
-    NSDictionary *current = currentWindow(target);
+static id axWindowFromInfo(NSDictionary *current, struct ir_target_window target, NSString *title,
+                           BOOL allowMinimized) {
     BOOL visible = [current[(__bridge NSString *)kCGWindowIsOnscreen] boolValue];
     if (current == nil || (visible ? !windowMatches(current, target) :
                           (!allowMinimized || !windowOwnedByTarget(current, target)))) {
@@ -186,6 +191,20 @@ static id axWindow(struct ir_target_window target, NSString *title, BOOL allowMi
     return match;
 }
 
+static id axWindow(struct ir_target_window target, NSString *title, BOOL allowMinimized) {
+    NSDictionary *current = currentWindow(target);
+    if (current == nil && allowMinimized && target.id != 0 && target.pid > 0 && target.pid != getpid()) {
+        // IncludingWindow can omit minimized windows from the WindowServer list.
+        for (NSDictionary *info in desktopWindows()) {
+            if (windowOwnedByTarget(info, target)) {
+                current = info;
+                break;
+            }
+        }
+    }
+    return axWindowFromInfo(current, target, title, allowMinimized);
+}
+
 int ir_window_minimized(struct ir_target_window target, const char *title) {
     @autoreleasepool {
         if (!AXIsProcessTrusted()) {
@@ -193,6 +212,50 @@ int ir_window_minimized(struct ir_target_window target, const char *title) {
         }
         id window = axWindow(target, [NSString stringWithUTF8String:title], YES);
         return window != nil && [axRead((__bridge AXUIElementRef)window, kAXMinimizedAttribute) boolValue];
+    }
+}
+
+int ir_find_minimized_window(const char *title, int exact_only, struct ir_capture_result *capture) {
+    @autoreleasepool {
+        if (!AXIsProcessTrusted()) return 0;
+        NSString *query = [NSString stringWithUTF8String:title];
+        NSString *selectedTitle = nil;
+        struct ir_target_window selected = {0};
+        int selectedRank = 0;
+        for (NSDictionary *info in desktopWindows()) {
+            if ([info[(__bridge NSString *)kCGWindowIsOnscreen] boolValue] ||
+                [info[(__bridge NSString *)kCGWindowLayer] intValue] != 0) continue;
+            NSString *name = textValue(info[(__bridge NSString *)kCGWindowName]);
+            if (name.length == 0) continue;
+            BOOL exact = [name caseInsensitiveCompare:query] == NSOrderedSame;
+            if (!exact && (exact_only || [name rangeOfString:query options:NSCaseInsensitiveSearch].location == NSNotFound)) {
+                continue;
+            }
+            int rank = exact ? 2 : 1;
+            if (rank < selectedRank) continue;
+            CGRect frame;
+            if (!windowFrame(info, &frame) || CGRectIsEmpty(frame)) continue;
+            frame = CGRectIntegral(frame);
+            struct ir_target_window target = {
+                .id = [info[(__bridge NSString *)kCGWindowNumber] unsignedIntValue],
+                .pid = [info[(__bridge NSString *)kCGWindowOwnerPID] intValue],
+                .x = (int)frame.origin.x, .y = (int)frame.origin.y,
+                .width = (int)frame.size.width, .height = (int)frame.size.height,
+            };
+            if (target.id == 0 || target.pid <= 0 || target.pid == getpid() ||
+                axWindowFromInfo(info, target, name, YES) == nil) continue;
+            selectedTitle = rank == selectedRank ? nil : name;
+            selected = target;
+            selectedRank = rank;
+        }
+        if (selectedTitle == nil) return 0;
+        *capture = (struct ir_capture_result){
+            .status = IR_CAPTURE_OK, .window_id = selected.id, .window_pid = selected.pid,
+            .window_x = selected.x, .window_y = selected.y, .window_width = selected.width,
+            .window_height = selected.height, .window_minimized = 1,
+            .title = strdup(selectedTitle.UTF8String),
+        };
+        return 1;
     }
 }
 

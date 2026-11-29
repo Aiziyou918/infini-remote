@@ -72,6 +72,7 @@ enum ir_action_status ir_ax_window_action(struct ir_target_window target, const 
                                          struct ir_window_placement *placement);
 int ir_window_valid(struct ir_target_window target);
 int ir_window_minimized(struct ir_target_window target, const char *title);
+int ir_find_minimized_window(const char *title, int exact_only, struct ir_capture_result *capture);
 int ir_window_at(struct ir_target_window target, const char *title, int x, int y);
 int ir_keyboard_target(struct ir_target_window target, const char *title);
 enum ir_action_status ir_focus_target(struct ir_target_window target, const char *title);
