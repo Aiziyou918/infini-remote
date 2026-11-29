@@ -21,21 +21,28 @@ import (
 
 // CapturedSnapshot holds backend observation data before coordinate normalization and caching.
 type CapturedSnapshot struct {
-	ImageBytes       []byte
-	ImageMime        string
-	ImageWidth       int
-	ImageHeight      int
-	ScreenBounds     protocol.Rect
-	WindowHandle     uintptr
-	ForegroundWindow uintptr
-	OverlayRegions   []protocol.Rect
-	WindowTitle      string
-	WindowBounds     *protocol.Rect
-	WindowMinimized  bool
-	WindowProcessID  uint32
-	DPIScale         float64
-	Controls         []StoredControl
-	macWindowBounds  *protocol.Rect
+	ImageBytes        []byte
+	ImageMime         string
+	ImageWidth        int
+	ImageHeight       int
+	ScreenBounds      protocol.Rect
+	WindowHandle      uintptr
+	ForegroundWindow  uintptr
+	OverlayRegions    []protocol.Rect
+	WindowTitle       string
+	WindowBounds      *protocol.Rect
+	WindowMinimized   bool
+	WindowProcessID   uint32
+	DPIScale          float64
+	Controls          []StoredControl
+	macWindowBounds   *protocol.Rect
+	macDesktopWindows []macDesktopWindow
+}
+
+type macDesktopWindow struct {
+	id, pid uint32
+	bounds  protocol.Rect
+	title   string
 }
 
 // StoredControl pairs public GUIControl metadata with native OS handle info.
@@ -171,6 +178,7 @@ func (w *Worker) SessionEpoch() string {
 const humanInputCooldown = 2 * time.Second
 
 const maxDesktopLeaseMs = 3000
+const textMaxUnreadableRunes = 24
 const focusRestoreWarning = "The desktop did not return keyboard focus to the previous foreground window after the action"
 
 func normalizeControlText(text string) string {

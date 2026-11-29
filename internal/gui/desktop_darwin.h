@@ -25,6 +25,8 @@ struct ir_capture_result {
     int window_pid;
     int window_x, window_y, window_width, window_height;
     int window_minimized;
+    struct ir_desktop_window *desktop_windows;
+    size_t desktop_window_count;
 };
 
 enum ir_capture_status ir_screen_status(void);
@@ -39,6 +41,10 @@ int ir_usage_active(void);
 int ir_desktop_fullscreen(void);
 int ir_usage_button_at(int x, int y);
 int ir_set_usage_deadline(double unix_time);
+#ifdef __OBJC__
+@class NSSet;
+NSSet *ir_usage_window_ids(void);
+#endif
 
 enum ir_action_status {
     IR_ACTION_OK,
@@ -52,6 +58,11 @@ enum ir_action_status {
 struct ir_target_window {
     uint32_t id;
     int pid, x, y, width, height;
+};
+
+struct ir_desktop_window {
+    struct ir_target_window target;
+    char *title;
 };
 
 enum ir_ax_action {
@@ -77,7 +88,7 @@ int ir_window_at(struct ir_target_window target, const char *title, int x, int y
 int ir_keyboard_target(struct ir_target_window target, const char *title);
 int ir_frontmost_pid(void);
 enum ir_action_status ir_focus_target(struct ir_target_window target, const char *title);
-void *ir_ax_text_area_at(struct ir_target_window target, const char *title, int x, int y);
+void *ir_ax_editable_at(struct ir_target_window target, const char *title, int x, int y, int multiline);
 void *ir_ax_expected_text(struct ir_target_window target, const char *title, const char *text, int multiline, void *previous);
 int ir_ax_text_target(struct ir_target_window target, const char *title, void *expected);
 int ir_ax_verify_text(struct ir_target_window target, const char *title, void *expected);

@@ -129,6 +129,7 @@ static NSPanel *noticePanel(NSRect frame, BOOL ignoresMouse) {
     panel.hidesOnDeactivate = NO;
     panel.ignoresMouseEvents = ignoresMouse;
     panel.level = NSStatusWindowLevel;
+    panel.title = @"Infini Remote Desktop Notice";
     panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
                                NSWindowCollectionBehaviorFullScreenAuxiliary |
                                NSWindowCollectionBehaviorIgnoresCycle;
@@ -299,6 +300,18 @@ void ir_hide_usage(void) {
 
 int ir_usage_active(void) {
     return atomic_load(&usageActive);
+}
+
+NSSet *ir_usage_window_ids(void) {
+    __block NSSet *result;
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        NSMutableSet *ids = [NSMutableSet setWithCapacity:usagePanels.count];
+        for (NSPanel *panel in usagePanels) {
+            if (panel.isVisible && panel.windowNumber > 0) [ids addObject:@(panel.windowNumber)];
+        }
+        result = ids;
+    });
+    return result;
 }
 
 int ir_usage_visible(void) {

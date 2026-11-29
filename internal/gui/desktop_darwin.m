@@ -70,29 +70,35 @@ static SCWindow *matchingWindow(NSArray<SCWindow *> *windows, NSString *title) {
 }
 
 API_AVAILABLE(macos(14.0))
-static SCWindow *foregroundWindow(NSArray<SCWindow *> *windows, CGRect display) {
-    __block pid_t front;
-    dispatch_sync(dispatch_get_main_queue(), ^{
-        front = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
-    });
-    if (front <= 0 || front == getpid()) {
-        return nil;
+static struct ir_desktop_window *desktopWindows(NSArray<NSDictionary *> *ordered, NSArray<SCWindow *> *windows,
+                                               CGRect bounds, size_t *count) {
+    if (ordered.count == 0) return NULL;
+    struct ir_desktop_window *targets = calloc(ordered.count, sizeof(*targets));
+    if (targets == NULL) return NULL;
+    NSMutableDictionary<NSNumber *, NSString *> *titles = [NSMutableDictionary dictionary];
+    for (SCWindow *window in windows) {
+        if (window.title != nil) titles[@(window.windowID)] = window.title;
     }
-    NSArray *ordered = CFBridgingRelease(CGWindowListCopyWindowInfo(
-        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
     for (NSDictionary *info in ordered) {
-        if ([info[(__bridge NSString *)kCGWindowOwnerPID] intValue] != front ||
-            [info[(__bridge NSString *)kCGWindowLayer] intValue] != 0) {
-            continue;
-        }
-        uint32_t number = [info[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
-        for (SCWindow *window in windows) {
-            if (window.windowID == number && window.title.length != 0 && CGRectIntersectsRect(window.frame, display)) {
-                return window;
-            }
-        }
+        pid_t pid = [info[(__bridge NSString *)kCGWindowOwnerPID] intValue];
+        NSNumber *number = info[(__bridge NSString *)kCGWindowNumber];
+        if (pid <= 0 || pid == getpid() || number.unsignedIntValue == 0 ||
+            [info[(__bridge NSString *)kCGWindowLayer] intValue] != 0 ||
+            [info[(__bridge NSString *)kCGWindowAlpha] doubleValue] <= 0.01) continue;
+        CGRect frame;
+        NSDictionary *geometry = info[(__bridge NSString *)kCGWindowBounds];
+        if (geometry == nil || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)geometry, &frame) ||
+            CGRectIsEmpty(frame) || !CGRectIntersectsRect(frame, bounds)) continue;
+        frame = CGRectIntegral(frame);
+        NSString *title = titles[number] ?: info[(__bridge NSString *)kCGWindowName];
+        struct ir_desktop_window *entry = &targets[(*count)++];
+        entry->target = (struct ir_target_window){
+            .id = number.unsignedIntValue, .pid = pid, .x = (int)frame.origin.x, .y = (int)frame.origin.y,
+            .width = (int)frame.size.width, .height = (int)frame.size.height,
+        };
+        entry->title = strdup(title.UTF8String ?: "");
     }
-    return nil;
+    return targets;
 }
 
 API_AVAILABLE(macos(14.0))
@@ -202,7 +208,8 @@ static struct ir_capture_result captureImage(NSString *title, int maxWidth, BOOL
     NSMutableArray<NSValue *> *frames = [NSMutableArray array];
     SCWindow *window = nil;
     CGRect bounds = CGRectNull;
-    NSArray<SCDisplay *> *displays = @[];
+    NSArray<NSDictionary *> *ordered = nil;
+    pid_t foreground = 0;
     if (title.length != 0) {
         window = matchingWindow(content.windows, title);
         if (window == nil || [window.title caseInsensitiveCompare:title] != NSOrderedSame) {
@@ -222,23 +229,26 @@ static struct ir_capture_result captureImage(NSString *title, int maxWidth, BOOL
         bounds = CGRectIntegral(window.frame);
         [frames addObject:[NSValue valueWithRect:bounds]];
     } else {
-        NSMutableArray<SCRunningApplication *> *excluded = [NSMutableArray array];
-        for (SCRunningApplication *app in content.applications) {
-            if (app.processID == getpid()) {
-                [excluded addObject:app];
+        NSSet *noticeIDs = ir_usage_window_ids();
+        NSMutableArray<SCWindow *> *excluded = [NSMutableArray array];
+        for (SCWindow *candidate in content.windows) {
+            if (candidate.owningApplication.processID == getpid() || [noticeIDs containsObject:@(candidate.windowID)]) {
+                [excluded addObject:candidate];
             }
         }
-        displays = content.displays;
-        for (SCDisplay *display in displays) {
+        for (SCDisplay *display in content.displays) {
             CGRect frame = CGRectIntegral(display.frame);
             if (CGRectIsEmpty(frame)) continue;
             NSValue *value = [NSValue valueWithRect:frame];
             if ([frames containsObject:value]) continue;
             [frames addObject:value];
-            [filters addObject:[[SCContentFilter alloc] initWithDisplay:display excludingApplications:excluded exceptingWindows:@[]]];
+            [filters addObject:[[SCContentFilter alloc] initWithDisplay:display excludingWindows:excluded]];
             bounds = CGRectUnion(bounds, frame);
         }
-        window = foregroundWindow(content.windows, bounds);
+        foreground = ir_frontmost_pid();
+        ordered = CFBridgingRelease(CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+        if (ordered == nil) return captureFailure(@"could not list the macOS desktop windows");
     }
 
     if (filters.count == 0 || CGRectIsEmpty(bounds) || !ir_usage_active()) {
@@ -270,7 +280,20 @@ static struct ir_capture_result captureImage(NSString *title, int maxWidth, BOOL
         return captureFailure(@"could not allocate screenshot data");
     }
     memcpy(data, encoded.bytes, encoded.length);
+    size_t windowCount = 0;
+    struct ir_desktop_window *desktop = desktopWindows(ordered, content.windows, bounds, &windowCount);
+    if (ordered.count != 0 && desktop == NULL) {
+        free(data);
+        return captureFailure(@"could not store the macOS desktop window layout");
+    }
     struct ir_target_window target = window == nil ? (struct ir_target_window){0} : targetWindow(window);
+    const char *targetTitle = window.title.UTF8String;
+    for (size_t i = 0; i < windowCount; i++) {
+        if (desktop[i].target.pid != foreground) continue;
+        target = desktop[i].target;
+        targetTitle = desktop[i].title;
+        break;
+    }
     return (struct ir_capture_result){
         .status = IR_CAPTURE_OK, .data = data, .size = encoded.length,
         .x = (int)bounds.origin.x, .y = (int)bounds.origin.y,
@@ -278,7 +301,8 @@ static struct ir_capture_result captureImage(NSString *title, int maxWidth, BOOL
         .image_width = (int)CGImageGetWidth(image), .image_height = (int)CGImageGetHeight(image), .scale = pixelScale,
         .window_id = target.id, .window_pid = target.pid,
         .window_x = target.x, .window_y = target.y, .window_width = target.width, .window_height = target.height,
-        .title = window == nil ? NULL : strdup(window.title.UTF8String),
+        .title = targetTitle == NULL ? NULL : strdup(targetTitle),
+        .desktop_windows = desktop, .desktop_window_count = windowCount,
     };
 }
 
@@ -303,4 +327,6 @@ void ir_capture_free(struct ir_capture_result result) {
     free(result.error);
     free(result.title);
     free(result.data);
+    for (size_t i = 0; i < result.desktop_window_count; i++) free(result.desktop_windows[i].title);
+    free(result.desktop_windows);
 }

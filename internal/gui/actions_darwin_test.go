@@ -6,6 +6,8 @@ import (
 	"image"
 	"image/color"
 	"testing"
+
+	"github.com/infini-remote/infini-remote/pkg/protocol"
 )
 
 func TestMacInputPointRejectsChangedPixels(t *testing.T) {
@@ -46,6 +48,23 @@ func TestMacScrollLines(t *testing.T) {
 	} {
 		if got := macScrollLines(tc.delta); got != tc.lines {
 			t.Errorf("macScrollLines(%d) = %d, want %d", tc.delta, got, tc.lines)
+		}
+	}
+}
+
+func TestMacDesktopInputSelectsWindowAtPoint(t *testing.T) {
+	snapshot := &CapturedSnapshot{macDesktopWindows: []macDesktopWindow{
+		{id: 11, pid: 21, bounds: protocol.Rect{X: -50, Y: 30, W: 90, H: 100}},
+		{id: 12, pid: 22, title: "Background", bounds: protocol.Rect{X: 0, Y: 30, W: 90, H: 100}},
+	}}
+	for _, c := range []struct {
+		x, y  int
+		id    uint32
+		title string
+	}{{20, 50, 11, ""}, {40, 50, 12, "Background"}, {-10, 50, 11, ""}, {90, 50, 0, ""}} {
+		target, title := macInputTarget(snapshot, c.x, c.y, true)
+		if uint32(target.id) != c.id || title != c.title {
+			t.Errorf("point (%d, %d) matched %d/%q, want %d/%q", c.x, c.y, target.id, title, c.id, c.title)
 		}
 	}
 }

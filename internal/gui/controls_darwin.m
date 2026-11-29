@@ -93,7 +93,7 @@ int ir_window_valid(struct ir_target_window target) {
     }
 }
 
-static BOOL firstNormalWindowMatches(struct ir_target_window target, int x, int y) {
+static NSDictionary *normalWindowAt(int x, int y) {
     @autoreleasepool {
         NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
             kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
@@ -105,10 +105,10 @@ static BOOL firstNormalWindowMatches(struct ir_target_window target, int x, int 
             }
             CGRect bounds;
             if (windowFrame(window, &bounds) && CGRectContainsPoint(bounds, CGPointMake(x, y))) {
-                return windowMatches(window, target);
+                return window;
             }
         }
-        return 0;
+        return nil;
     }
 }
 
@@ -124,13 +124,13 @@ static id axApplication(int pid) {
 
 static BOOL axWindowMatches(AXUIElementRef element, struct ir_target_window target, NSString *title) {
     CGRect frame;
-    return [textValue(axRead(element, kAXTitleAttribute)) isEqualToString:title] &&
+    return title != nil && (title.length == 0 || [textValue(axRead(element, kAXTitleAttribute)) isEqualToString:title]) &&
            axFrame(element, &frame) && framesMatch(frame, targetFrame(target));
 }
 
 static id windowElementAt(struct ir_target_window target, const char *title, int x, int y) {
     @autoreleasepool {
-        if (!firstNormalWindowMatches(target, x, y)) {
+        if (!windowMatches(normalWindowAt(x, y), target)) {
             return nil;
         }
         // WindowServer lists bounding rectangles for click-through system overlays.
@@ -163,6 +163,12 @@ static id windowElementAt(struct ir_target_window target, const char *title, int
 
 int ir_window_at(struct ir_target_window target, const char *title, int x, int y) {
     @autoreleasepool {
+        if (target.id == 0) {
+            CGDirectDisplayID display;
+            uint32_t count = 0;
+            return CGGetDisplaysWithPoint(CGPointMake(x, y), 1, &display, &count) == kCGErrorSuccess &&
+                   count > 0 && normalWindowAt(x, y) == nil;
+        }
         return windowElementAt(target, title, x, y) != nil;
     }
 }
@@ -573,6 +579,8 @@ enum ir_action_status ir_ax_apply(struct ir_target_window target, const char *ti
                 return IR_ACTION_UNVERIFIED;
             }
         } else {
+            // Animated window actions can return after the discovery timeout.
+            AXUIElementSetMessagingTimeout(element, 0.65f);
             result = AXUIElementPerformAction(element, kAXPressAction);
         }
         return result == kAXErrorSuccess ? IR_ACTION_OK : IR_ACTION_UNVERIFIED;
@@ -597,10 +605,15 @@ static BOOL editableTextArea(id item) {
            axSettable(element, kAXValueAttribute);
 }
 
-void *ir_ax_text_area_at(struct ir_target_window target, const char *title, int x, int y) {
+void *ir_ax_editable_at(struct ir_target_window target, const char *title, int x, int y, int multiline) {
     @autoreleasepool {
         id item = windowElementAt(target, title, x, y);
-        return editableTextArea(item) ? (void *)CFBridgingRetain(@{@"element":item}) : NULL;
+        if (item == nil) return NULL;
+        if (multiline && !editableTextArea(item)) return NULL;
+        AXUIElementRef element = (__bridge AXUIElementRef)item;
+        if (!editableRole(textValue(axRead(element, kAXRoleAttribute))) ||
+            [axRead(element, kAXSubroleAttribute) isEqual:(__bridge NSString *)kAXSecureTextFieldSubrole]) return NULL;
+        return (void *)CFBridgingRetain(@{@"element":item});
     }
 }
 

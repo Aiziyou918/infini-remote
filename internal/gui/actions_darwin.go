@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 	"unicode/utf16"
+	"unicode/utf8"
 	"unsafe"
 
 	"github.com/infini-remote/infini-remote/pkg/protocol"
@@ -55,6 +56,20 @@ func macTarget(snap *CapturedSnapshot) C.struct_ir_target_window {
 	}
 	return C.struct_ir_target_window{id: C.uint32_t(id), pid: C.int(snap.WindowProcessID),
 		x: C.int(bounds.X), y: C.int(bounds.Y), width: C.int(bounds.W), height: C.int(bounds.H)}
+}
+
+func macInputTarget(snap *CapturedSnapshot, x, y int, pointed bool) (C.struct_ir_target_window, string) {
+	if !pointed || snap.WindowHandle != 0 {
+		return macTarget(snap), snap.WindowTitle
+	}
+	for _, window := range snap.macDesktopWindows {
+		bounds := window.bounds
+		if x >= bounds.X && x < bounds.X+bounds.W && y >= bounds.Y && y < bounds.Y+bounds.H {
+			return C.struct_ir_target_window{id: C.uint32_t(window.id), pid: C.int(window.pid),
+				x: C.int(bounds.X), y: C.int(bounds.Y), width: C.int(bounds.W), height: C.int(bounds.H)}, window.title
+		}
+	}
+	return C.struct_ir_target_window{}, ""
 }
 
 type macAXControl struct {
@@ -148,6 +163,10 @@ func (b *darwinBackend) macActionError(status C.enum_ir_action_status) error {
 }
 
 func (b *darwinBackend) ValidateSnapshotStillValid(snap *StoredSnapshot) error {
+	if snap.Captured.WindowHandle == 0 {
+		// Desktop coordinate actions validate their own window at the observed point.
+		return nil
+	}
 	target := macTarget(snap.Captured)
 	if target.id == 0 {
 		return macUnsupported("observe a visible window by title before acting")
@@ -380,17 +399,21 @@ func (b *darwinBackend) ValidateInput(snap *StoredSnapshot, x, y int, params pro
 	default:
 		return macUnsupported("unsupported macOS input action")
 	}
-	if params.X != nil && params.Y != nil {
-		target := snap.Captured.macWindowBounds
-		if x < target.X || x >= target.X+target.W || y < target.Y || y >= target.Y+target.H ||
-			C.ir_usage_button_at(C.int(x), C.int(y)) != 0 {
+	pointed := params.X != nil && params.Y != nil
+	target, _ := macInputTarget(snap.Captured, x, y, pointed)
+	if target.id == 0 && (!pointed || params.Action != "move") {
+		return macUnsupported("the macOS snapshot has no target window at the requested point or keyboard focus")
+	}
+	if pointed {
+		if C.ir_usage_button_at(C.int(x), C.int(y)) != 0 || (snap.Captured.WindowHandle != 0 &&
+			(x < int(target.x) || x >= int(target.x+target.width) || y < int(target.y) || y >= int(target.y+target.height))) {
 			return protocol.StaleGUIRefError("the input point is outside the observed window or on the desktop notice", nil)
 		}
 	}
 	return nil
 }
 
-func (b *darwinBackend) verifyMacInputPoint(snap *CapturedSnapshot, x, y int) error {
+func (b *darwinBackend) verifyMacInputPoint(snap *CapturedSnapshot, screenX, screenY, imageX, imageY int) error {
 	title := ""
 	if snap.WindowHandle != 0 {
 		title = snap.WindowTitle
@@ -401,13 +424,15 @@ func (b *darwinBackend) verifyMacInputPoint(snap *CapturedSnapshot, x, y int) er
 	if err != nil {
 		return err
 	}
-	if macTarget(current) != macTarget(snap) || current.ScreenBounds != snap.ScreenBounds ||
+	oldWindow, oldTitle := macInputTarget(snap, screenX, screenY, true)
+	newWindow, newTitle := macInputTarget(current, screenX, screenY, true)
+	if newWindow != oldWindow || newTitle != oldTitle || current.ScreenBounds != snap.ScreenBounds ||
 		current.ImageWidth != snap.ImageWidth || current.ImageHeight != snap.ImageHeight {
 		return protocol.StaleGUIRefError("the macOS screenshot geometry changed before input", nil)
 	}
 	before, _, oldErr := image.Decode(bytes.NewReader(snap.ImageBytes))
 	after, _, newErr := image.Decode(bytes.NewReader(current.ImageBytes))
-	if oldErr != nil || newErr != nil || !macPointUnchanged(before, after, x, y) {
+	if oldErr != nil || newErr != nil || !macPointUnchanged(before, after, imageX, imageY) {
 		return protocol.StaleGUIRefError("the image at the requested macOS input point changed", nil)
 	}
 	return nil
@@ -442,13 +467,13 @@ func (b *darwinBackend) ActCoordinate(snap *StoredSnapshot, x, y int, params pro
 	if err := macInputGuard(checkLease); err != nil {
 		return err
 	}
-	target := macTarget(snap.Captured)
-	title := C.CString(snap.Captured.WindowTitle)
+	pointed := params.X != nil && params.Y != nil
+	target, windowTitle := macInputTarget(snap.Captured, x, y, pointed)
+	title := C.CString(windowTitle)
 	defer C.free(unsafe.Pointer(title))
 	text := normalizeControlText(params.Text)
 	multiline := strings.ContainsRune(text, '\n')
 	var textArea unsafe.Pointer
-	pointed := params.X != nil && params.Y != nil
 	hitsWindow := func() bool {
 		return C.ir_window_at(target, title, C.int(x), C.int(y)) != 0 && C.ir_usage_button_at(C.int(x), C.int(y)) == 0
 	}
@@ -464,22 +489,36 @@ func (b *darwinBackend) ActCoordinate(snap *StoredSnapshot, x, y int, params pro
 				return err
 			}
 			activated = true
+			visible, err := waitForMacInput(checkLease, hitsWindow, 350*time.Millisecond)
+			if err != nil {
+				return err
+			}
+			if !visible {
+				return protocol.StaleGUIRefError("the input point remained covered after the macOS window was brought forward", nil)
+			}
 		}
 		if !hitsWindow() {
 			return protocol.StaleGUIRefError("the input point is covered or no longer belongs to the observed window", nil)
 		}
-		if err := b.verifyMacInputPoint(snap.Captured, *params.X, *params.Y); err != nil {
+		if err := b.verifyMacInputPoint(snap.Captured, x, y, *params.X, *params.Y); err != nil {
 			return err
 		}
 		if !hitsWindow() {
 			return protocol.StaleGUIRefError("the window at the macOS input point changed", nil)
 		}
-		if params.Action == "type" && multiline {
-			textArea = C.ir_ax_text_area_at(target, title, C.int(x), C.int(y))
-			if textArea == nil {
+		if params.Action == "type" {
+			var requireMultiline C.int
+			if multiline {
+				requireMultiline = 1
+			}
+			textArea = C.ir_ax_editable_at(target, title, C.int(x), C.int(y), requireMultiline)
+			if textArea == nil && multiline {
 				return macUnsupported("multiline typing requires a writable macOS text area")
 			}
 			defer C.ir_ax_free_text(textArea)
+			if textArea == nil && utf8.RuneCountInString(text) > textMaxUnreadableRunes {
+				return macUnreadableText(utf8.RuneCountInString(text))
+			}
 		}
 	}
 	if err := macInputGuard(checkLease); err != nil {
@@ -513,7 +552,7 @@ func (b *darwinBackend) ActCoordinate(snap *StoredSnapshot, x, y int, params pro
 	if params.Action == "focus" {
 		return b.focusMacTarget(target, title, checkLease)
 	}
-	if (params.Action == "key" || !pointed) && snap.Captured.WindowHandle != 0 && C.ir_keyboard_target(target, title) == 0 {
+	if (params.Action == "key" || !pointed) && (snap.Captured.WindowHandle != 0 || pointed) && C.ir_keyboard_target(target, title) == 0 {
 		if err := b.focusMacTarget(target, title, checkLease); err != nil {
 			return err
 		}
@@ -531,8 +570,20 @@ func (b *darwinBackend) ActCoordinate(snap *StoredSnapshot, x, y int, params pro
 		if posted == 0 {
 			return macBusy()
 		}
-		if textArea != nil {
+		if multiline {
 			return macTypeMultiline(target, title, text, textArea, progress, checkLease)
+		}
+		defer func() {
+			err = partialGUIError(err, "the macOS target was clicked before typing completed", map[string]any{"clicked_to_focus": true})
+		}()
+		if textArea != nil {
+			focused, err := waitForMacInput(checkLease, func() bool { return C.ir_ax_text_target(target, title, textArea) != 0 }, 400*time.Millisecond)
+			if err != nil {
+				return err
+			}
+			if !focused {
+				return protocol.StaleGUIRefError("macOS did not focus the clicked editor", nil)
+			}
 		}
 		if err := awaitMacFocus(target, title, checkLease); err != nil {
 			return partialGUIError(err, "the macOS click was submitted before keyboard focus could be confirmed", nil)
@@ -561,7 +612,7 @@ func (b *darwinBackend) ActCoordinate(snap *StoredSnapshot, x, y int, params pro
 
 	progress.verification = protocol.GUITextUnavailable
 	if !multiline {
-		return macTypeSegment(target, title, text, nil, false, progress, checkLease)
+		return macTypeSegment(target, title, text, textArea, false, progress, checkLease)
 	}
 	return macTypeMultiline(target, title, text, nil, progress, checkLease)
 }
@@ -692,6 +743,9 @@ func macTypeSegment(target C.struct_ir_target_window, title *C.char, text string
 	if expected == nil && multiline {
 		return macPartialText(macUnsupported("the macOS text area changed before typing"), progress)
 	}
+	if expected == nil && utf8.RuneCountInString(text) > textMaxUnreadableRunes {
+		return macUnreadableText(utf8.RuneCountInString(text))
+	}
 	for _, r := range text {
 		valid := C.int(0)
 		if field != nil {
@@ -748,6 +802,12 @@ func macTypeSegment(target C.struct_ir_target_window, title *C.char, text string
 		return macPartialText(protocol.OutcomeUnknownError(reason, nil), progress)
 	}
 	return nil
+}
+
+func macUnreadableText(runes int) error {
+	return protocol.NewError(protocol.ErrCapabilityUnavailable, false, protocol.SideEffectNone,
+		"long keyboard input requires a readable target control", "Use the set_text control action or choose a readable editor.",
+		map[string]any{"text_runes_requested": runes, "text_verification": protocol.GUITextUnavailable})
 }
 
 func macPartialText(err error, progress *textInputProgress) error {

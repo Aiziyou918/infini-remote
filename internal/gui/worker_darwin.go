@@ -110,6 +110,13 @@ func (b *darwinBackend) Observe(params protocol.GUIObserveParams) (*CapturedSnap
 		WindowProcessID: uint32(result.window_pid),
 		WindowMinimized: result.window_minimized != 0,
 	}
+	for _, window := range unsafe.Slice(result.desktop_windows, int(result.desktop_window_count)) {
+		target := window.target
+		snapshot.macDesktopWindows = append(snapshot.macDesktopWindows, macDesktopWindow{
+			id: uint32(target.id), pid: uint32(target.pid), title: C.GoString(window.title),
+			bounds: protocol.Rect{X: int(target.x), Y: int(target.y), W: int(target.width), H: int(target.height)},
+		})
+	}
 	if result.window_id != 0 {
 		snapshot.WindowTitle = C.GoString(result.title)
 		target := protocol.Rect{X: int(result.window_x), Y: int(result.window_y), W: int(result.window_width), H: int(result.window_height)}
