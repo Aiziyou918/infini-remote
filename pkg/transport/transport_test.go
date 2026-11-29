@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -298,6 +299,14 @@ func TestBootstrapConnectShellPath(t *testing.T) {
 		if got := args[len(args)-1]; got != tc.command {
 			t.Errorf("%s: command = %q, want %q", tc.uploaded, got, tc.command)
 		}
+	}
+}
+
+func TestSFTPTranslatesConflictingSSHOptions(t *testing.T) {
+	args := []string{"-p", "2222", "-balias", "-l", "user", "-B", "iface", "-Ssocket", "-o", "-p", "bp", "-p2223"}
+	want := []string{"-P", "2222", "-o", "BindAddress=alias", "-o", "User=user", "-o", "BindInterface=iface", "-o", "ControlPath=socket", "-o", "-p", "bp", "-P", "2223"}
+	if got := sftpSSHArgs(args); !slices.Equal(got, want) {
+		t.Fatalf("SFTP args: %q, want %q", got, want)
 	}
 }
 

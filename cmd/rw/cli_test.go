@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"io"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/infini-remote/infini-remote/pkg/protocol"
 )
@@ -88,5 +90,42 @@ func TestMCPRequiresAnAuthorizedDirectoryBeforeTransfer(t *testing.T) {
 	result := mcp.callTool(context.Background(), "remote_transfer", []byte(`{"host":"host","action":"upload","workspace":"ws","local_path":"input","remote_path":"file"}`))
 	if !result.IsError || len(result.Content) != 1 || !strings.Contains(result.Content[0].Text, string(protocol.ErrOutsideWorkspace)) {
 		t.Fatalf("unconfigured transfer directory: %+v", result)
+	}
+}
+
+func TestMCPRejectsAnEmptyTransferRoot(t *testing.T) {
+	for _, root := range []string{"", "  "} {
+		err := cmdMCPServe(globalConfig{}, []string{"--local-transfer-root", root})
+		var rpcErr *protocol.RPCError
+		if !errors.As(err, &rpcErr) || rpcErr.Code != protocol.ErrInvalidParams {
+			t.Fatalf("root %q: %v", root, err)
+		}
+	}
+}
+
+func TestMCPAcceptsOptionalNullArguments(t *testing.T) {
+	if err := validateMCPArgumentTypes("remote_gui_act", map[string]any{"x": nil, "y": nil}); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateMCPArgumentTypes("remote_edit", map[string]any{"expected_hash": nil}); err == nil {
+		t.Fatal("a required hash accepted null")
+	}
+}
+
+func TestMCPStdioEOFStopsPendingCalls(t *testing.T) {
+	mcp := NewMCPServer(globalConfig{}, nil)
+	mcp.dials["pending"] = &mcpDial{done: make(chan struct{}), cancel: func() {}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	input := strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"remote_read","arguments":{"host":"pending","workspace":"ws","path":"file"}}}` + "\n")
+	done := make(chan error, 1)
+	go func() { done <- mcp.ServeStdio(ctx, input, io.Discard) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("closing stdin did not stop the MCP server")
 	}
 }

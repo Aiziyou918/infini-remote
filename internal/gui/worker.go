@@ -96,12 +96,13 @@ type textInputProgress struct {
 
 // StoredSnapshot is cached by the GUI worker until replaced, expired, or invalidated by human yield/session change.
 type StoredSnapshot struct {
-	ID           string
-	SessionEpoch string
-	Captured     *CapturedSnapshot
-	ImageToken   string
-	ImageSHA256  string
-	CreatedAt    time.Time
+	ID            string
+	SessionEpoch  string
+	Captured      *CapturedSnapshot
+	ImageToken    string
+	ImageSHA256   string
+	CreatedAt     time.Time
+	observeParams protocol.GUIObserveParams
 }
 
 // Worker serves desktop observation, action, condition wait, and shared-desktop lease over user-private LocalIPC.
@@ -464,10 +465,10 @@ func (w *Worker) Observe(params protocol.GUIObserveParams) (*protocol.GUIObserve
 	if err != nil {
 		return nil, nil, err
 	}
-	return w.captureForUsage(params, usageID)
+	return w.captureForUsage(params, usageID, 0)
 }
 
-func (w *Worker) captureForUsage(params protocol.GUIObserveParams, usageID string) (*protocol.GUIObserveResult, []byte, error) {
+func (w *Worker) captureForUsage(params protocol.GUIObserveParams, usageID string, expectedWindow uintptr) (*protocol.GUIObserveResult, []byte, error) {
 	w.mu.Lock()
 	captureEpoch := w.sessionEpoch
 	stopped := w.usageID != usageID || w.usageBlocked
@@ -478,6 +479,10 @@ func (w *Worker) captureForUsage(params protocol.GUIObserveParams, usageID strin
 	capSnap, err := w.backend.Observe(params)
 	if err != nil {
 		return nil, nil, err
+	}
+
+	if expectedWindow != 0 && capSnap.WindowHandle != expectedWindow {
+		return nil, nil, protocol.StaleGUIRefError("the scoped window changed before follow-up capture", nil)
 	}
 
 	w.mu.Lock()
@@ -514,12 +519,13 @@ func (w *Worker) captureForUsage(params protocol.GUIObserveParams, usageID strin
 		delete(w.snapshots, oldestID)
 	}
 	w.snapshots[snapID] = &StoredSnapshot{
-		ID:           snapID,
-		SessionEpoch: epoch,
-		Captured:     capSnap,
-		ImageToken:   imgToken,
-		ImageSHA256:  imgHash,
-		CreatedAt:    time.Now().UTC(),
+		ID:            snapID,
+		SessionEpoch:  epoch,
+		Captured:      capSnap,
+		ImageToken:    imgToken,
+		ImageSHA256:   imgHash,
+		CreatedAt:     time.Now().UTC(),
+		observeParams: params,
 	}
 	w.mu.Unlock()
 
@@ -632,7 +638,7 @@ func (w *Worker) Act(params protocol.GUIActParams) (*protocol.GUIActResult, []by
 			mechanism, err = w.backend.ActControl(snap, ctrl, params, nil)
 		}
 		if err == nil {
-			return w.finishAct(params, mechanism, false, usageID, textInputProgress{}, focusRestoreFailed)
+			return w.finishAct(snap, params, mechanism, false, usageID, textInputProgress{}, focusRestoreFailed)
 		}
 		var rpcErr *protocol.RPCError
 		if windowAction || params.Action == "set_text" || !params.AllowRealInput || !errors.As(err, &rpcErr) ||
@@ -698,7 +704,7 @@ func (w *Worker) Act(params protocol.GUIActParams) (*protocol.GUIActResult, []by
 			focusRestoreFailed = true
 		}
 	}
-	return w.finishAct(params, mechanism, true, usageID, progress, focusRestoreFailed)
+	return w.finishAct(snap, params, mechanism, true, usageID, progress, focusRestoreFailed)
 }
 
 func (w *Worker) startActionLease(snap *StoredSnapshot, usageID string, duration int64, validate func() error) (uint64, bool, func() error, error) {
@@ -728,7 +734,7 @@ func (w *Worker) startActionLease(snap *StoredSnapshot, usageID string, duration
 	return generation, acquired, checkLease, nil
 }
 
-func (w *Worker) finishAct(params protocol.GUIActParams, mech string, usedReal bool, usageID string, progress textInputProgress, focusRestoreFailed bool) (*protocol.GUIActResult, []byte, error) {
+func (w *Worker) finishAct(snap *StoredSnapshot, params protocol.GUIActParams, mech string, usedReal bool, usageID string, progress textInputProgress, focusRestoreFailed bool) (*protocol.GUIActResult, []byte, error) {
 	w.mu.Lock()
 	yielded := w.humanYielded
 	w.mu.Unlock()
@@ -754,8 +760,17 @@ func (w *Worker) finishAct(params protocol.GUIActParams, mech string, usedReal b
 	}
 	var rawImg []byte
 	if params.ObserveAfter && !yielded {
-		obs, img, err := w.Observe(protocol.GUIObserveParams{UsageID: usageID, IncludeControls: params.ControlRef != ""})
-		if err == nil {
+		observe := snap.observeParams
+		observe.UsageID = usageID
+		observe.IncludeControls = observe.IncludeControls || params.ControlRef != ""
+		var window uintptr
+		if observe.WindowTitle != "" {
+			window = snap.Captured.WindowHandle
+		}
+		obs, img, err := w.captureForUsage(observe, usageID, window)
+		if err != nil {
+			res.Warning = strings.TrimSpace(res.Warning + " Follow-up capture failed: " + err.Error())
+		} else {
 			res.ObservedAfter = obs
 			rawImg = img
 		}
@@ -772,6 +787,9 @@ func (w *Worker) Wait(ctx context.Context, params protocol.GUIWaitParams) (*prot
 }
 
 func (w *Worker) wait(ctx context.Context, params protocol.GUIWaitParams) (*workerWaitResult, error) {
+	if capability := w.captureCapability(); capability.State != protocol.CapAvailable {
+		return nil, protocol.CapabilityUnavailableError("gui_observe", capability)
+	}
 	usageID, err := w.useDesktop(params.UsageID, false)
 	if err != nil {
 		return nil, err
@@ -787,11 +805,19 @@ func (w *Worker) wait(ctx context.Context, params protocol.GUIWaitParams) (*work
 	deadline := time.Now().Add(timeout)
 
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		obs, image, err := w.captureForUsage(protocol.GUIObserveParams{
 			WindowTitle:     params.WindowTitle,
 			IncludeControls: params.ControlName != "",
-		}, usageID)
-		if err == nil {
+		}, usageID, 0)
+		if err != nil {
+			var rpcErr *protocol.RPCError
+			if !errors.As(err, &rpcErr) || rpcErr.Code != protocol.ErrNotFound {
+				return nil, err
+			}
+		} else {
 			matched := true
 			if params.WindowTitle != "" && !strings.Contains(strings.ToLower(obs.WindowTitle), strings.ToLower(params.WindowTitle)) {
 				matched = false
@@ -817,12 +843,12 @@ func (w *Worker) wait(ctx context.Context, params protocol.GUIWaitParams) (*work
 		if ended {
 			return nil, desktopUsageEnded()
 		}
-		if time.Now().After(deadline) || ctx.Err() != nil {
+		if time.Now().After(deadline) {
 			return &workerWaitResult{}, nil
 		}
 		select {
 		case <-ctx.Done():
-			return &workerWaitResult{}, nil
+			return nil, ctx.Err()
 		case <-time.After(poll):
 		}
 	}

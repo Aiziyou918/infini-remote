@@ -11,6 +11,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/infini-remote/infini-remote/pkg/protocol"
 )
@@ -63,9 +64,16 @@ func (c *unixFileCommitter) Commit(req CommitRequest) (*CommitResult, error) {
 	if req.Mode != 0 {
 		existingMode = req.Mode
 	}
+	parent, err := root.OpenRoot(parentRel)
+	if err != nil {
+		return nil, mapOSError(err, protocol.SideEffectNone, "open target directory")
+	}
+	defer parent.Close()
+	name := path.Base(rel)
+
 	var existingHash string
 	var exists bool
-	if lst, err := root.Lstat(rel); err == nil {
+	if lst, err := parent.Lstat(name); err == nil {
 		if lst.Mode()&os.ModeSymlink != 0 {
 			return nil, protocol.NewError(protocol.ErrOutsideWorkspace, false, protocol.SideEffectNone, "refusing to commit through symlink target", "Target the real file path inside the workspace.", nil)
 		}
@@ -76,7 +84,7 @@ func (c *unixFileCommitter) Commit(req CommitRequest) (*CommitResult, error) {
 		if req.Mode == 0 {
 			existingMode = lst.Mode().Perm()
 		}
-		curHash, err := hashCommitTarget(root, rel)
+		curHash, err := hashCommitTarget(parent, name)
 		if err != nil {
 			return nil, mapOSError(err, protocol.SideEffectNone, "read existing file")
 		}
@@ -111,15 +119,15 @@ func (c *unixFileCommitter) Commit(req CommitRequest) (*CommitResult, error) {
 	}
 
 	// Write complete payload to same-directory temporary file via os.Root.
-	tmpRel := tempRelPath(parentRel, path.Base(rel))
-	tmpFile, err := root.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, existingMode)
+	tmpRel := tempRelPath(".", name)
+	tmpFile, err := parent.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, existingMode)
 	if err != nil {
 		return nil, mapOSError(err, protocol.SideEffectNone, "create temp file")
 	}
 	cleanupTmp := true
 	defer func() {
 		if cleanupTmp {
-			_ = root.Remove(tmpRel)
+			_ = parent.Remove(tmpRel)
 		}
 	}()
 
@@ -146,7 +154,7 @@ func (c *unixFileCommitter) Commit(req CommitRequest) (*CommitResult, error) {
 
 	// Re-verify expected_hash right before swap to narrow external-writer race window.
 	if req.ExpectedHash != "" || req.ExpectAbsent {
-		curHash, err := hashCommitTarget(root, rel)
+		curHash, err := hashCommitTarget(parent, name)
 		if req.ExpectAbsent {
 			if err == nil {
 				return nil, protocol.ConflictError("file appeared concurrently before commit", map[string]any{
@@ -180,30 +188,42 @@ func (c *unixFileCommitter) Commit(req CommitRequest) (*CommitResult, error) {
 	}
 
 	if req.ExpectAbsent {
-		// Atomic create-if-absent using hard link + remove tmp so an external creator is never overwritten.
-		if err := root.Link(tmpRel, rel); err != nil {
+		// Use a same-directory, no-replace rename when the filesystem cannot create hard links.
+		err := parent.Link(tmpRel, name)
+		linked := err == nil
+		if errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.ENOTSUP) ||
+			errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.EINVAL) {
+			dir, openErr := parent.Open(".")
+			if openErr != nil {
+				return nil, mapOSError(openErr, protocol.SideEffectNone, "open target directory")
+			}
+			err = renameNoReplace(dir, tmpRel, name)
+			_ = dir.Close()
+		}
+		if err != nil {
 			if errors.Is(err, os.ErrExist) {
-				curHash, _ := hashCommitTarget(root, rel)
+				curHash, _ := hashCommitTarget(parent, name)
 				return nil, protocol.ConflictError("file created concurrently", map[string]any{
 					"exists":       true,
 					"current_hash": curHash,
 					"path":         rel,
 				})
 			}
-			return nil, mapOSError(err, protocol.SideEffectNone, "link temp file")
-		} else {
-			_ = root.Remove(tmpRel)
-			cleanupTmp = false
+			return nil, mapOSError(err, protocol.SideEffectNone, "publish temporary file without replacing target")
 		}
+		if linked {
+			_ = parent.Remove(tmpRel)
+		}
+		cleanupTmp = false
 	} else {
-		if err := root.Rename(tmpRel, rel); err != nil {
+		if err := parent.Rename(tmpRel, name); err != nil {
 			return nil, mapOSError(err, protocol.SideEffectNone, "atomic rename")
 		}
 		cleanupTmp = false
 	}
 
 	// Best-effort fsync parent directory for durability.
-	if dir, err := root.Open(parentRel); err == nil {
+	if dir, err := parent.Open("."); err == nil {
 		_ = dir.Sync()
 		_ = dir.Close()
 	}

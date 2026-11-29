@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
+	"strings"
 	"sync"
 	"time"
 
@@ -24,6 +26,10 @@ type PortForwarder struct {
 
 // StartPortForward binds listenAddr locally and forwards each TCP connection through session to remoteAddr.
 func StartPortForward(ctx context.Context, session *ClientSession, listenAddr, remoteAddr string) (*PortForwarder, error) {
+	remoteAddr, err := LoopbackEndpoint(remoteAddr)
+	if err != nil {
+		return nil, err
+	}
 	ln, err := net.Listen("tcp", listenAddr)
 	if err != nil {
 		return nil, fmt.Errorf("listen local forward %s: %w", listenAddr, err)
@@ -67,6 +73,20 @@ func StartPortForward(ctx context.Context, session *ClientSession, listenAddr, r
 		}
 	})
 	return pf, nil
+}
+
+// LoopbackEndpoint validates a TCP endpoint and resolves localhost without DNS.
+func LoopbackEndpoint(endpoint string) (string, error) {
+	host, port, err := net.SplitHostPort(endpoint)
+	if err == nil {
+		if strings.EqualFold(host, "localhost") {
+			return net.JoinHostPort("127.0.0.1", port), nil
+		}
+		if addr, err := netip.ParseAddr(host); err == nil && addr.Unmap().IsLoopback() {
+			return endpoint, nil
+		}
+	}
+	return "", errors.New("expected a loopback host and port")
 }
 
 func (pf *PortForwarder) Done() <-chan struct{} { return pf.done }

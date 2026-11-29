@@ -155,6 +155,24 @@ func RunJobShim(jobDir string) error {
 		close(ptyDrainDone)
 	}
 
+	var stopping sync.WaitGroup
+	childExited := false // guarded by mu
+	requestStop := func(timeout bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		if childExited || cancelled || timedOut {
+			return
+		}
+		if timeout {
+			timedOut = true
+			exitReason = "exec_timeout"
+		} else {
+			cancelled = true
+			exitReason = "cancelled"
+		}
+		stopping.Go(func() { _ = mp.KillTree() })
+	}
+
 	// Serve shim control requests concurrently.
 	stopAccept := make(chan struct{})
 	go func() {
@@ -189,14 +207,11 @@ func RunJobShim(jobDir string) error {
 					resp.ExitReason = exitReason
 					mu.Unlock()
 				case "cancel":
+					requestStop(false)
 					mu.Lock()
-					if running {
-						cancelled = true
-						exitReason = "cancelled"
-					}
+					resp.Running, resp.State = running, state
+					resp.ExitCode, resp.ExitReason = exitCode, exitReason
 					mu.Unlock()
-					_ = mp.KillTree()
-					resp.State = protocol.JobStateCancelled
 				case "input":
 					if !spec.PTY || mp.PTY == nil {
 						resp.OK = false
@@ -231,22 +246,18 @@ func RunJobShim(jobDir string) error {
 	// Enforce execution_timeout_ms inside the shim so timeout still works even when SSH or rwd serve disconnects!
 	var timer *time.Timer
 	if spec.ExecutionTimeoutMs > 0 {
-		timer = time.AfterFunc(time.Duration(spec.ExecutionTimeoutMs)*time.Millisecond, func() {
-			mu.Lock()
-			if running {
-				timedOut = true
-				exitReason = "exec_timeout"
-			}
-			mu.Unlock()
-			_ = mp.KillTree()
-		})
+		timer = time.AfterFunc(time.Duration(spec.ExecutionTimeoutMs)*time.Millisecond, func() { requestStop(true) })
 		defer timer.Stop()
 	}
 
 	code, waitErr := mp.Wait()
+	mu.Lock()
+	childExited = true
+	mu.Unlock()
 	if timer != nil {
 		timer.Stop()
 	}
+	stopping.Wait()
 	// Wait briefly for PTY drain to flush remaining output after child exit.
 	select {
 	case <-ptyDrainDone:

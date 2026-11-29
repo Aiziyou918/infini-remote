@@ -24,4 +24,4 @@ jobs:
       - run: go vet ./...
       - run: go test ./... -count=1 -timeout=3m
       - if: runner.os == 'Linux'
-        run: go test -race ./internal/core ./pkg/transport ./cmd/rw -count=1 -timeout=3m
+        run: go test -race ./internal/core ./internal/gui ./internal/platform ./internal/workspace ./pkg/transport ./cmd/rw -count=1 -timeout=3m

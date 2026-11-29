@@ -77,7 +77,7 @@ func (m *Manager) ReadContext(ctx context.Context, wsRoot string, params protoco
 			return page, nil
 		}
 	}
-	if binary {
+	if len(encodings) == 0 {
 		result.SHA256, err = sha256Reader(file)
 		if err == nil {
 			result.Size, err = file.Seek(0, io.SeekCurrent)
@@ -94,11 +94,19 @@ func readEncodings(sample []byte, requested string) ([]readEncoding, bool, error
 	if name == "latin1" {
 		name = "iso-8859-1"
 	}
+	switch name {
+	case "utf-8", "utf-8-bom", "utf-16le-bom":
+		candidates, binary, _ := readEncodings(sample, "auto")
+		if len(candidates) == 0 || candidates[0].name != name {
+			return nil, binary, nil
+		}
+		return candidates[:1], false, nil
+	}
 	if name != "" && name != "auto" {
 		codec := legacyEncoding(name)
 		if codec == nil {
 			return nil, false, protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone,
-				"unsupported text encoding: "+requested, "Use auto, gbk, gb18030, iso-8859-1, or windows-1252.", nil)
+				"unsupported text encoding: "+requested, textEncodingHint, nil)
 		}
 		if isLikelyBinary(sample) {
 			return nil, true, nil
@@ -240,7 +248,7 @@ func (p *textPage) finishLine() {
 	}
 	if p.lineOverflow || p.content.Len()+len(line) > p.maxBytes {
 		p.truncated = true
-		if p.content.Len() == 0 {
+		if p.end < p.start {
 			cut, _ := TruncateUTF8Bytes(line, p.maxBytes)
 			p.content.WriteString(cut)
 			p.end = p.total

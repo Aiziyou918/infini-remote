@@ -405,7 +405,11 @@ func withFocusedTextReader(target uintptr, use func(read func() (string, bool)))
 			called = true
 			use(func() (string, bool) {
 				result, ok := value.getString(uiaCurrentValue, maxTextReadback)
-				return result, ok && len(result) < maxTextReadback
+				units := 0
+				for _, r := range result {
+					units += utf16.RuneLen(r)
+				}
+				return result, ok && units < maxTextReadback
 			})
 		} else if pattern := focused.pattern(10014, &iidUIAutomationText); pattern != nil {
 			defer pattern.call(comRelease)

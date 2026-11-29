@@ -111,6 +111,30 @@ func TestReadPageSkipsLongLinesAndPreservesRawHash(t *testing.T) {
 	}
 }
 
+func TestReadPageDoesNotSkipLineAfterEmptyLine(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "page.txt"), []byte("\nlong\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(nil)
+	res, err := mgr.Read(ws, protocol.FSReadParams{Path: "page.txt", Encoding: "utf-8", MaxBytes: 1})
+	if err != nil || res.EndLine != 1 || res.Content != "" || !res.Truncated {
+		t.Fatalf("first page: %+v, %v", res, err)
+	}
+	res, err = mgr.Read(ws, protocol.FSReadParams{Path: "page.txt", Offset: 2})
+	if err != nil || res.Content != "long" {
+		t.Fatalf("next page: %+v, %v", res, err)
+	}
+}
+
+func TestConflictContextStopsAtExactByteLimit(t *testing.T) {
+	err := buildConflictWithContext("conflict", "sample.txt", "", "", strings.Repeat("x", ConflictMaxBytes-4)+"\nnext", "")
+	snippet := err.Details["context_snippet"].(string)
+	if len(snippet) != ConflictMaxBytes || err.Details["context_truncated"] != true {
+		t.Fatalf("snippet length=%d, truncated=%v", len(snippet), err.Details["context_truncated"])
+	}
+}
+
 func TestBuiltinSearchIgnoreRulesAndUTF8Truncation(t *testing.T) {
 	ws := t.TempDir()
 	mgr := NewManager(platform.NewFileCommitter())

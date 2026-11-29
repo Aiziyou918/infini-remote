@@ -105,15 +105,11 @@ func uploadFromFile(ctx context.Context, sess *ClientSession, workspace, remoteP
 // DownloadFile downloads a remote workspace file (or artifact by token) into a temporary file,
 // verifies its SHA-256 hash against server metadata, and only publishes localPath on verified match.
 func DownloadFile(ctx context.Context, sess *ClientSession, workspace, remotePath, localPath string, resume bool) (*protocol.TransferInitResult, error) {
-	root, err := openDownloadDir(localPath)
-	if err != nil {
-		return nil, err
-	}
-	defer root.Close()
-	return DownloadFileToRoot(ctx, sess, workspace, remotePath, root, filepath.Base(localPath), resume)
+	return DownloadFileToRoot(ctx, sess, workspace, remotePath, nil, localPath, resume)
 }
 
 // DownloadFileToRoot publishes a verified download within a caller-authorized directory.
+// A nil root uses the local path's parent as the root after remote initialization.
 func DownloadFileToRoot(ctx context.Context, sess *ClientSession, workspace, remotePath string, root *os.Root, localPath string, resume bool) (*protocol.TransferInitResult, error) {
 	var initRes protocol.TransferInitResult
 	if err := sess.Call(ctx, "transfer.download_init", protocol.TransferInitParams{
@@ -130,15 +126,11 @@ func DownloadFileToRoot(ctx context.Context, sess *ClientSession, workspace, rem
 
 // DownloadArtifact downloads a registered artifact by artifact_id with strict SHA-256 verification before publishing localPath.
 func DownloadArtifact(ctx context.Context, sess *ClientSession, artifactID, localPath string, resume bool) (*protocol.TransferInitResult, error) {
-	root, err := openDownloadDir(localPath)
-	if err != nil {
-		return nil, err
-	}
-	defer root.Close()
-	return DownloadArtifactToRoot(ctx, sess, artifactID, root, filepath.Base(localPath), resume)
+	return DownloadArtifactToRoot(ctx, sess, artifactID, nil, localPath, resume)
 }
 
 // DownloadArtifactToRoot publishes a verified download within a caller-authorized directory.
+// A nil root uses the local path's parent as the root after remote initialization.
 func DownloadArtifactToRoot(ctx context.Context, sess *ClientSession, artifactID string, root *os.Root, localPath string, resume bool) (*protocol.TransferInitResult, error) {
 	var initRes protocol.TransferInitResult
 	if err := sess.Call(ctx, "artifact.download_init", protocol.ArtifactDownloadParams{
@@ -161,6 +153,18 @@ func openDownloadDir(localPath string) (*os.Root, error) {
 }
 
 func downloadByToken(ctx context.Context, sess *ClientSession, token string, expectedSize int64, expectedHash string, root *os.Root, localPath string, resume bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if root == nil {
+		var err error
+		root, err = openDownloadDir(localPath)
+		if err != nil {
+			return err
+		}
+		defer root.Close()
+		localPath = filepath.Base(localPath)
+	}
 	if err := root.MkdirAll(filepath.Dir(localPath), 0755); err != nil {
 		return err
 	}
@@ -199,7 +203,7 @@ func downloadByToken(ctx context.Context, sess *ClientSession, token string, exp
 	if _, err := f.Seek(offset, io.SeekStart); err != nil {
 		return err
 	}
-	if _, err := io.Copy(f, stream); err != nil {
+	if _, err := io.Copy(f, transferReader{ctx, stream}); err != nil {
 		return fmt.Errorf("download stream error: %w", err)
 	}
 	if err := f.Sync(); err != nil {
@@ -246,6 +250,9 @@ func downloadByToken(ctx context.Context, sess *ClientSession, token string, exp
 	}
 
 	// Publish verified file atomically.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return root.Rename(partPath, localPath)
 }
 
@@ -276,7 +283,7 @@ func DownloadGUIImageContext(ctx context.Context, sess *ClientSession, imageToke
 	}
 	defer stream.Close()
 
-	data, err := io.ReadAll(stream)
+	data, err := io.ReadAll(transferReader{ctx, stream})
 	if err != nil {
 		return nil, "", err
 	}

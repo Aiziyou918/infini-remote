@@ -228,7 +228,7 @@ func (m *Manager) Glob(wsRoot string, params protocol.FSGlobParams) (*protocol.F
 		maxResults = DefaultMaxGlob
 	}
 
-	ignorer := loadGitIgnore(wsRoot)
+	ignorer := loadGitIgnore(root)
 	var matches []string
 	truncated := false
 	rootFS := root.FS()
@@ -338,8 +338,10 @@ func buildConflictWithContext(msg, rel, curHash, expectedHash, text, oldText str
 	for i := start; i <= end; i++ {
 		row := fmt.Sprintf("%d: %s\n", i, lines[i-1])
 		if b.Len()+len(row) > ConflictMaxBytes {
-			cut, _ := TruncateUTF8Bytes(row, ConflictMaxBytes-b.Len())
-			b.WriteString(cut)
+			if remaining := ConflictMaxBytes - b.Len(); remaining > 0 {
+				cut, _ := TruncateUTF8Bytes(row, remaining)
+				b.WriteString(cut)
+			}
 			truncated = true
 			break
 		}

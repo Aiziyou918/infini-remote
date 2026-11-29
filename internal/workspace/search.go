@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -58,11 +59,11 @@ func (m *Manager) Search(ctx context.Context, wsRoot string, params protocol.FSS
 		}
 	}
 
-	return searchBuiltin(ctx, root, absRoot, subRel, params, maxMatches, maxLineBytes)
+	return searchBuiltin(ctx, root, subRel, params, maxMatches, maxLineBytes)
 }
 
 func searchWithRipgrep(ctx context.Context, rgPath, absRoot, subRel string, params protocol.FSSearchParams, maxMatches, maxLineBytes int) (*protocol.FSSearchResult, error) {
-	args := []string{"--json", "--line-number", "--column", "--color", "never"}
+	args := []string{"--no-config", "--json", "--line-number", "--column", "--color", "never"}
 	if !params.Regex {
 		args = append(args, "--fixed-strings")
 	}
@@ -125,7 +126,7 @@ func searchWithRipgrep(ctx context.Context, rgPath, absRoot, subRel string, para
 		if len(ev.Data.Submatches) > 0 {
 			col = ev.Data.Submatches[0].Start + 1
 		}
-		relPath := filepath.ToSlash(strings.TrimPrefix(ev.Data.Path.Text, "./"))
+		relPath := strings.TrimPrefix(filepath.ToSlash(ev.Data.Path.Text), "./")
 		matches = append(matches, protocol.SearchMatch{
 			Path:      relPath,
 			Line:      ev.Data.LineNumber,
@@ -154,7 +155,7 @@ func searchWithRipgrep(ctx context.Context, rgPath, absRoot, subRel string, para
 	}, nil
 }
 
-func searchBuiltin(ctx context.Context, root *os.Root, absRoot, subRel string, params protocol.FSSearchParams, maxMatches, maxLineBytes int) (*protocol.FSSearchResult, error) {
+func searchBuiltin(ctx context.Context, root *os.Root, subRel string, params protocol.FSSearchParams, maxMatches, maxLineBytes int) (*protocol.FSSearchResult, error) {
 	var re *regexp.Regexp
 	var queryLower string
 	if params.Regex {
@@ -171,7 +172,7 @@ func searchBuiltin(ctx context.Context, root *os.Root, absRoot, subRel string, p
 		queryLower = strings.ToLower(params.Query)
 	}
 
-	ignorer := loadGitIgnore(absRoot)
+	ignorer := loadGitIgnore(root)
 	rootFS := root.FS()
 	var matches []protocol.SearchMatch
 	truncated := false
@@ -198,7 +199,7 @@ func searchBuiltin(ctx context.Context, root *os.Root, absRoot, subRel string, p
 		}
 
 		info, ierr := d.Info()
-		if ierr != nil || info.Size() > 16*1024*1024 {
+		if ierr != nil || !info.Mode().IsRegular() || info.Size() > 16*1024*1024 {
 			return nil
 		}
 		f, ferr := root.Open(norm)
@@ -295,10 +296,20 @@ type gitIgnoreRule struct {
 	anchored bool
 }
 
-func loadGitIgnore(wsRoot string) *simpleGitIgnore {
+func loadGitIgnore(root *os.Root) *simpleGitIgnore {
 	ig := &simpleGitIgnore{}
-	raw, err := os.ReadFile(filepath.Join(wsRoot, ".gitignore"))
+	const maxIgnoreBytes = 1 << 20
+	info, err := root.Lstat(".gitignore")
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxIgnoreBytes {
+		return ig
+	}
+	file, err := root.Open(".gitignore")
 	if err != nil {
+		return ig
+	}
+	defer file.Close()
+	raw, err := io.ReadAll(io.LimitReader(file, maxIgnoreBytes+1))
+	if err != nil || len(raw) > maxIgnoreBytes {
 		return ig
 	}
 	for _, line := range strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {

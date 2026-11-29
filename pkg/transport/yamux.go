@@ -159,6 +159,9 @@ func (c *ClientSession) readControlLoop(br *bufio.Reader) {
 
 // Call invokes a JSON-RPC method over the multiplexed control stream.
 func (c *ClientSession) Call(ctx context.Context, method string, params any, out any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	idNum := c.nextID.Add(1)
 	idRaw := json.RawMessage(fmt.Sprintf("%d", idNum))
 	idKey := string(idRaw)
@@ -190,6 +193,10 @@ func (c *ClientSession) Call(ctx context.Context, method string, params any, out
 	}()
 
 	c.ctrlWmu.Lock()
+	if err := ctx.Err(); err != nil {
+		c.ctrlWmu.Unlock()
+		return err
+	}
 	werr := c.ctrlEnc.Encode(protocol.RPCRequest{
 		JSONRPC: "2.0",
 		ID:      idRaw,

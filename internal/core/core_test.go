@@ -100,7 +100,34 @@ func TestUploadEmptyAndResumeStagedFiles(t *testing.T) {
 			if err != nil || !bytes.Equal(result, content) {
 				t.Fatalf("published upload: %q, %v", result, err)
 			}
+			download := filepath.Join(t.TempDir(), "output")
+			if err := os.WriteFile(download+".rwd-part", []byte(tc.staged), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := transport.DownloadFile(ctx, sess, "ws", tc.name, download, true); err != nil {
+				t.Fatalf("resume download: %v", err)
+			}
+			result, err = os.ReadFile(download)
+			if err != nil || !bytes.Equal(result, content) {
+				t.Fatalf("published download: %q, %v", result, err)
+			}
 		})
+	}
+}
+
+func TestFailedJobLaunchReplaysTheOriginalError(t *testing.T) {
+	srv, err := NewServer(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	srv.SelfBin = filepath.Join(srv.StateDir, "missing-rwd")
+	ctx := context.Background()
+	params := protocol.JobStartParams{RequestID: "failed-launch", Command: "echo hello", Cwd: srv.StateDir}
+	_, first := srv.rpcJobStart(ctx, params)
+	_, second := srv.rpcJobStart(ctx, params)
+	if first == nil || second == nil || first.Error() != second.Error() {
+		t.Fatalf("first=%v, replay=%v", first, second)
 	}
 }
 

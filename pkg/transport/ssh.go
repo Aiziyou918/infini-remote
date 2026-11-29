@@ -397,7 +397,7 @@ func buildSSHConnectArgs(extra []string, host, remoteBin, stateDir string) []str
 	remoteCmd := remoteBin + " connect --stdio"
 	if stateDir != "" {
 		if strings.IndexFunc(stateDir, func(r rune) bool {
-			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune(`-._:/\`, r))
+			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune(`-._:/`, r))
 		}) < 0 {
 			remoteCmd += " --state-dir " + stateDir
 		} else {
@@ -571,20 +571,31 @@ func bootstrapRemoteRWD(ctx context.Context, opts DialOptions) (bootstrapTarget,
 
 func sftpSSHArgs(sshArgs []string) []string {
 	args := make([]string, 0, len(sshArgs))
-	nextIsValue := false
-	for _, arg := range sshArgs {
-		if nextIsValue {
+	for i := 0; i < len(sshArgs); i++ {
+		arg := sshArgs[i]
+		if len(arg) < 2 || arg[0] != '-' || !strings.ContainsRune("BbcDEeFIiJLlmOoQRSWwPp", rune(arg[1])) {
 			args = append(args, arg)
-			nextIsValue = false
 			continue
 		}
-		if strings.HasPrefix(arg, "-p") {
-			nextIsValue = arg == "-p"
-			arg = "-P" + arg[2:]
-		} else {
-			nextIsValue = len(arg) == 2 && strings.ContainsRune("BbcDEeFIiJLlmOoQRSWw", rune(arg[1]))
+		value := arg[2:]
+		if value == "" && i+1 < len(sshArgs) {
+			i++
+			value = sshArgs[i]
 		}
-		args = append(args, arg)
+		switch arg[1] {
+		case 'p':
+			args = append(args, "-P", value)
+		case 'l':
+			args = append(args, "-o", "User="+value)
+		case 'b':
+			args = append(args, "-o", "BindAddress="+value)
+		case 'B':
+			args = append(args, "-o", "BindInterface="+value)
+		case 'S':
+			args = append(args, "-o", "ControlPath="+value)
+		default:
+			args = append(args, arg[:2], value)
+		}
 	}
 	return args
 }

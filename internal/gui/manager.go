@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -268,9 +269,16 @@ func (m *Manager) callWorker(ctx context.Context, endpoint, method string, param
 		conn, err = m.dialWorker(ctx, endpoint)
 	}
 	if err != nil {
+		if strings.HasPrefix(method, "gui.") && !SupportsOnDemandWorker() && ctx.Err() == nil {
+			return protocol.CapabilityUnavailableError("gui_desktop", protocol.CapabilityStatus{
+				State: protocol.CapUnsupported, Reason: "no native desktop worker in this build",
+			})
+		}
 		return err
 	}
 	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 	if dl, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(dl)
 	}

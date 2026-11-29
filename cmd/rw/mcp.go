@@ -10,10 +10,9 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"net"
-	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -28,79 +27,131 @@ import (
 type MCPServer struct {
 	cfg           globalConfig
 	directHostMap map[string][]string
-	localRoots    map[string]*os.Root
+	ctx           context.Context
+	stop          context.CancelFunc
 
-	mu       sync.Mutex
-	sessions map[string]*transport.ClientSession
-	dials    map[string]*mcpDial
-	forwards map[string]*transport.PortForwarder
+	mu          sync.Mutex
+	localRoots  map[string]*os.Root
+	sessions    map[string]*transport.ClientSession
+	dials       map[string]*mcpDial
+	maintenance map[string]chan struct{}
+	forwards    map[string]mcpForward
+	dialWG      sync.WaitGroup
 }
 
 type mcpDial struct {
-	done chan struct{}
-	sess *transport.ClientSession
-	err  error
+	done   chan struct{}
+	cancel context.CancelFunc
+	sess   *transport.ClientSession
+	err    error
+}
+
+type mcpForward struct {
+	host string
+	*transport.PortForwarder
 }
 
 func NewMCPServer(cfg globalConfig, directHosts map[string][]string) *MCPServer {
+	ctx, stop := context.WithCancel(context.Background())
 	return &MCPServer{
 		cfg:           cfg,
 		directHostMap: directHosts,
+		ctx:           ctx,
+		stop:          stop,
 		sessions:      make(map[string]*transport.ClientSession),
 		dials:         make(map[string]*mcpDial),
-		forwards:      make(map[string]*transport.PortForwarder),
+		maintenance:   make(map[string]chan struct{}),
+		forwards:      make(map[string]mcpForward),
 	}
 }
 
 func (m *MCPServer) Close() {
+	m.stop()
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	for id, pf := range m.forwards {
-		_ = pf.Close()
-		delete(m.forwards, id)
+	sessions, forwards, roots := m.sessions, m.forwards, m.localRoots
+	m.sessions, m.forwards, m.localRoots = nil, nil, nil
+	m.mu.Unlock()
+
+	for _, session := range sessions {
+		_ = session.Close()
 	}
-	for _, root := range m.localRoots {
+	for _, forward := range forwards {
+		_ = forward.Close()
+	}
+	for _, root := range roots {
 		_ = root.Close()
 	}
-	for host, s := range m.sessions {
-		_ = s.Close()
-		delete(m.sessions, host)
-	}
+	m.dialWG.Wait()
 }
 
 func (m *MCPServer) getSession(ctx context.Context, host string) (*transport.ClientSession, error) {
 	if host == "" {
-		return nil, protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, "host parameter is required", "Call remote_hosts to inspect available SSH host aliases.", nil)
+		return nil, invalidParamsError("host parameter is required", "Call remote_hosts to inspect available SSH host aliases.")
 	}
-	m.mu.Lock()
-	if s, ok := m.sessions[host]; ok && !s.IsClosed() {
-		m.mu.Unlock()
-		return s, nil
-	}
-	if pending := m.dials[host]; pending != nil {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		m.mu.Lock()
+		if err := m.ctx.Err(); err != nil {
+			m.mu.Unlock()
+			return nil, err
+		}
+		if done := m.maintenance[host]; done != nil {
+			m.mu.Unlock()
+			select {
+			case <-done:
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-m.ctx.Done():
+				return nil, m.ctx.Err()
+			}
+		}
+		if session := m.sessions[host]; session != nil && !session.IsClosed() {
+			m.mu.Unlock()
+			return session, nil
+		}
+		pending := m.dials[host]
+		if pending == nil {
+			dialCtx, cancel := context.WithTimeout(m.ctx, 2*time.Minute)
+			pending = &mcpDial{done: make(chan struct{}), cancel: cancel}
+			m.dials[host] = pending
+			m.dialWG.Go(func() { m.dialHost(dialCtx, host, pending) })
+		}
 		m.mu.Unlock()
 		select {
 		case <-pending.done:
 			return pending.sess, pending.err
 		case <-ctx.Done():
 			return nil, ctx.Err()
+		case <-m.ctx.Done():
+			return nil, m.ctx.Err()
 		}
 	}
-	pending := &mcpDial{done: make(chan struct{})}
-	m.dials[host] = pending
-	m.mu.Unlock()
+}
 
-	s, err := transport.Dial(ctx, m.hostDialOptions(host))
+func (m *MCPServer) dialHost(ctx context.Context, host string, pending *mcpDial) {
+	defer pending.cancel()
+	sess, err := transport.Dial(ctx, m.hostDialOptions(host))
 
 	m.mu.Lock()
-	if err == nil {
-		m.sessions[host] = s
+	current := m.dials[host] == pending
+	if current {
+		delete(m.dials, host)
 	}
-	pending.sess, pending.err = s, err
-	delete(m.dials, host)
+	if err == nil && current && m.ctx.Err() == nil {
+		m.sessions[host] = sess
+		pending.sess = sess
+	} else if err == nil {
+		err = context.Canceled
+	}
+	pending.err = err
 	close(pending.done)
 	m.mu.Unlock()
-	return s, err
+	if err != nil && sess != nil {
+		_ = sess.Close()
+	}
 }
 
 func (m *MCPServer) hostDialOptions(host string) transport.DialOptions {
@@ -114,6 +165,29 @@ func (m *MCPServer) hostDialOptions(host string) transport.DialOptions {
 func (m *MCPServer) maintainHost(ctx context.Context, host, action string) mcpCallResult {
 	if host == "" {
 		return mcpErr(invalidParamsError("host is required for "+action, "Call remote_hosts without arguments to list hosts."))
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(m.ctx, cancel)
+	defer func() { stop(); cancel() }()
+	if action == "shutdown" {
+		m.mu.Lock()
+		if m.maintenance[host] != nil {
+			m.mu.Unlock()
+			return mcpErr(invalidParamsError("shutdown is already in progress for "+host, ""))
+		}
+		done := make(chan struct{})
+		m.maintenance[host] = done
+		if pending := m.dials[host]; pending != nil {
+			delete(m.dials, host)
+			pending.cancel()
+		}
+		m.mu.Unlock()
+		defer func() {
+			m.mu.Lock()
+			delete(m.maintenance, host)
+			close(done)
+			m.mu.Unlock()
+		}()
 	}
 	opts := m.hostDialOptions(host)
 	opts.AllowServeBinaryMismatch = true
@@ -138,15 +212,7 @@ func (m *MCPServer) maintainHost(ctx context.Context, host, action string) mcpCa
 	}
 	// Wait for the old control channel to close before returning success so
 	// the next ordinary call can start the selected executable.
-	timer := time.NewTimer(4 * time.Second)
-	defer timer.Stop()
-	stopped := false
-	select {
-	case <-sess.Done():
-		stopped = true
-	case <-timer.C:
-	case <-ctx.Done():
-	}
+	stopped := waitForShutdown(ctx, sess)
 	m.mu.Lock()
 	if m.sessions[host] == previous {
 		delete(m.sessions, host)
@@ -167,6 +233,9 @@ func cmdMCPServe(cfg globalConfig, args []string) error {
 	directHostsJSON := fs.String("direct-hosts-json", os.Getenv("RW_DIRECT_HOSTS_JSON"), "optional JSON map of host->argv for local testing")
 	var localRoots []string
 	fs.Func("local-transfer-root", "allow local transfers under this directory (repeatable)", func(value string) error {
+		if strings.TrimSpace(value) == "" {
+			return errors.New("local-transfer-root must not be empty")
+		}
 		localRoots = append(localRoots, value)
 		return nil
 	})
@@ -238,7 +307,12 @@ func (m *MCPServer) ServeStdio(ctx context.Context, in io.Reader, out io.Writer)
 	var active sync.WaitGroup
 	var activeMu sync.Mutex
 	cancellations := make(map[string]context.CancelFunc)
-	defer active.Wait()
+	ctx, cancel := context.WithCancel(ctx)
+	defer func() {
+		cancel()
+		m.Close()
+		active.Wait()
+	}()
 	slots := make(chan struct{}, 16)
 
 	for sc.Scan() {
@@ -256,7 +330,7 @@ func (m *MCPServer) ServeStdio(ctx context.Context, in io.Reader, out io.Writer)
 			}
 			if json.Unmarshal(req.Params, &params) == nil {
 				activeMu.Lock()
-				cancel := cancellations[string(params.RequestID)]
+				cancel := cancellations[mcpRequestKey(params.RequestID)]
 				activeMu.Unlock()
 				if cancel != nil {
 					cancel()
@@ -282,8 +356,14 @@ func (m *MCPServer) ServeStdio(ctx context.Context, in io.Reader, out io.Writer)
 			continue
 		}
 		requestCtx, cancel := context.WithCancel(ctx)
-		id := string(req.ID)
+		id := mcpRequestKey(req.ID)
 		activeMu.Lock()
+		if cancellations[id] != nil {
+			activeMu.Unlock()
+			cancel()
+			<-slots
+			continue
+		}
 		cancellations[id] = cancel
 		activeMu.Unlock()
 		active.Go(func() {
@@ -296,11 +376,21 @@ func (m *MCPServer) ServeStdio(ctx context.Context, in io.Reader, out io.Writer)
 			}()
 			resp := m.handleMCPRequest(requestCtx, req)
 			wmu.Lock()
-			_ = enc.Encode(resp)
+			if requestCtx.Err() == nil {
+				_ = enc.Encode(resp)
+			}
 			wmu.Unlock()
 		})
 	}
 	return sc.Err()
+}
+
+func mcpRequestKey(id json.RawMessage) string {
+	var value string
+	if len(id) > 0 && id[0] == '"' && json.Unmarshal(id, &value) == nil {
+		return "s:" + value
+	}
+	return "n:" + string(id)
 }
 
 func (m *MCPServer) handleMCPRequest(ctx context.Context, req mcpRequest) mcpResponse {
@@ -364,10 +454,14 @@ func (m *MCPServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 	}
 	cctx := ctx
 	if name != "remote_transfer" {
-		wait, _ := args["wait_timeout_ms"].(float64)
+		field := "wait_timeout_ms"
+		if name == "remote_gui_wait" {
+			field = "timeout_ms"
+		}
+		wait, _ := args[field].(float64)
 		budget := 2 * time.Minute
 		if wait >= float64((1<<63-1-int64(budget))/int64(time.Millisecond)) {
-			return mcpErr(invalidParamsError("wait_timeout_ms is too large", ""))
+			return mcpErr(invalidParamsError(field+" is too large", ""))
 		}
 		if wait > 0 {
 			budget += time.Duration(wait) * time.Millisecond
@@ -678,13 +772,18 @@ func (m *MCPServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 			if err != nil {
 				return mcpErr(err)
 			}
-			pf, err := transport.StartPortForward(context.Background(), sess, listenAddr, remoteAddr)
+			pf, err := transport.StartPortForward(m.ctx, sess, listenAddr, remoteAddr)
 			if err != nil {
 				return mcpErr(err)
 			}
 			id := "fwd-" + uuid.NewString()[:8]
 			m.mu.Lock()
-			m.forwards[id] = pf
+			if m.ctx.Err() != nil {
+				m.mu.Unlock()
+				_ = pf.Close()
+				return mcpErr(m.ctx.Err())
+			}
+			m.forwards[id] = mcpForward{host: host, PortForwarder: pf}
 			m.mu.Unlock()
 			go func() {
 				<-pf.Done()
@@ -707,9 +806,9 @@ func (m *MCPServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 			return mcpJSONOK(map[string]any{"closed": ok, "forward_id": id})
 		case "list":
 			m.mu.Lock()
-			var list []map[string]any
+			list := make([]map[string]any, 0, len(m.forwards))
 			for id, pf := range m.forwards {
-				list = append(list, map[string]any{"forward_id": id, "listen_addr": pf.ListenAddr, "remote_addr": pf.RemoteAddr})
+				list = append(list, map[string]any{"forward_id": id, "host": pf.host, "listen_addr": pf.ListenAddr, "remote_addr": pf.RemoteAddr})
 			}
 			m.mu.Unlock()
 			return mcpJSONOK(map[string]any{"forwards": list})
@@ -794,16 +893,11 @@ func (m *MCPServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 }
 
 func mcpLoopbackEndpoint(endpoint, field string) (string, error) {
-	host, port, err := net.SplitHostPort(endpoint)
-	if err == nil {
-		if strings.EqualFold(host, "localhost") {
-			return net.JoinHostPort("127.0.0.1", port), nil
-		}
-		if addr, err := netip.ParseAddr(host); err == nil && addr.Unmap().IsLoopback() {
-			return endpoint, nil
-		}
+	address, err := transport.LoopbackEndpoint(endpoint)
+	if err != nil {
+		return "", invalidParamsError(field+" must be a loopback host and port", "")
 	}
-	return "", invalidParamsError(field+" must be a loopback host and port", "")
+	return address, nil
 }
 
 func (m *MCPServer) localTransferPath(name string) (*os.Root, string, error) {
@@ -814,6 +908,8 @@ func (m *MCPServer) localTransferPath(name string) (*os.Root, string, error) {
 	if err != nil {
 		return nil, "", invalidParamsError(err.Error(), "")
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	for dir, root := range m.localRoots {
 		rel, err := filepath.Rel(dir, abs)
 		if err == nil && rel != "." && filepath.IsLocal(rel) {
@@ -878,8 +974,13 @@ func validateMCPArgumentTypes(name string, args map[string]any) error {
 		if tool["name"] != name {
 			continue
 		}
-		props := tool["inputSchema"].(map[string]any)["properties"].(map[string]any)
+		schema := tool["inputSchema"].(map[string]any)
+		props := schema["properties"].(map[string]any)
+		required, _ := schema["required"].([]string)
 		for key, value := range args {
+			if value == nil && !slices.Contains(required, key) {
+				continue
+			}
 			spec, ok := props[key].(map[string]any)
 			if !ok {
 				continue

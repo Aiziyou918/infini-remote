@@ -146,6 +146,7 @@ func LockServe(stateDir string) (*os.File, error) {
 }
 
 func EnsureStateDir(stateDir string) error {
+	stateDir = filepath.Clean(stateDir)
 	if st, err := os.Stat(stateDir); err == nil {
 		if !st.IsDir() {
 			return fmt.Errorf("state path is not a directory: %s", stateDir)

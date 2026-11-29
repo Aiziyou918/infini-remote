@@ -151,7 +151,25 @@ func cmdShutdown(cfg globalConfig, args []string) error {
 	if err := sess.Call(ctx, "system.shutdown", nil, &out); err != nil {
 		return err
 	}
+	if out == nil {
+		out = make(map[string]any)
+	}
+	if waitForShutdown(ctx, sess) {
+		out["stopped"] = true
+		return outputData(cfg, out, "[OK] stopped "+args[0])
+	}
 	return outputData(cfg, out, "[OK] shutdown requested for "+args[0])
+}
+
+func waitForShutdown(ctx context.Context, sess *transport.ClientSession) bool {
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	select {
+	case <-sess.Done():
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 func cmdWorkspace(cfg globalConfig, args []string) error {
@@ -297,7 +315,7 @@ func cmdRead(cfg globalConfig, args []string) error {
 		return err
 	}
 	compact := fmt.Sprintf("# %s (lines %d-%d/%d sha256=%s enc=%s eol=%s truncated=%v)\n%s",
-		out.Path, out.StartLine, out.EndLine, out.TotalLines, out.SHA256[:12], out.Encoding, out.EOL, out.Truncated, out.Content)
+		out.Path, out.StartLine, out.EndLine, out.TotalLines, out.SHA256[:min(12, len(out.SHA256))], out.Encoding, out.EOL, out.Truncated, out.Content)
 	return outputData(cfg, out, compact)
 }
 
@@ -602,7 +620,7 @@ func cmdJob(cfg globalConfig, args []string) error {
 		if err := parseFlags(fs, rest); err != nil {
 			return err
 		}
-		if fs.NArg() < 1 {
+		if fs.NArg() != 1 {
 			return invalidParamsError("usage: rw job wait <host> [--wait-ms N] <job_id>", "")
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -625,7 +643,7 @@ func cmdJob(cfg globalConfig, args []string) error {
 		if err := parseFlags(fs, rest); err != nil {
 			return err
 		}
-		if fs.NArg() < 1 {
+		if fs.NArg() != 1 {
 			return invalidParamsError("usage: rw job logs <host> [--stream stdout --cursor 0] <job_id>", "")
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -792,7 +810,7 @@ func cmdArtifact(cfg globalConfig, args []string) error {
 		}
 		var lines []string
 		for _, a := range out.Artifacts {
-			lines = append(lines, fmt.Sprintf("%s\t%s\t%dB\t%s", a.ArtifactID, a.Path, a.Size, a.SHA256[:12]))
+			lines = append(lines, fmt.Sprintf("%s\t%s\t%dB\t%s", a.ArtifactID, a.Path, a.Size, a.SHA256[:min(12, len(a.SHA256))]))
 		}
 		return outputData(cfg, out, strings.Join(lines, "\n"))
 	case "get":

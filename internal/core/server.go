@@ -55,6 +55,14 @@ type connectionTransfers struct {
 	downloads map[string]*downloadSession
 }
 
+func transfersFromContext(ctx context.Context) (*connectionTransfers, *protocol.RPCError) {
+	transfers, ok := ctx.Value(transferStateKey{}).(*connectionTransfers)
+	if !ok || transfers == nil {
+		return nil, protocol.NewError(protocol.ErrInternal, false, protocol.SideEffectNone, "transfer requires a connected session", "", nil)
+	}
+	return transfers, nil
+}
+
 type uploadSession struct {
 	WorkspaceRoot string
 	RelPath       string
@@ -590,10 +598,14 @@ func (s *Server) rpcFSWrite(ctx context.Context, p protocol.FSWriteParams) (*pro
 	if p.RequestID == "" {
 		return s.wsMgr.Write(ws.Info.RootPath, p)
 	}
-	paramsHash, _ := CanonicalParamsHash("fs.write", map[string]any{
+	logicalParams := map[string]any{
 		"workspace": p.Workspace, "path": p.Path, "content_sha256": platform.SHA256Hex([]byte(p.Content)),
 		"expected_hash": p.ExpectedHash, "expect_absent": p.ExpectAbsent, "create_parents": p.CreateParents,
-	})
+	}
+	if p.Mode != 0 {
+		logicalParams["mode"] = p.Mode
+	}
+	paramsHash, _ := CanonicalParamsHash("fs.write", logicalParams)
 	entry, existing, replayed, err := s.ledger.AcquireRequest(ctx, p.RequestID, "fs.write", paramsHash)
 	if err != nil {
 		return nil, err
@@ -657,7 +669,7 @@ func (s *Server) rpcJobStart(ctx context.Context, p protocol.JobStartParams) (*p
 	}
 
 	// Normalize logical job parameters (excluding transient wait_timeout_ms) for idempotency check.
-	paramsHash, _ := CanonicalParamsHash("job.start", map[string]any{
+	logicalParams := map[string]any{
 		"workspace":            p.Workspace,
 		"command":              p.Command,
 		"argv":                 p.Argv,
@@ -665,14 +677,18 @@ func (s *Server) rpcJobStart(ctx context.Context, p protocol.JobStartParams) (*p
 		"env":                  p.Env,
 		"pty":                  p.PTY,
 		"execution_timeout_ms": p.ExecutionTimeoutMs,
-	})
+	}
+	if p.PTY && (p.Cols != 0 || p.Rows != 0) {
+		logicalParams["cols"], logicalParams["rows"] = p.Cols, p.Rows
+	}
+	paramsHash, _ := CanonicalParamsHash("job.start", logicalParams)
 
 	entry, existing, replayed, err := s.ledger.AcquireRequest(ctx, p.RequestID, "job.start", paramsHash)
 	if err != nil {
 		return nil, err
 	}
 	if replayed {
-		if existing.JobID != "" {
+		if existing.State == "applied" && existing.JobID != "" {
 			if j, jerr := s.rpcJobInspect(ctx, existing.JobID); jerr == nil {
 				return &protocol.JobStartResult{Job: *j, Deduplicated: true}, nil
 			}
@@ -755,6 +771,7 @@ func (s *Server) rpcJobStart(ctx context.Context, p protocol.JobStartParams) (*p
 	if err != nil {
 		now := time.Now().UTC()
 		ec := -1
+		_ = os.Remove(filepath.Join(jobDir, "spec.json"))
 		_ = s.ledger.UpdateJobState(jobID, protocol.JobStateFailed, 0, &ec, "spawn job-shim failed: "+err.Error(), &now)
 		re := protocol.NewError(protocol.ErrInternal, false, protocol.SideEffectNone, "spawn job-shim: "+err.Error(), "", nil)
 		_ = s.ledger.FinishRequest(p.RequestID, entry, "failed", nil, re, jobID)
@@ -986,6 +1003,9 @@ func (s *Server) rpcJobCancel(ctx context.Context, jobID string) (*protocol.JobI
 	if j == nil {
 		return nil, protocol.NewError(protocol.ErrNotFound, false, protocol.SideEffectNone, fmt.Sprintf("job %q not found", jobID), "", nil)
 	}
+	if isTerminalJobState(j.Info.State) && j.Info.State != protocol.JobStateUnknown {
+		return &j.Info, nil
+	}
 	// Retry dialing shim control endpoint in case cancel arrives immediately after job.start while job-shim is still binding IPC.
 	cancelSent := false
 	deadline := time.Now().Add(4 * time.Second)
@@ -994,7 +1014,7 @@ func (s *Server) rpcJobCancel(ctx context.Context, jobID string) (*protocol.JobI
 			cctx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
 			resp, cerr := callShimControl(cctx, s.ipc, j.ShimEndpoint, shimControlRequest{Action: "cancel"})
 			cancel()
-			if cerr == nil && resp != nil && resp.OK {
+			if cerr == nil && resp != nil && resp.OK && resp.JobToken == j.JobToken {
 				cancelSent = true
 			}
 		}
@@ -1134,6 +1154,10 @@ func isTerminalJobState(st protocol.JobState) bool {
 // ---- Transfer & Artifact RPCs ----
 
 func (s *Server) rpcUploadInit(ctx context.Context, p protocol.TransferInitParams) (*protocol.TransferInitResult, error) {
+	transfers, transferErr := transfersFromContext(ctx)
+	if transferErr != nil {
+		return nil, transferErr
+	}
 	if p.Size < 0 {
 		return nil, protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, "upload size must be nonnegative", "", nil)
 	}
@@ -1166,7 +1190,6 @@ func (s *Server) rpcUploadInit(ctx context.Context, p protocol.TransferInitParam
 		_ = os.Remove(tmpPath)
 	}
 
-	transfers := ctx.Value(transferStateKey{}).(*connectionTransfers)
 	transfers.mu.Lock()
 	transfers.uploads[token] = &uploadSession{
 		WorkspaceRoot: ws.Info.RootPath,
@@ -1187,6 +1210,10 @@ func (s *Server) rpcUploadInit(ctx context.Context, p protocol.TransferInitParam
 }
 
 func (s *Server) rpcDownloadInit(ctx context.Context, p protocol.TransferInitParams) (*protocol.TransferInitResult, error) {
+	transfers, transferErr := transfersFromContext(ctx)
+	if transferErr != nil {
+		return nil, transferErr
+	}
 	ws, err := s.requireWorkspace(p.Workspace)
 	if err != nil {
 		return nil, err
@@ -1203,7 +1230,6 @@ func (s *Server) rpcDownloadInit(ctx context.Context, p protocol.TransferInitPar
 		return nil, protocol.NewError(protocol.ErrNotFound, false, protocol.SideEffectNone, fmt.Sprintf("download target %q not found or is directory", rel), "", nil)
 	}
 	token := "dl-" + uuid.NewString()[:12]
-	transfers := ctx.Value(transferStateKey{}).(*connectionTransfers)
 	transfers.mu.Lock()
 	transfers.downloads[token] = &downloadSession{
 		WorkspaceRoot: ws.Info.RootPath,
@@ -1247,6 +1273,10 @@ func (s *Server) rpcArtifactRegister(p protocol.ArtifactRegisterParams) (*protoc
 }
 
 func (s *Server) rpcArtifactDownloadInit(ctx context.Context, p protocol.ArtifactDownloadParams) (*protocol.TransferInitResult, error) {
+	transfers, transferErr := transfersFromContext(ctx)
+	if transferErr != nil {
+		return nil, transferErr
+	}
 	art, err := s.ledger.GetArtifact(p.ArtifactID)
 	if err != nil {
 		return nil, err
@@ -1259,7 +1289,6 @@ func (s *Server) rpcArtifactDownloadInit(ctx context.Context, p protocol.Artifac
 		return nil, err
 	}
 	token := "dl-" + uuid.NewString()[:12]
-	transfers := ctx.Value(transferStateKey{}).(*connectionTransfers)
 	transfers.mu.Lock()
 	transfers.downloads[token] = &downloadSession{
 		WorkspaceRoot: ws.Info.RootPath,
@@ -1282,10 +1311,17 @@ func (s *Server) rpcGUIAct(ctx context.Context, p protocol.GUIActParams) (*proto
 	if p.RequestID == "" {
 		return s.guiMgr.Act(ctx, p)
 	}
-	paramsHash, _ := CanonicalParamsHash("gui.act", map[string]any{
+	logicalParams := map[string]any{
 		"snapshot_id": p.SnapshotID, "session_epoch": p.SessionEpoch, "action": p.Action,
 		"control_ref": p.ControlRef, "x": p.X, "y": p.Y, "text": p.Text, "keys": p.Keys,
-	})
+	}
+	if p.AllowRealInput || p.ObserveAfter || p.LeaseDurationMs != 0 || p.ScrollDelta != 0 {
+		logicalParams["allow_real_input"] = p.AllowRealInput
+		logicalParams["observe_after"] = p.ObserveAfter
+		logicalParams["lease_duration_ms"] = p.LeaseDurationMs
+		logicalParams["scroll_delta"] = p.ScrollDelta
+	}
+	paramsHash, _ := CanonicalParamsHash("gui.act", logicalParams)
 	entry, existing, replayed, err := s.ledger.AcquireRequest(ctx, p.RequestID, "gui.act", paramsHash)
 	if err != nil {
 		return nil, err
@@ -1358,7 +1394,11 @@ func (s *Server) handleDataStream(ctx context.Context, hdr protocol.StreamHeader
 }
 
 func (s *Server) handleUploadStream(ctx context.Context, hdr protocol.StreamHeader, stream *transport.BufferedRWC) {
-	transfers := ctx.Value(transferStateKey{}).(*connectionTransfers)
+	transfers, transferErr := transfersFromContext(ctx)
+	if transferErr != nil {
+		_ = transport.WriteStreamAck(stream, protocol.StreamAck{Error: transferErr})
+		return
+	}
 	transfers.mu.Lock()
 	up, ok := transfers.uploads[hdr.Token]
 	delete(transfers.uploads, hdr.Token)
@@ -1484,7 +1524,11 @@ func (s *Server) expireStagedUploads(ctx context.Context) {
 }
 
 func (s *Server) handleDownloadStream(ctx context.Context, hdr protocol.StreamHeader, stream *transport.BufferedRWC) {
-	transfers := ctx.Value(transferStateKey{}).(*connectionTransfers)
+	transfers, transferErr := transfersFromContext(ctx)
+	if transferErr != nil {
+		_ = transport.WriteStreamAck(stream, protocol.StreamAck{Error: transferErr})
+		return
+	}
 	transfers.mu.Lock()
 	dl, ok := transfers.downloads[hdr.Token]
 	delete(transfers.downloads, hdr.Token)
@@ -1593,15 +1637,16 @@ func (s *Server) handleJobLogsStream(hdr protocol.StreamHeader, stream *transpor
 }
 
 func (s *Server) handlePortForwardStream(ctx context.Context, hdr protocol.StreamHeader, stream *transport.BufferedRWC) {
-	if hdr.Target == "" {
+	target, err := transport.LoopbackEndpoint(hdr.Target)
+	if err != nil {
 		_ = transport.WriteStreamAck(stream, protocol.StreamAck{
 			OK:    false,
-			Error: protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, "port_forward target address required", "", nil),
+			Error: protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, "port_forward target must be a loopback address and port", "", nil),
 		})
 		return
 	}
 	dialer := net.Dialer{Timeout: 5 * time.Second}
-	remoteConn, err := dialer.DialContext(ctx, "tcp", hdr.Target)
+	remoteConn, err := dialer.DialContext(ctx, "tcp", target)
 	if err != nil {
 		_ = transport.WriteStreamAck(stream, protocol.StreamAck{
 			OK:    false,

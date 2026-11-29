@@ -194,6 +194,8 @@ func decodeLegacyText(raw []byte, codec encoding.Encoding) (string, bool) {
 	return string(text), err == nil && bytes.Equal(roundTrip, raw)
 }
 
+const textEncodingHint = "Use auto, utf-8, utf-8-bom, utf-16le-bom, gbk, gb18030, iso-8859-1, or windows-1252."
+
 func decodeFileText(raw []byte, requested string) (string, TextFormat, error) {
 	name := strings.ToLower(strings.TrimSpace(requested))
 	if name == "" || name == "auto" {
@@ -203,10 +205,18 @@ func decodeFileText(raw []byte, requested string) (string, TextFormat, error) {
 	if name == "latin1" {
 		name = "iso-8859-1"
 	}
+	switch name {
+	case "utf-8", "utf-8-bom", "utf-16le-bom":
+		text, format := DetectAndDecode(raw)
+		if format.Encoding == name || format.IsBinary {
+			return text, format, nil
+		}
+		return "", TextFormat{Encoding: "unknown", EOL: "none"}, nil
+	}
 	codec := legacyEncoding(name)
 	if codec == nil {
 		return "", TextFormat{}, protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone,
-			"unsupported text encoding: "+requested, "Use auto, gbk, gb18030, iso-8859-1, or windows-1252.", nil)
+			"unsupported text encoding: "+requested, textEncodingHint, nil)
 	}
 	if isLikelyBinary(raw) {
 		return "", TextFormat{Encoding: "binary", EOL: "none", IsBinary: true}, nil

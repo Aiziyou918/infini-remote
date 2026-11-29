@@ -4,9 +4,10 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"runtime"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -47,9 +48,7 @@ func CaptureWorkspaceEnv(ctx context.Context, rootPath string, cfg *protocol.Wor
 		}
 	}
 
-	for k, v := range cfg.Vars {
-		base[k] = v
-	}
+	applyEnvOverrides(base, cfg.Vars)
 	return base, nil
 }
 
@@ -94,11 +93,7 @@ func envSliceToMap(env []string) map[string]string {
 }
 
 func envMapToSlice(m map[string]string) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
+	keys := slices.Sorted(maps.Keys(m))
 	out := make([]string, 0, len(keys))
 	for _, k := range keys {
 		out = append(out, k+"="+m[k])
@@ -115,18 +110,19 @@ func mergeJobEnv(workspaceEnv map[string]string, overrides map[string]string) []
 	} else {
 		merged = envSliceToMap(os.Environ())
 	}
-	if runtime.GOOS == "windows" {
-		for key := range merged {
-			for override := range overrides {
-				if strings.EqualFold(key, override) {
-					delete(merged, key)
-					break
+	applyEnvOverrides(merged, overrides)
+	return envMapToSlice(merged)
+}
+
+func applyEnvOverrides(base, overrides map[string]string) {
+	for _, key := range slices.Sorted(maps.Keys(overrides)) {
+		if runtime.GOOS == "windows" {
+			for current := range base {
+				if strings.EqualFold(current, key) {
+					delete(base, current)
 				}
 			}
 		}
+		base[key] = overrides[key]
 	}
-	for k, v := range overrides {
-		merged[k] = v
-	}
-	return envMapToSlice(merged)
 }
