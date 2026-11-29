@@ -58,7 +58,10 @@ func (l *desktopLease) yield(reason string) {
 	}
 }
 
-const workerInputTickSkew = 36 // milliseconds; covers 2 Windows 15.625ms timer ticks plus rounding
+const (
+	workerInputTickSkew        = 36   // milliseconds; covers 2 Windows 15.625ms timer ticks plus rounding
+	uiaFocusUnlockVK    uint32 = 0xB9 // unassigned VK injected by UIAutomationCore during background pattern calls
+)
 
 type desktopInputState struct {
 	initialized  atomic.Bool
@@ -284,11 +287,23 @@ var mouseLeaseHook = syscall.NewCallback(func(code int, wParam uintptr, lParam u
 	return result
 })
 
+func (m *desktopInputMonitor) isProtectedControlKey(vk, flags uint32, extra uintptr) bool {
+	if vk != uiaFocusUnlockVK || flags&llkhfInjected == 0 || extra != 0 {
+		return false
+	}
+	m.controlMu.Lock()
+	active := m.controlInFlight || m.controlSettling
+	m.controlMu.Unlock()
+	return active
+}
+
 var keyboardLeaseHook = syscall.NewCallback(func(code int, wParam uintptr, lParam uintptr) uintptr {
 	if monitor, ok := monitorThreads.Load(windows.GetCurrentThreadId()); ok && code == 0 && lParam != 0 {
 		info := (*kbdllHookStruct)(*(*unsafe.Pointer)(unsafe.Pointer(&lParam)))
-		worker := isWorkerInput(info.Flags, llkhfInjected, info.DwExtraInfo)
-		monitor.(*desktopInputMonitor).observe(observedInputTick(info.Time, worker), worker, "physical_keyboard_input")
+		m := monitor.(*desktopInputMonitor)
+		worker := isWorkerInput(info.Flags, llkhfInjected, info.DwExtraInfo) ||
+			m.isProtectedControlKey(info.VkCode, info.Flags, info.DwExtraInfo)
+		m.observe(observedInputTick(info.Time, worker), worker, "physical_keyboard_input")
 	}
 	result, _, _ := procCallNextHookEx.Call(0, uintptr(code), wParam, lParam)
 	return result

@@ -3,8 +3,11 @@
 package gui
 
 import (
+	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"unsafe"
 
@@ -56,8 +59,9 @@ func taskbarEligibleWindow(hwnd uintptr) bool {
 	return visible != 0 && style&wsExToolWindow == 0 && (owner == 0 || style&0x00040000 != 0) // WS_EX_APPWINDOW
 }
 
-// Match a window-specific ID first, falling back to packaged process identity.
-// A missing ID is not inferred from executable or application display names.
+// Match a window-specific AUMID first, then packaged process AUMID, then exact
+// Win32 process executable path (for unpackaged applications whose taskbar
+// AutomationId uses full paths or Known Folder GUID paths).
 func taskbarAppID(hwnd uintptr, pid uint32) string {
 	var store *uiaObject
 	if hr, _, _ := procSHGetPropertyStoreForWindow.Call(hwnd, uintptr(unsafe.Pointer(&propertyStoreIID)), uintptr(unsafe.Pointer(&store))); !uiaFailed(hr) && store != nil {
@@ -71,7 +75,9 @@ func taskbarAppID(hwnd uintptr, pid uint32) string {
 		defer procPropVariantClear.Call(uintptr(unsafe.Pointer(&value)))
 		const getValue = 5
 		if hr := store.call(getValue, uintptr(unsafe.Pointer(&appUserModelIDKey)), uintptr(unsafe.Pointer(&value))); !uiaFailed(hr) && value.Type == 31 && value.Text != nil {
-			return windows.UTF16PtrToString(value.Text)
+			if id := strings.TrimSpace(windows.UTF16PtrToString(value.Text)); id != "" {
+				return expandTaskbarAppID(id, resolveKnownFolderPath)
+			}
 		}
 	}
 	process, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
@@ -80,37 +86,167 @@ func taskbarAppID(hwnd uintptr, pid uint32) string {
 	}
 	defer windows.CloseHandle(process)
 	var length uint32
-	if status, _, _ := procGetApplicationUserModelID.Call(uintptr(process), uintptr(unsafe.Pointer(&length)), 0); status != 122 || length > 512 {
-		return ""
+	if status, _, _ := procGetApplicationUserModelID.Call(uintptr(process), uintptr(unsafe.Pointer(&length)), 0); status == 122 && length > 0 && length <= 512 {
+		buffer := make([]uint16, length)
+		if status, _, _ := procGetApplicationUserModelID.Call(uintptr(process), uintptr(unsafe.Pointer(&length)), uintptr(unsafe.Pointer(&buffer[0]))); status == 0 {
+			if id := strings.TrimSpace(windows.UTF16ToString(buffer)); id != "" {
+				return id
+			}
+		}
 	}
-	buffer := make([]uint16, length)
-	if len(buffer) == 0 {
-		return ""
-	}
-	if status, _, _ := procGetApplicationUserModelID.Call(uintptr(process), uintptr(unsafe.Pointer(&length)), uintptr(unsafe.Pointer(&buffer[0]))); status == 0 {
-		return windows.UTF16ToString(buffer)
+	return processImagePath(process)
+}
+
+func processImagePath(process windows.Handle) string {
+	buf := make([]uint16, 1024)
+	for range 3 {
+		size := uint32(len(buf))
+		err := windows.QueryFullProcessImageName(process, 0, &buf[0], &size)
+		if err == nil {
+			if path := strings.TrimSpace(windows.UTF16ToString(buf[:size])); path != "" {
+				return normalizeTaskbarPath(path)
+			}
+			return ""
+		}
+		if err != windows.ERROR_INSUFFICIENT_BUFFER || len(buf) >= 32768 {
+			return ""
+		}
+		buf = make([]uint16, len(buf)*2)
 	}
 	return ""
 }
 
-func taskbarButtonMatches(name, automationID, title, appID string, uniqueTitle, uniqueApp bool) bool {
-	name = strings.TrimSpace(name)
-	title = strings.TrimSpace(title)
-	if strings.HasSuffix(strings.ToLower(name), " running windows") {
-		return false
+var knownFolderCache sync.Map
+
+func resolveKnownFolderPath(guidStr string) (string, bool) {
+	key := strings.ToUpper(strings.TrimSpace(guidStr))
+	if cached, ok := knownFolderCache.Load(key); ok {
+		path := cached.(string)
+		return path, path != ""
 	}
-	id := strings.TrimSpace(automationID)
-	if strings.HasPrefix(strings.ToLower(id), "appid:") {
+	guid, err := windows.GUIDFromString(key)
+	if err != nil {
+		knownFolderCache.Store(key, "")
+		return "", false
+	}
+	folderID := windows.KNOWNFOLDERID(guid)
+	path, err := windows.KnownFolderPath(&folderID, 0)
+	if err != nil || strings.TrimSpace(path) == "" {
+		knownFolderCache.Store(key, "")
+		return "", false
+	}
+	path = normalizeTaskbarPath(path)
+	knownFolderCache.Store(key, path)
+	return path, true
+}
+
+func normalizeTaskbarPath(path string) string {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return ""
+	}
+	return filepath.Clean(strings.ReplaceAll(path, "/", `\`))
+}
+
+func looksLikeWindowsPath(s string) bool {
+	if len(s) >= 3 && ((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')) && s[1] == ':' && (s[2] == '\\' || s[2] == '/') {
+		return true
+	}
+	return strings.HasPrefix(s, `\\`)
+}
+
+func expandTaskbarAppID(raw string, resolveKnownFolder func(string) (string, bool)) string {
+	id := strings.TrimSpace(raw)
+	if len(id) >= len("appid:") && strings.EqualFold(id[:len("appid:")], "appid:") {
 		id = strings.TrimSpace(id[len("appid:"):])
 	}
-	if uniqueApp && appID != "" && strings.EqualFold(id, appID) {
+	if strings.HasPrefix(id, "{") {
+		if end := strings.IndexByte(id, '}'); end > 1 {
+			guid := id[:end+1]
+			rest := id[end+1:]
+			if rest == "" || rest[0] == '\\' || rest[0] == '/' {
+				if resolveKnownFolder != nil {
+					if base, ok := resolveKnownFolder(guid); ok && base != "" {
+						rel := strings.TrimLeft(strings.ReplaceAll(rest, "/", `\`), `\`)
+						if rel == "" {
+							return normalizeTaskbarPath(base)
+						}
+						return normalizeTaskbarPath(filepath.Join(base, rel))
+					}
+				}
+			}
+		}
+	}
+	if looksLikeWindowsPath(id) {
+		return normalizeTaskbarPath(id)
+	}
+	return id
+}
+
+func taskbarButtonIsMultiWindow(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if strings.Contains(lower, " running windows") {
+		return true
+	}
+	for _, marker := range []string{"个运行窗口", "个正在运行的窗口"} {
+		if idx := strings.LastIndex(name, marker); idx > 0 {
+			prefix := strings.TrimSpace(name[:idx])
+			end := len(prefix)
+			start := end
+			for start > 0 && prefix[start-1] >= '0' && prefix[start-1] <= '9' {
+				start--
+			}
+			if start < end {
+				if count, err := strconv.Atoi(prefix[start:end]); err == nil && count != 1 {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func stripTaskbarPinnedSuffix(name string) string {
+	trimmed := strings.TrimSpace(name)
+	for _, suffix := range []string{" - 已固定", ", 已固定", "，已固定", " 已固定", " - pinned", ", pinned", " pinned"} {
+		if len(trimmed) >= len(suffix) && strings.EqualFold(trimmed[len(trimmed)-len(suffix):], suffix) {
+			return strings.TrimSpace(trimmed[:len(trimmed)-len(suffix)])
+		}
+	}
+	return trimmed
+}
+
+func taskbarButtonMatches(name, automationID, title, appID string, uniqueTitle, uniqueApp bool) bool {
+	return taskbarButtonMatchesWithResolver(name, automationID, title, appID, uniqueTitle, uniqueApp, resolveKnownFolderPath)
+}
+
+func taskbarButtonMatchesWithResolver(name, automationID, title, appID string, uniqueTitle, uniqueApp bool, resolveKnownFolder func(string) (string, bool)) bool {
+	name = strings.TrimSpace(name)
+	title = strings.TrimSpace(title)
+	if taskbarButtonIsMultiWindow(name) {
+		return false
+	}
+	id := expandTaskbarAppID(automationID, resolveKnownFolder)
+	normalizedAppID := expandTaskbarAppID(appID, resolveKnownFolder)
+	if uniqueApp && normalizedAppID != "" && strings.EqualFold(id, normalizedAppID) {
 		return true
 	}
 	if !uniqueApp || !uniqueTitle || title == "" {
 		return false
 	}
-	for _, suffix := range []string{"", " - 1 running window", ", 1 running window", " - 1 个正在运行的窗口", "，1 个正在运行的窗口"} {
-		if strings.EqualFold(name, title+suffix) {
+	baseName := stripTaskbarPinnedSuffix(name)
+	for _, suffix := range []string{
+		"",
+		" - 1 running window",
+		", 1 running window",
+		" - 1 个运行窗口",
+		", 1 个运行窗口",
+		"，1 个运行窗口",
+		" - 1 个正在运行的窗口",
+		", 1 个正在运行的窗口",
+		"，1 个正在运行的窗口",
+	} {
+		if strings.EqualFold(baseName, title+suffix) {
 			return true
 		}
 	}

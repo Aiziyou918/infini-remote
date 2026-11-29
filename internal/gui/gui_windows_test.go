@@ -227,12 +227,25 @@ func TestWindowsInputMonitoringFailsClosed(t *testing.T) {
 	lease := &desktopLease{onYield: func(reason string) { reasons <- reason }, initialInput: 0xfffffff0}
 	monitor.lease.Store(lease)
 
-	// Protected control actions (such as UIA Invoke/SetValue) may advance GetLastInputInfo
-	// without generating low-level hook events, while sustained unexplained jumps fail closed.
+	// Protected control actions (such as UIA Invoke/SetValue) may inject vk=0xB9
+	// (LLKHF_INJECTED, extra=0) and advance GetLastInputInfo without worker markers,
+	// while real/regular keys and sustained unexplained jumps fail closed.
+	if monitor.isProtectedControlKey(uiaFocusUnlockVK, llkhfInjected, 0) {
+		t.Fatal("vk=0xB9 was exempted outside a protected control action")
+	}
 	monitor.controlMu.Lock()
 	monitor.controlInFlight = true
 	monitor.controlStartTick = 0x100
 	monitor.controlMu.Unlock()
+	if !monitor.isProtectedControlKey(uiaFocusUnlockVK, llkhfInjected, 0) ||
+		!monitor.isProtectedControlKey(uiaFocusUnlockVK, llkhfInjected|0x80, 0) {
+		t.Fatal("UIA injected vk=0xB9 keydown/keyup was not exempted during controlInFlight")
+	}
+	if monitor.isProtectedControlKey(uiaFocusUnlockVK, 0, 0) ||
+		monitor.isProtectedControlKey('A', llkhfInjected, 0) ||
+		monitor.isProtectedControlKey(uiaFocusUnlockVK, llkhfInjected, 1) {
+		t.Fatal("physical, regular, or tagged keyboard event was wrongly exempted during controlInFlight")
+	}
 	if !monitor.confirms(0x108, true) || state.lastPhysical.Load() != 0xfffffff0 {
 		t.Fatal("in-flight protected control tick update was falsely rejected")
 	}
@@ -242,6 +255,9 @@ func TestWindowsInputMonitoringFailsClosed(t *testing.T) {
 	monitor.controlAnchorTick = 0x110
 	monitor.hasControlAnchor = true
 	monitor.controlMu.Unlock()
+	if !monitor.isProtectedControlKey(uiaFocusUnlockVK, llkhfInjected|0x80, 0) {
+		t.Fatal("trailing UIA vk=0xB9 keyup was not exempted during controlSettling")
+	}
 	if !monitor.confirms(0x110+16, true) {
 		t.Fatal("bounded clock skew after control call was falsely rejected")
 	}
@@ -252,6 +268,9 @@ func TestWindowsInputMonitoringFailsClosed(t *testing.T) {
 		t.Fatal("sustained unexplained ticks during control settle were not rejected")
 	}
 	monitor.endControlAction()
+	if monitor.isProtectedControlKey(uiaFocusUnlockVK, llkhfInjected, 0) {
+		t.Fatal("vk=0xB9 remained exempted after endControlAction")
+	}
 
 	monitor.observe(0x500, false, "physical")
 	if state.lastPhysical.Load() != 0x500 || !monitor.confirms(0x500, true) {
@@ -474,11 +493,52 @@ func TestWindowsTaskbarMatchesOnlyUnambiguousWindows(t *testing.T) {
 	appID := "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"
 	title := "notes.txt - Notepad"
 	if !taskbarButtonMatches("Notepad, 1 running window", "Appid: "+appID, title, appID, true, true) ||
-		!taskbarButtonMatches(title+" - 1 running window", "", title, "", true, true) {
+		!taskbarButtonMatches(title+" - 1 running window", "", title, "", true, true) ||
+		!taskbarButtonMatches(title+" - 1 个运行窗口", "", title, "", true, true) ||
+		!taskbarButtonMatches(title+" - 1 个运行窗口 已固定", "", title, "", true, true) ||
+		!taskbarButtonMatches(title+" - 1 个正在运行的窗口 已固定", "", title, "", true, true) {
 		t.Fatal("a unique app ID or title did not identify its taskbar button")
 	}
+	// Unpackaged Win32 full executable path and Known Folder GUID AutomationId matching.
+	resolve := func(guid string) (string, bool) {
+		if strings.EqualFold(guid, "{6D809377-6AF0-444B-8957-A3773F02200E}") {
+			return `C:\Program Files`, true
+		}
+		return "", false
+	}
+	if !taskbarButtonMatchesWithResolver(
+		"r8cover.exe - 1 个运行窗口",
+		`Appid: C:\Users\tester\Temp\r8cover.exe`,
+		"InfiniRemoteR8Cover",
+		`c:\users\tester\temp\r8cover.exe`,
+		true, true, resolve,
+	) {
+		t.Fatal("unpackaged Win32 full-path AutomationId did not match")
+	}
+	if !taskbarButtonMatchesWithResolver(
+		"TightVNC Viewer - 1 个运行窗口 已固定",
+		`Appid: {6D809377-6AF0-444B-8957-A3773F02200E}\TightVNC\tvnviewer.exe`,
+		"hyp@host - TightVNC Viewer",
+		`C:\Program Files\TightVNC\tvnviewer.exe`,
+		true, true, resolve,
+	) {
+		t.Fatal("Known Folder GUID AutomationId did not match process executable path")
+	}
+	// Verify real OS Known Folder resolution and current process image path lookup.
+	if pf, ok := resolveKnownFolderPath("{6D809377-6AF0-444B-8957-A3773F02200E}"); !ok || pf == "" {
+		t.Fatalf("resolveKnownFolderPath(ProgramFilesX64) failed: %q %v", pf, ok)
+	}
+	if img := processImagePath(windows.CurrentProcess()); !strings.HasSuffix(strings.ToLower(img), ".exe") {
+		t.Fatalf("processImagePath(CurrentProcess) = %q, expected .exe path", img)
+	}
+
 	if taskbarButtonMatches("Notepad, 2 running windows", "Appid: "+appID, title, appID, true, false) ||
 		taskbarButtonMatches("Notepad, 2 running windows", "Appid: "+appID, title, appID, true, true) ||
+		taskbarButtonMatches("Notepad - 2 running windows, pinned", "Appid: "+appID, title, appID, true, true) ||
+		taskbarButtonMatches("r8cover.exe - 2 个运行窗口", `Appid: C:\Temp\r8cover.exe`, "InfiniRemoteR8Cover", `C:\Temp\r8cover.exe`, true, true) ||
+		taskbarButtonMatchesWithResolver("TightVNC Viewer - 2 个运行窗口 已固定", `Appid: {6D809377-6AF0-444B-8957-A3773F02200E}\TightVNC\tvnviewer.exe`, "TightVNC Viewer", `C:\Program Files\TightVNC\tvnviewer.exe`, true, true, resolve) ||
+		taskbarButtonMatches("记事本 - 2 个正在运行的窗口", "Appid: "+appID, title, appID, true, true) ||
+		taskbarButtonMatchesWithResolver("r8cover.exe - 1 个运行窗口", `Appid: C:\Temp\r8cover.exe`, "InfiniRemoteR8Cover", `C:\Temp\r8cover.exe`, true, false, resolve) ||
 		taskbarButtonMatches("unrelated "+title, "", title, "", true, true) ||
 		taskbarButtonMatches(title, "", title, "", false, true) {
 		t.Fatal("an ambiguous or unrelated taskbar button was accepted")
