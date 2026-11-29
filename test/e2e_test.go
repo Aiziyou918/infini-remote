@@ -91,29 +91,64 @@ func TestSelectedRWDBinaryRequiresExplicitServeRestart(t *testing.T) {
 		!bytes.Contains(doctorJSON, []byte(newHash)) {
 		t.Fatalf("doctor did not explain why the old serve was running: %s", doctorJSON)
 	}
-	maintenance, err := transport.Dial(ctx, shutdown)
-	if err != nil || maintenance.ServeBinaryMismatch == nil || maintenance.Meta.RWDHash != oldHash {
-		t.Fatalf("maintenance could not reach the old serve: %v", err)
-	}
-	if err := maintenance.Call(ctx, "system.shutdown", nil, nil); err != nil {
+	hosts, err := json.Marshal(map[string][]string{"local": options(newBinary).DirectCommand})
+	if err != nil {
 		t.Fatal(err)
 	}
-	_ = maintenance.Close()
-
-	deadline := time.Now().Add(4 * time.Second)
-	for {
-		current, err := transport.Dial(ctx, options(newBinary))
-		if err == nil {
-			defer current.Close()
-			if current.Meta.RWDHash != newHash || current.Meta.RWDVersion != newVersion {
-				t.Fatalf("unexpected serve after the restart: %+v", current.Meta)
+	mcp := exec.CommandContext(ctx, rwBinary, "--local-rwd-bin", newBinary, "mcp-serve", "--direct-hosts-json", string(hosts))
+	in, err := mcp.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := mcp.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mcp.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = in.Close()
+		_ = mcp.Wait()
+	}()
+	encoder, decoder := json.NewEncoder(in), json.NewDecoder(out)
+	id := 0
+	call := func(tool, action string, wantError bool) string {
+		t.Helper()
+		id++
+		if err := encoder.Encode(map[string]any{
+			"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": map[string]any{
+				"name": tool, "arguments": map[string]any{"host": "local", "action": action},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var response struct {
+			Result struct {
+				IsError bool
+				Content []struct{ Text string }
 			}
-			break
 		}
-		if !errors.As(err, &mismatch) || mismatch.Code != protocol.ErrVersionMismatch || !time.Now().Before(deadline) {
-			t.Fatalf("the new serve did not take over after explicit shutdown: %v", err)
+		if err := decoder.Decode(&response); err != nil {
+			t.Fatalf("%s/%s: %v", tool, action, err)
 		}
-		time.Sleep(70 * time.Millisecond)
+		if response.Result.IsError != wantError || len(response.Result.Content) != 1 {
+			t.Fatalf("unexpected %s/%s result: %+v", tool, action, response.Result)
+		}
+		return response.Result.Content[0].Text
+	}
+	if msg := call("remote_workspace", "list", true); !strings.Contains(msg, "E_VERSION_MISMATCH") || !strings.Contains(msg, "remote_hosts") {
+		t.Fatalf("MCP mismatch did not explain the recovery path: %s", msg)
+	}
+	if msg := call("remote_hosts", "doctor", false); !strings.Contains(msg, "serve_binary") || !strings.Contains(msg, oldHash) || !strings.Contains(msg, newHash) {
+		t.Fatalf("MCP doctor did not report the old and selected binary hashes: %s", msg)
+	}
+	if msg := call("remote_hosts", "shutdown", false); !strings.Contains(msg, `"stopped":true`) {
+		t.Fatalf("MCP did not report the old runtime had stopped: %s", msg)
+	}
+	call("remote_workspace", "list", false)
+	if msg := call("remote_hosts", "doctor", false); !strings.Contains(msg, newVersion) || strings.Contains(msg, "serve_binary") {
+		t.Fatalf("the MCP session did not switch to the selected version: %s", msg)
 	}
 }
 

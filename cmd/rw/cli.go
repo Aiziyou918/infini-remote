@@ -104,9 +104,22 @@ func cmdDoctor(cfg globalConfig, args []string) error {
 	}
 	defer sess.Close()
 
+	rep, err := readDoctorReport(ctx, sess)
+	if err != nil {
+		return err
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "host=%s rwd=%s (%s/%s) mode=%s user=%s", args[0], rep.Info.RWDVersion, rep.Info.OS, rep.Info.Arch, rep.Info.RunMode, rep.Info.User)
+	for _, c := range rep.Checks {
+		fmt.Fprintf(&b, "\n[%s] %s: %s", c.Status, c.Name, c.Message)
+	}
+	return outputData(cfg, rep, b.String())
+}
+
+func readDoctorReport(ctx context.Context, sess *transport.ClientSession) (*protocol.DoctorReport, error) {
 	var rep protocol.DoctorReport
 	if err := sess.Call(ctx, "system.doctor", nil, &rep); err != nil {
-		return err
+		return nil, err
 	}
 	if mismatch := sess.ServeBinaryMismatch; mismatch != nil {
 		rep.Checks = append(rep.Checks, protocol.DoctorCheck{
@@ -115,12 +128,7 @@ func cmdDoctor(cfg globalConfig, args []string) error {
 				sess.Meta.RWDHash, mismatch.Details["expected_rwd_hash"], mismatch.RecoveryHint),
 		})
 	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "host=%s rwd=%s (%s/%s) mode=%s user=%s", args[0], rep.Info.RWDVersion, rep.Info.OS, rep.Info.Arch, rep.Info.RunMode, rep.Info.User)
-	for _, c := range rep.Checks {
-		fmt.Fprintf(&b, "\n[%s] %s: %s", c.Status, c.Name, c.Message)
-	}
-	return outputData(cfg, rep, b.String())
+	return &rep, nil
 }
 
 func cmdShutdown(cfg globalConfig, args []string) error {

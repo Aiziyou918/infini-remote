@@ -5,6 +5,7 @@ package gui
 import (
 	"errors"
 	"slices"
+	"strings"
 	"time"
 	"unicode/utf16"
 	"unsafe"
@@ -22,13 +23,15 @@ const (
 	textMaxUnreadableRunes  = 24
 	textReadbackTimeout     = 2500 * time.Millisecond
 	textReadbackQuiet       = 300 * time.Millisecond
+	textNewlineAckTimeout   = 350 * time.Millisecond
 	textResumeHint          = "Re-observe the current control value before resuming. Readback counts describe an observation, and pending input may still reach the control."
 	textLongInputResumeHint = "Re-observe the current control value before resuming, or prefer the set_text control action for long text."
 )
 
 var (
-	errTextLeaseLimit      = errors.New("the input lease reached its text time limit")
-	errTextReadbackChanged = errors.New("the control value stopped matching the submitted text")
+	errTextLeaseLimit         = errors.New("the input lease reached its text time limit")
+	errTextReadbackChanged    = errors.New("the control value stopped matching the submitted text")
+	errTextNewlineUnconfirmed = errors.New("the target control did not confirm the newline")
 )
 
 const (
@@ -58,9 +61,38 @@ func typeDesktopText(target uintptr, text string, expires time.Time, progress *t
 		}
 		return nil
 	}
+	var newlineAsKey bool
+	sendBatch := func(units []uint16) (int, error) { return sendUnicodeBatch(units, newlineAsKey) }
+	if containsTextNewline(text) {
+		editor := focusedWindowIn(target)
+		if !writableMultilineEdit(editor) {
+			return multilineTypeUnavailable()
+		}
+		// Classic Edit already handles the Unicode carriage return. RichEdit
+		// and other verified editors receive an Enter key instead.
+		newlineAsKey = !strings.EqualFold(getClassName(editor), "Edit")
+		checkInput := guard
+		guard = func() error {
+			if err := checkInput(); err != nil {
+				return err
+			}
+			if focusedWindowIn(target) != editor || !writableMultilineEdit(editor) {
+				return protocol.StaleGUIRefError("keyboard focus did not stay on the verified multiline editor", nil)
+			}
+			return nil
+		}
+		if !newlineAsKey {
+			// UI Automation can omit a trailing line break from classic Edit's
+			// value. Read the native text to confirm Enter before the next line.
+			buf := make([]uint16, maxTextReadback+1)
+			return typeDesktopTextWithSender(want, expires, progress, guard, func() (string, bool) {
+				return readNativeEditText(editor, buf)
+			}, sendBatch)
+		}
+	}
 	var err error
 	withFocusedTextReader(target, func(read func() (string, bool)) {
-		err = typeDesktopTextWithSender(want, expires, progress, guard, read, sendUnicodeBatch)
+		err = typeDesktopTextWithSender(want, expires, progress, guard, read, sendBatch)
 	})
 	return err
 }
@@ -79,6 +111,13 @@ func typeDesktopTextWithSender(
 	known := false
 	if read != nil {
 		before, known = read()
+	}
+	if !known && slices.Contains(want, '\n') {
+		if progress.release != nil {
+			progress.release()
+		}
+		return protocol.NewError(protocol.ErrCapabilityUnavailable, false, protocol.SideEffectNone,
+			"multiline keyboard input requires a readable editor", "Use the set_text control action.", nil)
 	}
 	if !known && len(want) > textMaxUnreadableRunes {
 		if progress.release != nil {
@@ -115,6 +154,7 @@ func typeDesktopTextWithSender(
 	}
 
 	lastConfirmed, previousClass := 0, -1
+	newlineAfter := -1
 	startedAt := time.Now()
 	unitsSubmitted := 0
 	var sendErr error
@@ -177,6 +217,21 @@ func typeDesktopTextWithSender(
 			sendErr = protocol.OutcomeUnknownError("Windows did not accept every event in the text batch", nil)
 			break
 		}
+		if class == textNewline {
+			deadline := time.Now().Add(textNewlineAckTimeout)
+			if drainDeadline.Before(deadline) {
+				deadline = drainDeadline
+			}
+			if err := waitForReadback(0, deadline); err != nil {
+				newlineAfter = start
+				if errors.Is(err, errTextLeaseLimit) || errors.Is(err, errTextReadbackChanged) {
+					sendErr = errTextNewlineUnconfirmed
+				} else {
+					sendErr = err
+				}
+				break
+			}
+		}
 		if progress.injected < len(want) {
 			nextBatch := startedAt.Add(time.Duration(unitsSubmitted) * perUnitDelay)
 			time.Sleep(time.Until(nextBatch))
@@ -207,7 +262,11 @@ func typeDesktopTextWithSender(
 		progress.release()
 	}
 	if known && progress.injected > 0 {
-		progress.confirmed, progress.verification = confirmTypedText(read, before, want[:progress.injected], textReadbackTimeout, textReadbackQuiet)
+		timeout := textReadbackTimeout
+		if newlineAfter >= 0 {
+			timeout = textReadbackQuiet
+		}
+		progress.confirmed, progress.verification = confirmTypedText(read, before, want[:progress.injected], timeout, textReadbackQuiet)
 	}
 	if sendErr == nil && progress.verification != protocol.GUITextPending {
 		return nil
@@ -229,6 +288,10 @@ func typeDesktopTextWithSender(
 	if readbackChanged {
 		details["text_runes_last_matching"] = lastConfirmed
 	}
+	if newlineAfter >= 0 {
+		details["newline_after_runes"] = newlineAfter
+		details["text_runes_last_matching"] = lastConfirmed
+	}
 	if sendErr != nil {
 		cause := sendErr
 		hint := textResumeHint
@@ -237,6 +300,9 @@ func typeDesktopTextWithSender(
 			hint = textLongInputResumeHint
 		} else if errors.Is(sendErr, errTextReadbackChanged) {
 			cause = protocol.NewError(protocol.ErrOutcomeUnknown, false, protocol.SideEffectApplied, errTextReadbackChanged.Error(), hint, nil)
+		} else if errors.Is(sendErr, errTextNewlineUnconfirmed) {
+			hint = textResumeHint + " Use set_text if the editor does not accept keyboard newlines."
+			cause = protocol.NewError(protocol.ErrOutcomeUnknown, false, protocol.SideEffectApplied, errTextNewlineUnconfirmed.Error(), hint, nil)
 		}
 		err := partialGUIError(cause, "text input did not complete", details)
 		var rpcErr *protocol.RPCError

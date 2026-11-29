@@ -570,6 +570,9 @@ func (b *windowsBackend) ValidateInput(snap *StoredSnapshot, screenX, screenY in
 	if err := b.validateInputTarget(snap, screenX, screenY, params); err != nil {
 		return err
 	}
+	if _, err := b.multilineTypeTarget(snap, screenX, screenY, params); err != nil {
+		return err
+	}
 	if params.X != nil && params.Y != nil {
 		return b.verifyPointImage(snap, *params.X, *params.Y)
 	}
@@ -635,6 +638,10 @@ func (b *windowsBackend) ActCoordinate(snap *StoredSnapshot, screenX, screenY in
 		return err
 	}
 	if err := b.ValidateSnapshotStillValid(snap); err != nil {
+		return err
+	}
+	multilineEditor, err := b.multilineTypeTarget(snap, screenX, screenY, params)
+	if err != nil {
 		return err
 	}
 
@@ -757,6 +764,9 @@ func (b *windowsBackend) ActCoordinate(snap *StoredSnapshot, screenX, screenY in
 		err := typeDesktopText(target, params.Text, lease.expires, progress, func() error {
 			if err := guard(); err != nil {
 				return err
+			}
+			if multilineEditor != 0 && focusedWindowIn(target) != multilineEditor {
+				return protocol.StaleGUIRefError("keyboard focus did not stay on the verified multiline editor", nil)
 			}
 			return b.validateForeground(target)
 		})
@@ -1170,18 +1180,26 @@ func sendInputs(inputs []winInput) error {
 	return nil
 }
 
-func sendUnicodeBatch(units []uint16) (int, error) {
+func textKeyInputs(unit uint16, newlineAsKey bool) (down, up winInput) {
+	if unit == '\n' {
+		if newlineAsKey {
+			const vkReturn = 0x0d
+			scan, _, _ := procMapVirtualKeyW.Call(vkReturn, 0)
+			return keyboardInput(vkReturn, uint16(scan), 0), keyboardInput(vkReturn, uint16(scan), keyEventKeyUp)
+		}
+		unit = '\r'
+	}
+	return keyboardInput(0, unit, keyEventUnicode), keyboardInput(0, unit, keyEventUnicode|keyEventKeyUp)
+}
+
+func sendUnicodeBatch(units []uint16, newlineAsKey bool) (int, error) {
 	if len(units) == 0 {
 		return 0, nil
 	}
 	inputs := make([]winInput, 0, 2*len(units))
 	for _, unit := range units {
-		if unit == '\n' {
-			// Edit controls receive a literal carriage return as WM_CHAR.
-			// Keep this a Unicode packet instead of a physical Enter command.
-			unit = '\r'
-		}
-		inputs = append(inputs, keyboardInput(0, unit, keyEventUnicode), keyboardInput(0, unit, keyEventUnicode|keyEventKeyUp))
+		down, up := textKeyInputs(unit, newlineAsKey)
+		inputs = append(inputs, down, up)
 	}
 	if err := sendInputs(inputs); err != nil {
 		var rpcErr *protocol.RPCError

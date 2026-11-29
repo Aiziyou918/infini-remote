@@ -7,7 +7,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"sync"
 	"time"
 
 	"github.com/infini-remote/infini-remote/internal/platform"
@@ -34,34 +33,25 @@ func ConnectStdio(ctx context.Context, stateDir string, in io.Reader, out io.Wri
 	}
 	defer conn.Close()
 
-	var wg sync.WaitGroup
-	wg.Add(2)
-
+	done := make(chan struct{})
 	// IPC -> stdout (handshake banner + yamux frames)
 	go func() {
-		defer wg.Done()
+		defer close(done)
 		_, _ = io.Copy(out, conn)
 	}()
 
 	// stdin -> IPC
 	go func() {
-		defer wg.Done()
 		_, _ = io.Copy(conn, in)
 		_ = conn.Close()
 	}()
 
-	done := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(done)
-	}()
-
+	// Once serve disconnects, exit the stdio connector even if the client is
+	// still holding stdin open. This propagates serve shutdown to the client.
 	select {
 	case <-done:
 		return nil
 	case <-ctx.Done():
-		_ = conn.Close()
-		<-done
 		return ctx.Err()
 	}
 }

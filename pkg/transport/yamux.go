@@ -249,6 +249,11 @@ func (c *ClientSession) IsClosed() bool {
 	return c.session.IsClosed()
 }
 
+// Done is closed when the control connection ends.
+func (c *ClientSession) Done() <-chan struct{} {
+	return c.closed
+}
+
 func (c *ClientSession) Close() error {
 	var err error
 	c.closeMu.Do(func() {

@@ -27,6 +27,8 @@ Infini Remote 是给 AI 用的 SSH Remote。工作电脑上的 AI 在一个线�
 
 使用引导上传或显式选择的 `rwd` 时，`rw` 会核对正在运行的 `serve` 哈希。若仍是旧实例，普通调用返回 `E_VERSION_MISMATCH`，`rw doctor` 可查询实际运行版本。准备好升级时，用相同连接选项运行 `rw shutdown <host>`，再连接启动所选版本。
 
+只通过 MCP 操作时，在 `remote_hosts` 中指定 `host`，用 `action: "doctor"` 查看版本，准备好后用 `action: "shutdown"` 停止旧实例。下一次普通工具调用会启动所选版本。旧版连接程序有时只能确认服务已接受停止请求，此时返回 `shutting_down: true`。
+
 `rw upload` 和 `rw download` 都使用 `<host> <workspace> <remote_path> <local_path>`。`rw run` 用 `--cwd` 指定单次任务的工作目录，用可重复的 `--env NAME=VALUE` 覆盖环境变量。
 
 `rw --json workspace list <host>` 返回当前的工作区配置。用 `rw workspace add <host> --setup-script <script> <name> <root_path>` 重新登记同名工作区会更新配置并生成新快照。配置里的脚本内容未变、脚本引用的文件已更新时，用 `rw workspace reload-env <host> <name>` 按现有配置重建快照。

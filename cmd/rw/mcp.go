@@ -82,11 +82,7 @@ func (m *MCPServer) getSession(ctx context.Context, host string) (*transport.Cli
 	m.dials[host] = pending
 	m.mu.Unlock()
 
-	opts := m.cfg.dialOptions(host)
-	if direct, ok := m.directHostMap[host]; ok && len(direct) > 0 {
-		opts.DirectCommand = direct
-	}
-	s, err := transport.Dial(ctx, opts)
+	s, err := transport.Dial(ctx, m.hostDialOptions(host))
 
 	m.mu.Lock()
 	if err == nil {
@@ -97,6 +93,65 @@ func (m *MCPServer) getSession(ctx context.Context, host string) (*transport.Cli
 	close(pending.done)
 	m.mu.Unlock()
 	return s, err
+}
+
+func (m *MCPServer) hostDialOptions(host string) transport.DialOptions {
+	opts := m.cfg.dialOptions(host)
+	if direct, ok := m.directHostMap[host]; ok && len(direct) > 0 {
+		opts.DirectCommand = direct
+	}
+	return opts
+}
+
+func (m *MCPServer) maintainHost(ctx context.Context, host, action string) mcpCallResult {
+	if host == "" {
+		return mcpErr(invalidParamsError("host is required for "+action, "Call remote_hosts without arguments to list hosts."))
+	}
+	opts := m.hostDialOptions(host)
+	opts.AllowServeBinaryMismatch = true
+	sess, err := transport.Dial(ctx, opts)
+	if err != nil {
+		return mcpErr(err)
+	}
+	defer sess.Close()
+	if action == "doctor" {
+		report, err := readDoctorReport(ctx, sess)
+		if err != nil {
+			return mcpErr(err)
+		}
+		return mcpJSONOK(report)
+	}
+
+	m.mu.Lock()
+	previous := m.sessions[host]
+	m.mu.Unlock()
+	if err := sess.Call(ctx, "system.shutdown", nil, nil); err != nil {
+		return mcpErr(err)
+	}
+	// Wait for the old control channel to close before returning success so
+	// the next ordinary call can start the selected executable.
+	timer := time.NewTimer(4 * time.Second)
+	defer timer.Stop()
+	stopped := false
+	select {
+	case <-sess.Done():
+		stopped = true
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+	m.mu.Lock()
+	if m.sessions[host] == previous {
+		delete(m.sessions, host)
+	}
+	m.mu.Unlock()
+	if previous != nil {
+		_ = previous.Close()
+	}
+	if !stopped {
+		// Older stdio connectors wait on stdin even after serve has exited.
+		return mcpJSONOK(map[string]any{"host": host, "shutting_down": true})
+	}
+	return mcpJSONOK(map[string]any{"host": host, "stopped": true})
 }
 
 func cmdMCPServe(cfg globalConfig, args []string) error {
@@ -244,6 +299,13 @@ func (m *MCPServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 
 	switch name {
 	case "remote_hosts":
+		switch action := strArg(args, "action"); action {
+		case "doctor", "shutdown":
+			return m.maintainHost(cctx, strArg(args, "host"), action)
+		case "list", "":
+		default:
+			return mcpErr(invalidParamsError("unknown remote_hosts action "+action, "Use list, doctor, or shutdown."))
+		}
 		hosts, _ := transport.ParseSSHConfigHosts()
 		m.mu.Lock()
 		connected := make([]string, 0, len(m.sessions))
@@ -663,7 +725,9 @@ func mcpToolDefinitions() []map[string]any {
 	bl := map[string]any{"type": "boolean"}
 
 	return []map[string]any{
-		{"name": "remote_hosts", "description": "List SSH hosts and connected remote runtimes.", "inputSchema": obj(map[string]any{})},
+		{"name": "remote_hosts", "description": "List SSH hosts by default. With a host, doctor inspects the running runtime and its version, and shutdown explicitly stops it so the next call can start the selected version.", "inputSchema": obj(map[string]any{
+			"action": map[string]any{"type": "string", "enum": []string{"list", "doctor", "shutdown"}}, "host": str,
+		})},
 		{"name": "remote_workspace", "description": "List workspace configuration, register or replace it, reload its environment snapshot, or remove a workspace.", "inputSchema": obj(map[string]any{
 			"host": str, "action": map[string]any{"type": "string", "enum": []string{"register", "list", "reload_env", "remove"}}, "name": str, "root_path": str,
 			"env_config": obj(map[string]any{"setup_script": str, "shell": str, "vars": map[string]any{"type": "object", "additionalProperties": str}}),

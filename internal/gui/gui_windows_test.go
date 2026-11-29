@@ -428,22 +428,85 @@ func TestWindowsMixedTextSeparatesGroupsAndNormalizesNewlines(t *testing.T) {
 	}
 }
 
-func TestWindowsMultilineEditAcceptsLiteralCarriageReturn(t *testing.T) {
+func TestWindowsNewlineWithoutReadbackStopsBeforeNextLine(t *testing.T) {
+	var progress textInputProgress
+	var visible string
+	var batches []string
+	started := time.Now()
+	err := typeDesktopTextWithSender([]rune("先写1行\r\n后写2行"), started.Add(3*time.Second), &progress, func() error { return nil },
+		func() (string, bool) { return visible, true },
+		func(units []uint16) (int, error) {
+			batch := string(utf16.Decode(units))
+			batches = append(batches, batch)
+			if batch != "\n" {
+				visible += batch
+			}
+			return len(units), nil
+		})
+	var rpcErr *protocol.RPCError
+	if !errors.As(err, &rpcErr) || rpcErr.Code != protocol.ErrOutcomeUnknown ||
+		rpcErr.Details["newline_after_runes"] != 4 || rpcErr.Details["text_runes_last_matching"] != 4 ||
+		!slices.Equal(batches, []string{"先写", "1", "行", "\n"}) ||
+		progress.injected != 5 || progress.confirmed == nil || *progress.confirmed != 4 ||
+		time.Since(started) > 2*time.Second {
+		t.Fatalf("newline handling continued or waited for the lease: %v, %q, %+v", err, batches, progress)
+	}
+}
+
+func TestWindowsTextEnterUsesVirtualKey(t *testing.T) {
+	down, up := textKeyInputs('\n', true)
+	press := *(*keybdInput)(unsafe.Pointer(&down.Data[0]))
+	release := *(*keybdInput)(unsafe.Pointer(&up.Data[0]))
+	if press.WVk != 0x0d || press.WScan == 0 || press.DwFlags != 0 ||
+		release.WVk != press.WVk || release.WScan != press.WScan || release.DwFlags != keyEventKeyUp {
+		t.Fatalf("expected Enter press and release, got %+v and %+v", press, release)
+	}
+	down, _ = textKeyInputs('\n', false)
+	press = *(*keybdInput)(unsafe.Pointer(&down.Data[0]))
+	if press.WVk != 0 || press.WScan != '\r' || press.DwFlags != keyEventUnicode {
+		t.Fatalf("expected a Unicode carriage return for classic Edit, got %+v", press)
+	}
+}
+
+func TestWindowsMultilineTargetRequiresWritableMultilineStyle(t *testing.T) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	class, empty := windows.StringToUTF16Ptr("Edit"), windows.StringToUTF16Ptr("")
-	const multiline, wantReturn, wmChar = 0x4, 0x1000, 0x0102
-	hwnd, _, err := procCreateWindowExW.Call(0, uintptr(unsafe.Pointer(class)), uintptr(unsafe.Pointer(empty)),
-		wsPopup|multiline|wantReturn, 0, 0, 80, 40, 0, 0, 0, 0)
-	if hwnd == 0 {
-		t.Skipf("the Windows session cannot create an edit control: %v", err)
-	}
-	defer procDestroyWindow.Call(hwnd)
-	for _, r := range "甲\rx" {
-		procSendMessageW.Call(hwnd, wmChar, uintptr(r), 1)
-	}
-	if value := normalizeControlText(getControlTextSafe(hwnd)); value != "甲\nx" {
-		t.Fatalf("the native multiline edit did not interpret the literal carriage return as a newline: %q", value)
+	const multiline, wantReturn, readOnly, wmChar = 0x4, 0x1000, 0x800, 0x0102
+	b := &windowsBackend{}
+	x, y := 20, 20
+	params := protocol.GUIActParams{Action: "type", Text: "one\ntwo", X: &x, Y: &y}
+	for _, test := range []struct {
+		style   uintptr
+		allowed bool
+	}{
+		{0, false},
+		{multiline | readOnly, false},
+		{multiline | wantReturn, true},
+	} {
+		hwnd, _, err := procCreateWindowExW.Call(0, uintptr(unsafe.Pointer(class)), uintptr(unsafe.Pointer(empty)),
+			wsPopup|test.style, 0, 0, 80, 40, 0, 0, 0, 0)
+		if hwnd == 0 {
+			t.Skipf("the Windows session cannot create an edit control: %v", err)
+		}
+		defer procDestroyWindow.Call(hwnd)
+		editor, err := b.multilineTypeTarget(&StoredSnapshot{Captured: &CapturedSnapshot{WindowHandle: hwnd}}, x, y, params)
+		if test.allowed {
+			if err != nil || editor != hwnd {
+				t.Fatalf("the writable multiline control was rejected: %v", err)
+			}
+			for _, r := range "甲\r" {
+				procSendMessageW.Call(hwnd, wmChar, uintptr(r), 1)
+			}
+			if value, ok := readNativeEditText(hwnd, make([]uint16, 16)); !ok || normalizeControlText(value) != "甲\n" {
+				t.Fatalf("native Edit readback did not preserve the trailing line break: %q", value)
+			}
+		} else {
+			var rpcErr *protocol.RPCError
+			if !errors.As(err, &rpcErr) || rpcErr.Code != protocol.ErrCapabilityUnavailable || rpcErr.SideEffectState != protocol.SideEffectNone {
+				t.Fatalf("the unverified control was not rejected before input: %v", err)
+			}
+		}
 	}
 }
 
@@ -839,6 +902,9 @@ func TestWindowsLeaseRestoresForegroundAndStacking(t *testing.T) {
 		}
 		if (!cutByLease && err != nil) || full.injected != wantCount || full.confirmed == nil || *full.confirmed != wantCount ||
 			full.verification != protocol.GUITextSettled {
+			actual, _ := getControlTextBounded(fixture.edit, maxObservedControlValue)
+			suffix := []rune(actual)
+			t.Logf("native edit suffix: %q", string(suffix[max(0, len(suffix)-30):]))
 			t.Fatalf("text of length %d was not verified: injected=%d confirmed=%v verification=%s err=%v",
 				len(runes), full.injected, full.confirmed, full.verification, err)
 		}

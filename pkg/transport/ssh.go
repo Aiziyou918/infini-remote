@@ -299,7 +299,7 @@ func serveBinaryMismatch(meta *protocol.HandshakeMeta, expected string) *protoco
 	}
 	return protocol.NewError(protocol.ErrVersionMismatch, false, protocol.SideEffectNone,
 		"the running rwd serve binary does not match the selected rwd executable",
-		"Use rw doctor with the same connection options for details. When ready to restart serve, run rw shutdown with those options, then reconnect.",
+		"Use rw doctor with the same connection options for details. When ready to restart serve, run rw shutdown and reconnect. In MCP, call remote_hosts with action doctor or shutdown and the target host.",
 		map[string]any{"running_rwd_version": meta.RWDVersion, "running_rwd_hash": meta.RWDHash, "expected_rwd_hash": expected})
 }
 

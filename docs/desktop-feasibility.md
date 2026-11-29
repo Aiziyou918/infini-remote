@@ -37,6 +37,8 @@ Linux 调用方通过 `rw` 的 CLI 或 MCP 入口发起请求，`rwd serve` 把�
 
 键盘文本按 ASCII、非 ASCII 和换行分组提交，换行统一按一个字符计数。对可读控件，worker 按消费进度节流，等上一组读回后才切换字符类型。一旦控件读回与已提交前缀不匹配，立即停止提交。错误明细里的 `text_runes_last_matching` 表示发生分歧前最后一次匹配的长度。交还前台前给已入队字符留出处理时间，交还后再只读核对。读回与已注入文字匹配并稳定 300 毫秒时为 `settled`，仍可能变化时为 `pending`，缺少可读控件时为 `unavailable`。
 
+带换行的键盘输入先核对目标是可写的 Windows 多行编辑控件。RichEdit 等控件通过 Enter 提交换行，经典 Win32 Edit 使用 Unicode 回车。每个换行的读回等待上限为 350 毫秒。换行未确认时停止，并在错误明细的 `newline_after_runes` 给出该换行前的字符数。无法核对为多行编辑控件时，使用 `set_text`。
+
 `text_runes_injected` 是系统接受的字符数，`text_runes_confirmed` 与兼容字段 `text_runes_delivered` 是只读核对观察到的匹配前缀长度。部分完成、让出或核对超时后，先重新读取控件值再决定是否续写。不可读控件的单次键盘文本限 24 个字符，长文本优先使用 `set_text`。观察结果里的 `value_truncated` 表示返回的控件值只是一部分。
 
 后台多级菜单可在首次 `invoke` 时传入 `lease_duration_ms` 和 `observe_after`，例如 2500 毫秒。用这次观察返回的控件引用调用下一项，再用 `gui.lease_release` 交还前台。后续调用沿用同一租约的截止时间。单次 `key` 会在发出按键后短暂等待应用处理，再进入原有的前台恢复流程。
