@@ -57,20 +57,29 @@ struct ir_target_window {
 enum ir_ax_action {
     IR_AX_PRESS,
     IR_AX_SET_TEXT,
-    IR_AX_MAXIMIZE,
-    IR_AX_RESTORE,
+};
+
+struct ir_window_bounds { double x, y, width, height; };
+struct ir_window_placement {
+    struct ir_window_bounds original, maximized;
+    int changed;
 };
 
 int ir_ax_trusted(void);
 char *ir_ax_controls(struct ir_target_window target, const char *title);
 enum ir_action_status ir_ax_apply(struct ir_target_window target, const char *title, const char *reference, enum ir_ax_action action, const char *text, int apply);
+enum ir_action_status ir_ax_window_action(struct ir_target_window target, const char *title, int maximize, int apply,
+                                         struct ir_window_placement *placement);
 int ir_window_valid(struct ir_target_window target);
 int ir_window_minimized(struct ir_target_window target, const char *title);
 int ir_window_at(struct ir_target_window target, const char *title, int x, int y);
 int ir_keyboard_target(struct ir_target_window target, const char *title);
 enum ir_action_status ir_focus_target(struct ir_target_window target, const char *title);
-char *ir_ax_expected_text(struct ir_target_window target, const char *title, const char *text);
-int ir_ax_verify_text(struct ir_target_window target, const char *title, const char *expected);
+int ir_ax_text_area_at(struct ir_target_window target, const char *title, int x, int y);
+void *ir_ax_expected_text(struct ir_target_window target, const char *title, const char *text, int multiline, void *previous);
+int ir_ax_text_target(struct ir_target_window target, const char *title, void *expected);
+int ir_ax_verify_text(struct ir_target_window target, const char *title, void *expected);
+void ir_ax_free_text(void *expected);
 
 enum ir_input_permission {
     IR_LISTEN_PERMISSION = 1,

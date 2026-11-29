@@ -99,6 +99,91 @@ static SCWindow *foregroundWindow(NSArray<SCWindow *> *windows, CGRect display) 
 }
 
 API_AVAILABLE(macos(14.0))
+static void takeScreenshot(SCContentFilter *filter, size_t width, size_t height,
+                           void (^complete)(CGImageRef, NSError *)) {
+    SCStreamConfiguration *config = [SCStreamConfiguration new];
+    config.width = width;
+    config.height = height;
+    config.showsCursor = NO;
+    config.ignoreShadowsSingleWindow = YES;
+    [SCScreenshotManager captureImageWithFilter:filter configuration:config completionHandler:complete];
+}
+
+static CGRect desktopTile(CGRect display, CGRect desktop, double scale, size_t height) {
+    double left = round((CGRectGetMinX(display) - CGRectGetMinX(desktop)) * scale);
+    double right = round((CGRectGetMaxX(display) - CGRectGetMinX(desktop)) * scale);
+    double top = round((CGRectGetMinY(display) - CGRectGetMinY(desktop)) * scale);
+    double bottom = round((CGRectGetMaxY(display) - CGRectGetMinY(desktop)) * scale);
+    return CGRectMake(left, height - bottom, MAX(1, right - left), MAX(1, bottom - top));
+}
+
+API_AVAILABLE(macos(14.0))
+static id captureTiles(NSArray<SCContentFilter *> *filters, NSArray<NSValue *> *tiles,
+                       size_t width, size_t height, NSString **failure) {
+    NSMutableArray *images = [NSMutableArray arrayWithCapacity:filters.count];
+    for (NSUInteger i = 0; i < filters.count; i++) {
+        [images addObject:NSNull.null];
+    }
+    dispatch_group_t ready = dispatch_group_create();
+    __block NSError *captureError;
+    for (NSUInteger i = 0; i < filters.count; i++) {
+        CGRect tile = tiles[i].rectValue;
+        dispatch_group_enter(ready);
+        takeScreenshot(filters[i], (size_t)tile.size.width, (size_t)tile.size.height, ^(CGImageRef image, NSError *error) {
+            @synchronized (images) {
+                if (image != NULL) {
+                    images[i] = (__bridge id)image;
+                } else if (captureError == nil) {
+                    captureError = error;
+                }
+            }
+            dispatch_group_leave(ready);
+        });
+    }
+    if (dispatch_group_wait(ready, dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC)) != 0) {
+        *failure = @"ScreenCaptureKit timed out taking a screenshot";
+        return nil;
+    }
+    if ([images containsObject:NSNull.null]) {
+        *failure = captureError.localizedDescription ?: @"ScreenCaptureKit could not capture every requested display or window";
+        return nil;
+    }
+    if (images.count == 1) {
+        return images[0];
+    }
+    CGColorSpaceRef color = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef context = color == NULL ? NULL : CGBitmapContextCreate(NULL, width, height, 8, 0, color,
+                                                                       (CGBitmapInfo)kCGImageAlphaNoneSkipLast);
+    if (color != NULL) CGColorSpaceRelease(color);
+    if (context == NULL) {
+        *failure = @"could not allocate the combined macOS desktop image";
+        return nil;
+    }
+    CGContextSetRGBFillColor(context, 0, 0, 0, 1);
+    CGContextFillRect(context, CGRectMake(0, 0, width, height));
+    for (NSUInteger i = 0; i < images.count; i++) {
+        CGContextDrawImage(context, tiles[i].rectValue, (__bridge CGImageRef)images[i]);
+    }
+    id image = CFBridgingRelease(CGBitmapContextCreateImage(context));
+    CGContextRelease(context);
+    if (image == nil) *failure = @"could not render the combined macOS desktop image";
+    return image;
+}
+
+static NSData *encodeScreenshot(CGImageRef image, BOOL jpeg) {
+    NSMutableData *output = [NSMutableData data];
+    NSString *format = jpeg ? UTTypeJPEG.identifier : UTTypePNG.identifier;
+    CGImageDestinationRef destination = CGImageDestinationCreateWithData(
+        (__bridge CFMutableDataRef)output, (__bridge CFStringRef)format, 1, NULL);
+    if (destination == NULL) return nil;
+    NSDictionary *properties = jpeg ? @{(__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @0.82} : @{};
+    CGImageDestinationAddImage(destination, image, (__bridge CFDictionaryRef)properties);
+    BOOL encoded = CGImageDestinationFinalize(destination);
+    CFRelease(destination);
+    return encoded ? output : nil;
+}
+
+API_AVAILABLE(macos(14.0))
 static struct ir_capture_result captureImage(NSString *title, int maxWidth, BOOL jpeg) {
     dispatch_semaphore_t contentReady = dispatch_semaphore_create(0);
     __block SCShareableContent *content;
@@ -116,9 +201,11 @@ static struct ir_capture_result captureImage(NSString *title, int maxWidth, BOOL
         return captureFailure(contentError.localizedDescription ?: @"ScreenCaptureKit could not list desktop content");
     }
 
-    SCContentFilter *filter;
+    NSMutableArray<SCContentFilter *> *filters = [NSMutableArray array];
+    NSMutableArray<NSValue *> *frames = [NSMutableArray array];
     SCWindow *window = nil;
-    CGRect bounds;
+    CGRect bounds = CGRectNull;
+    NSArray<SCDisplay *> *displays = @[];
     if (title.length != 0) {
         window = matchingWindow(content.windows, title);
         if (window == nil) {
@@ -133,71 +220,48 @@ static struct ir_capture_result captureImage(NSString *title, int maxWidth, BOOL
                 .title = strdup(window.title.UTF8String),
             };
         }
-        filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:window];
-        bounds = window.frame;
+        [filters addObject:[[SCContentFilter alloc] initWithDesktopIndependentWindow:window]];
+        bounds = CGRectIntegral(window.frame);
+        [frames addObject:[NSValue valueWithRect:bounds]];
     } else {
-        SCDisplay *display = nil;
-        for (SCDisplay *candidate in content.displays) {
-            if (candidate.displayID == CGMainDisplayID()) {
-                display = candidate;
-                break;
-            }
-        }
-        if (display == nil) {
-            return (struct ir_capture_result){.status = IR_CAPTURE_NO_SESSION};
-        }
         NSMutableArray<SCRunningApplication *> *excluded = [NSMutableArray array];
         for (SCRunningApplication *app in content.applications) {
             if (app.processID == getpid()) {
                 [excluded addObject:app];
             }
         }
-        filter = [[SCContentFilter alloc] initWithDisplay:display excludingApplications:excluded exceptingWindows:@[]];
-        bounds = display.frame;
+        displays = content.displays;
+        for (SCDisplay *display in displays) {
+            CGRect frame = CGRectIntegral(display.frame);
+            if (CGRectIsEmpty(frame)) continue;
+            NSValue *value = [NSValue valueWithRect:frame];
+            if ([frames containsObject:value]) continue;
+            [frames addObject:value];
+            [filters addObject:[[SCContentFilter alloc] initWithDisplay:display excludingApplications:excluded exceptingWindows:@[]]];
+            bounds = CGRectUnion(bounds, frame);
+        }
         window = foregroundWindow(content.windows, bounds);
     }
 
-    if (CGRectIsEmpty(bounds) || !ir_usage_active()) {
+    if (filters.count == 0 || CGRectIsEmpty(bounds) || !ir_usage_active()) {
         return (struct ir_capture_result){.status = IR_CAPTURE_NO_SESSION};
     }
-    double pixelScale = MAX(1.0, filter.pointPixelScale);
+    double pixelScale = 1.0;
+    for (SCContentFilter *filter in filters) pixelScale = MAX(pixelScale, filter.pointPixelScale);
     double outputScale = MIN(pixelScale, MIN(maxWidth / bounds.size.width, 4096.0 / bounds.size.height));
-    SCStreamConfiguration *config = [SCStreamConfiguration new];
-    config.width = MAX(1, (NSInteger)round(bounds.size.width * outputScale));
-    config.height = MAX(1, (NSInteger)round(bounds.size.height * outputScale));
-    config.showsCursor = NO;
-    config.ignoreShadowsSingleWindow = YES;
-
-    dispatch_semaphore_t imageReady = dispatch_semaphore_create(0);
-    __block NSData *encoded;
-    __block NSError *captureError;
-    __block int width, height;
-    [SCScreenshotManager captureImageWithFilter:filter configuration:config
-        completionHandler:^(CGImageRef image, NSError *error) {
-            captureError = error;
-            if (image != NULL) {
-                NSMutableData *output = [NSMutableData data];
-                NSString *format = jpeg ? UTTypeJPEG.identifier : UTTypePNG.identifier;
-                CGImageDestinationRef destination = CGImageDestinationCreateWithData(
-                    (__bridge CFMutableDataRef)output, (__bridge CFStringRef)format, 1, NULL);
-                if (destination != NULL) {
-                    NSDictionary *properties = jpeg ? @{(__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @0.82} : @{};
-                    CGImageDestinationAddImage(destination, image, (__bridge CFDictionaryRef)properties);
-                    if (CGImageDestinationFinalize(destination)) {
-                        width = (int)CGImageGetWidth(image);
-                        height = (int)CGImageGetHeight(image);
-                        encoded = output;
-                    }
-                    CFRelease(destination);
-                }
-            }
-            dispatch_semaphore_signal(imageReady);
-        }];
-    if (dispatch_semaphore_wait(imageReady, dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC)) != 0) {
-        return captureFailure(@"ScreenCaptureKit timed out taking a screenshot");
+    size_t width = MAX(1, round(bounds.size.width * outputScale));
+    size_t height = MAX(1, round(bounds.size.height * outputScale));
+    NSMutableArray<NSValue *> *tiles = [NSMutableArray arrayWithCapacity:frames.count];
+    for (NSValue *frame in frames) {
+        [tiles addObject:[NSValue valueWithRect:desktopTile(frame.rectValue, bounds, outputScale, height)]];
     }
+    NSString *failure = nil;
+    id screenshot = captureTiles(filters, tiles, width, height, &failure);
+    if (screenshot == nil) return captureFailure(failure);
+    CGImageRef image = (__bridge CGImageRef)screenshot;
+    NSData *encoded = encodeScreenshot(image, jpeg);
     if (encoded.length == 0) {
-        return captureFailure(captureError.localizedDescription ?: @"ScreenCaptureKit could not encode a screenshot");
+        return captureFailure(@"ScreenCaptureKit could not encode a screenshot");
     }
     if (!ir_usage_active() || ir_screen_status() != IR_CAPTURE_OK) {
         return (struct ir_capture_result){.status = IR_CAPTURE_NO_SESSION};
@@ -208,13 +272,12 @@ static struct ir_capture_result captureImage(NSString *title, int maxWidth, BOOL
         return captureFailure(@"could not allocate screenshot data");
     }
     memcpy(data, encoded.bytes, encoded.length);
-    NSRect integral = CGRectIntegral(bounds);
     struct ir_target_window target = window == nil ? (struct ir_target_window){0} : targetWindow(window);
     return (struct ir_capture_result){
         .status = IR_CAPTURE_OK, .data = data, .size = encoded.length,
-        .x = (int)integral.origin.x, .y = (int)integral.origin.y,
-        .width = (int)integral.size.width, .height = (int)integral.size.height,
-        .image_width = width, .image_height = height, .scale = pixelScale,
+        .x = (int)bounds.origin.x, .y = (int)bounds.origin.y,
+        .width = (int)bounds.size.width, .height = (int)bounds.size.height,
+        .image_width = (int)CGImageGetWidth(image), .image_height = (int)CGImageGetHeight(image), .scale = pixelScale,
         .window_id = target.id, .window_pid = target.pid,
         .window_x = target.x, .window_y = target.y, .window_width = target.width, .window_height = target.height,
         .title = window == nil ? NULL : strdup(window.title.UTF8String),

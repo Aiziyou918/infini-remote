@@ -29,9 +29,10 @@ func init() {
 }
 
 type darwinBackend struct {
-	captureMu sync.Mutex
-	usage     cgo.Handle
-	inputHook cgo.Handle
+	captureMu        sync.Mutex
+	usage            cgo.Handle
+	inputHook        cgo.Handle
+	windowPlacements map[macWindowKey]C.struct_ir_window_placement // guarded by the worker action lock
 }
 
 func NewPlatformBackend() Backend {
@@ -91,7 +92,7 @@ func (b *darwinBackend) Observe(params protocol.GUIObserveParams) (*CapturedSnap
 	switch result.status {
 	case C.IR_CAPTURE_OK:
 	case C.IR_CAPTURE_NOT_FOUND:
-		return nil, protocol.NewError(protocol.ErrNotFound, false, protocol.SideEffectNone, fmt.Sprintf("visible window matching %q not found", params.WindowTitle), "Check the window title or observe the main display.", nil)
+		return nil, protocol.NewError(protocol.ErrNotFound, false, protocol.SideEffectNone, fmt.Sprintf("visible window matching %q not found", params.WindowTitle), "Check the window title or observe the desktop.", nil)
 	case C.IR_CAPTURE_FAILED:
 		return nil, protocol.NewError(protocol.ErrInternal, true, protocol.SideEffectNone, C.GoString(result.error), "Check that the desktop is unlocked and active.", nil)
 	default:

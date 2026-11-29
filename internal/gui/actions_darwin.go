@@ -187,16 +187,15 @@ func (b *darwinBackend) ValidateControl(snap *StoredSnapshot, params protocol.GU
 }
 
 func (b *darwinBackend) axAction(snap *StoredSnapshot, ctrl *StoredControl, params protocol.GUIActParams, apply bool) error {
+	if params.Action == "restore" || params.Action == "maximize" {
+		return b.macWindowAction(snap.Captured, params.Action == "maximize", apply)
+	}
 	var action C.enum_ir_ax_action
 	switch params.Action {
 	case "invoke", "click":
 		action = C.IR_AX_PRESS
 	case "type", "set_text":
 		action = C.IR_AX_SET_TEXT
-	case "maximize":
-		action = C.IR_AX_MAXIMIZE
-	case "restore":
-		action = C.IR_AX_RESTORE
 	default:
 		return macUnsupported("use an Accessibility action or provide coordinates")
 	}
@@ -216,6 +215,40 @@ func (b *darwinBackend) axAction(snap *StoredSnapshot, ctrl *StoredControl, para
 		perform = 1
 	}
 	return b.macActionError(C.ir_ax_apply(macTarget(snap.Captured), title, reference, action, content, perform))
+}
+
+type macWindowKey struct {
+	id    C.uint32_t
+	pid   C.int
+	title string
+}
+
+func (b *darwinBackend) macWindowAction(snap *CapturedSnapshot, maximize, apply bool) error {
+	target := macTarget(snap)
+	key := macWindowKey{id: target.id, pid: target.pid, title: snap.WindowTitle}
+	placement := b.windowPlacements[key]
+	title := C.CString(snap.WindowTitle)
+	defer C.free(unsafe.Pointer(title))
+	var expand, perform C.int
+	if maximize {
+		expand = 1
+	}
+	if apply {
+		perform = 1
+	}
+	err := b.macActionError(C.ir_ax_window_action(target, title, expand, perform, &placement))
+	if err != nil || !apply || placement.changed == 0 {
+		return err
+	}
+	if maximize {
+		if b.windowPlacements == nil || len(b.windowPlacements) >= 128 {
+			b.windowPlacements = make(map[macWindowKey]C.struct_ir_window_placement)
+		}
+		b.windowPlacements[key] = placement
+	} else {
+		delete(b.windowPlacements, key)
+	}
+	return nil
 }
 
 func (b *darwinBackend) ActControl(snap *StoredSnapshot, ctrl *StoredControl, params protocol.GUIActParams, checkLease func() error) (string, error) {
@@ -403,6 +436,8 @@ func (b *darwinBackend) ActCoordinate(snap *StoredSnapshot, x, y int, params pro
 	target := macTarget(snap.Captured)
 	title := C.CString(snap.Captured.WindowTitle)
 	defer C.free(unsafe.Pointer(title))
+	text := normalizeControlText(params.Text)
+	multiline := strings.ContainsRune(text, '\n')
 	if params.X != nil && params.Y != nil {
 		hitsWindow := func() bool {
 			return C.ir_window_at(target, title, C.int(x), C.int(y)) != 0 && C.ir_usage_button_at(C.int(x), C.int(y)) == 0
@@ -426,6 +461,9 @@ func (b *darwinBackend) ActCoordinate(snap *StoredSnapshot, x, y int, params pro
 		}
 		if !hitsWindow() {
 			return protocol.StaleGUIRefError("the window at the macOS input point changed", nil)
+		}
+		if params.Action == "type" && multiline && C.ir_ax_text_area_at(target, title, C.int(x), C.int(y)) == 0 {
+			return macUnsupported("multiline typing requires a writable macOS text area")
 		}
 	}
 	if err := macInputGuard(checkLease); err != nil {
@@ -459,11 +497,17 @@ func (b *darwinBackend) ActCoordinate(snap *StoredSnapshot, x, y int, params pro
 		}
 		return awaitMacFocus(target, title, checkLease)
 	}
+	clicked := false
 	if params.Action == "type" && params.X != nil {
 		C.ir_note_activation(target.pid)
-		if C.ir_emit_mouse(C.IR_MOUSE_CLICK, C.int(x), C.int(y), 0) == 0 {
+		posted := C.ir_emit_mouse(C.IR_MOUSE_CLICK, C.int(x), C.int(y), 0)
+		if posted < 0 {
+			return protocol.OutcomeUnknownError("only part of the macOS mouse click was posted", nil)
+		}
+		if posted == 0 {
 			return macBusy()
 		}
+		clicked = true
 		if err := awaitMacFocus(target, title, checkLease); err != nil {
 			return protocol.OutcomeUnknownError("the Mac click was posted but keyboard focus could not be confirmed", nil)
 		}
@@ -485,18 +529,67 @@ func (b *darwinBackend) ActCoordinate(snap *StoredSnapshot, x, y int, params pro
 		return nil
 	}
 
-	text := normalizeControlText(params.Text)
+	progress.verification = protocol.GUITextUnavailable
+	if !multiline {
+		return macTypeSegment(target, title, text, nil, false, progress, checkLease)
+	}
+	return macTypeMultiline(target, title, text, clicked, progress, checkLease)
+}
+
+func macTextExpectation(target C.struct_ir_target_window, title *C.char, text string, multiline bool, previous unsafe.Pointer) unsafe.Pointer {
 	typed := C.CString(text)
 	defer C.free(unsafe.Pointer(typed))
-	expected := C.ir_ax_expected_text(target, title, typed)
-	defer C.free(unsafe.Pointer(expected))
-	progress.verification = protocol.GUITextUnavailable
-	for _, r := range text {
-		if err := macInputGuard(checkLease); err != nil {
-			return macPartialText(err, progress.injected)
+	var requireTextArea C.int
+	if multiline {
+		requireTextArea = 1
+	}
+	return C.ir_ax_expected_text(target, title, typed, requireTextArea, previous)
+}
+
+func macTypeMultiline(target C.struct_ir_target_window, title *C.char, text string, clicked bool, progress *textInputProgress, checkLease func() error) error {
+	field := macTextExpectation(target, title, "\n", true, nil)
+	if field == nil {
+		if clicked {
+			return protocol.OutcomeUnknownError("the Mac click was posted but a writable multiline text area could not be verified", nil)
 		}
-		if C.ir_keyboard_target(target, title) == 0 {
-			return macPartialText(protocol.StaleGUIRefError("the macOS keyboard target changed while typing", nil), progress.injected)
+		return macUnsupported("multiline typing requires a writable macOS text area with readable text and selection")
+	}
+	defer C.ir_ax_free_text(field)
+	for {
+		line, rest, newline := strings.Cut(text, "\n")
+		if line != "" {
+			if err := macTypeSegment(target, title, line, field, true, progress, checkLease); err != nil {
+				return err
+			}
+		}
+		if !newline {
+			return nil
+		}
+		if err := macTypeSegment(target, title, "\n", field, true, progress, checkLease); err != nil {
+			return err
+		}
+		text = rest
+	}
+}
+
+func macTypeSegment(target C.struct_ir_target_window, title *C.char, text string, field unsafe.Pointer, multiline bool, progress *textInputProgress, checkLease func() error) error {
+	expected := macTextExpectation(target, title, text, multiline, field)
+	defer C.ir_ax_free_text(expected)
+	if expected == nil && multiline {
+		return macPartialText(macUnsupported("the macOS text area changed before typing"), progress)
+	}
+	for _, r := range text {
+		valid := C.int(0)
+		if field != nil {
+			valid = C.ir_ax_text_target(target, title, field)
+		} else {
+			valid = C.ir_keyboard_target(target, title)
+		}
+		if valid == 0 {
+			return macPartialText(protocol.StaleGUIRefError("the macOS keyboard target changed while typing", nil), progress)
+		}
+		if err := macInputGuard(checkLease); err != nil {
+			return macPartialText(err, progress)
 		}
 		key := C.uint16_t(0)
 		var characters []uint16
@@ -510,7 +603,10 @@ func (b *darwinBackend) ActCoordinate(snap *StoredSnapshot, x, y int, params pro
 			chars = (*C.uint16_t)(unsafe.Pointer(&characters[0]))
 		}
 		if C.ir_emit_key(key, 0, chars, C.size_t(len(characters))) == 0 {
-			return macPartialText(macBusy(), progress.injected)
+			if err := macInputGuard(checkLease); err != nil {
+				return macPartialText(err, progress)
+			}
+			return macPartialText(macBusy(), progress)
 		}
 		progress.injected++
 	}
@@ -519,27 +615,42 @@ func (b *darwinBackend) ActCoordinate(snap *StoredSnapshot, x, y int, params pro
 		deadline := time.Now().Add(250 * time.Millisecond)
 		for time.Now().Before(deadline) {
 			if err := macInputGuard(checkLease); err != nil {
-				return macPartialText(err, progress.injected)
+				return macPartialText(err, progress)
 			}
 			if C.ir_ax_verify_text(target, title, expected) != 0 {
 				progress.verification = protocol.GUITextSettled
 				count := progress.injected
 				progress.confirmed = &count
-				break
+				return nil
 			}
 			time.Sleep(20 * time.Millisecond)
 		}
 	}
+	if multiline {
+		reason := "the latest text could not be verified in the macOS text area"
+		if text == "\n" {
+			reason = "the newline could not be verified in the macOS text area"
+		}
+		return macPartialText(protocol.OutcomeUnknownError(reason, nil), progress)
+	}
 	return nil
 }
 
-func macPartialText(err error, injected int) error {
-	if injected == 0 {
+func macPartialText(err error, progress *textInputProgress) error {
+	if progress.injected == 0 {
 		return err
 	}
-	details := map[string]any{"text_runes_injected": injected}
-	if rpc, ok := err.(*protocol.RPCError); ok && rpc.Details["human_yielded"] == true {
-		details["human_yielded"] = true
+	details := map[string]any{"text_runes_injected": progress.injected}
+	if progress.confirmed != nil {
+		details["text_runes_confirmed"] = *progress.confirmed
+	}
+	if rpc, ok := err.(*protocol.RPCError); ok {
+		if rpc.Details["human_yielded"] == true {
+			details["human_yielded"] = true
+		}
+		if rpc.Code == protocol.ErrOutcomeUnknown {
+			return protocol.OutcomeUnknownError(rpc.Message, details)
+		}
 	}
 	return protocol.OutcomeUnknownError("part of the macOS text was posted. Re-observe the field before continuing", details)
 }

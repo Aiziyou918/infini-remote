@@ -41,6 +41,11 @@ static BOOL axFrame(AXUIElementRef element, CGRect *frame) {
            axGeometryValue(size, kAXValueCGSizeType, &frame->size);
 }
 
+static BOOL axSettable(AXUIElementRef element, CFStringRef attribute) {
+    Boolean settable = false;
+    return AXUIElementIsAttributeSettable(element, attribute, &settable) == kAXErrorSuccess && settable;
+}
+
 static CGRect targetFrame(struct ir_target_window target) {
     return CGRectMake(target.x, target.y, target.width, target.height);
 }
@@ -118,10 +123,10 @@ static BOOL axWindowMatches(AXUIElementRef element, struct ir_target_window targ
            axFrame(element, &frame) && framesMatch(frame, targetFrame(target));
 }
 
-int ir_window_at(struct ir_target_window target, const char *title, int x, int y) {
+static id windowElementAt(struct ir_target_window target, const char *title, int x, int y) {
     @autoreleasepool {
         if (!firstNormalWindowMatches(target, x, y)) {
-            return 0;
+            return nil;
         }
         // WindowServer lists bounding rectangles for click-through system overlays.
         // Require the Accessibility hit to resolve to the same window as well.
@@ -132,8 +137,9 @@ int ir_window_at(struct ir_target_window target, const char *title, int x, int y
         CFRelease(system);
         if (result != kAXErrorSuccess || found == NULL) {
             if (found != NULL) CFRelease(found);
-            return 0;
+            return nil;
         }
+        id item = CFBridgingRelease(found);
         pid_t pid = 0;
         AXUIElementGetPid(found, &pid);
         BOOL matches = NO;
@@ -146,8 +152,13 @@ int ir_window_at(struct ir_target_window target, const char *title, int x, int y
                 matches = axWindowMatches(found, target, name);
             }
         }
-        CFRelease(found);
-        return matches;
+        return matches ? item : nil;
+    }
+}
+
+int ir_window_at(struct ir_target_window target, const char *title, int x, int y) {
+    @autoreleasepool {
+        return windowElementAt(target, title, x, y) != nil;
     }
 }
 
@@ -326,36 +337,120 @@ static id resolveControl(id window, const char *reference) {
     return [controlIdentity((__bridge AXUIElementRef)element) isEqual:identity[@"identity"]] ? element : nil;
 }
 
-enum ir_action_status ir_ax_apply(struct ir_target_window target, const char *title, const char *reference,
-                                  enum ir_ax_action action, const char *text, int apply) {
+static CGRect windowWorkArea(CGRect window) {
+    __block CGRect result = CGRectNull;
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        double best = 0;
+        for (NSScreen *screen in NSScreen.screens) {
+            NSNumber *idNumber = screen.deviceDescription[@"NSScreenNumber"];
+            if (idNumber == nil) continue;
+            CGRect display = CGDisplayBounds(idNumber.unsignedIntValue);
+            CGRect overlap = CGRectIntersection(window, display);
+            double area = CGRectIsEmpty(overlap) ? 0 : overlap.size.width * overlap.size.height;
+            if (area <= best) continue;
+            best = area;
+            CGRect full = screen.frame;
+            CGRect visible = screen.visibleFrame;
+            result = CGRectMake(display.origin.x + CGRectGetMinX(visible) - CGRectGetMinX(full),
+                                display.origin.y + CGRectGetMaxY(full) - CGRectGetMaxY(visible),
+                                visible.size.width, visible.size.height);
+        }
+    });
+    return result;
+}
+
+static struct ir_window_bounds placementBounds(CGRect frame) {
+    return (struct ir_window_bounds){frame.origin.x, frame.origin.y, frame.size.width, frame.size.height};
+}
+
+static CGRect placementFrame(struct ir_window_bounds bounds) {
+    return CGRectMake(bounds.x, bounds.y, bounds.width, bounds.height);
+}
+
+static BOOL setWindowGeometry(AXUIElementRef window, CFStringRef attr, AXValueType type, const void *value) {
+    AXValueRef wrapped = AXValueCreate(type, value);
+    if (wrapped == NULL) return NO;
+    BOOL success = AXUIElementSetAttributeValue(window, attr, wrapped) == kAXErrorSuccess;
+    CFRelease(wrapped);
+    return success;
+}
+
+enum ir_action_status ir_ax_window_action(struct ir_target_window target, const char *title, int maximize, int apply,
+                                         struct ir_window_placement *placement) {
     @autoreleasepool {
+        placement->changed = 0;
         if (!AXIsProcessTrusted()) {
             return IR_ACTION_PERMISSION;
         }
-        BOOL restore = action == IR_AX_RESTORE;
-        id window = axWindow(target, [NSString stringWithUTF8String:title], restore);
-        if (window == nil) {
+        id item = axWindow(target, [NSString stringWithUTF8String:title], !maximize);
+        if (item == nil) {
             return IR_ACTION_STALE;
         }
-        if (restore) {
-            AXUIElementRef element = (__bridge AXUIElementRef)window;
-            if (![axRead(element, kAXMinimizedAttribute) boolValue]) {
+        AXUIElementRef window = (__bridge AXUIElementRef)item;
+        if ([axRead(window, CFSTR("AXFullScreen")) boolValue]) return IR_ACTION_UNSUPPORTED;
+        if (!maximize && [axRead(window, kAXMinimizedAttribute) boolValue]) {
+            if (!axSettable(window, kAXMinimizedAttribute)) {
                 return IR_ACTION_UNSUPPORTED;
             }
-            if (!apply) {
+            if (!apply) return IR_ACTION_OK;
+            if (ir_get_monitor_state() != IR_MONITOR_ACTIVE) return IR_ACTION_BUSY;
+            ir_note_activation(target.pid);
+            if (AXUIElementSetAttributeValue(window, kAXMinimizedAttribute, kCFBooleanFalse) != kAXErrorSuccess) {
+                return IR_ACTION_UNVERIFIED;
+            }
+            for (int i = 0; i < 10 && ir_get_monitor_state() == IR_MONITOR_ACTIVE; i++) {
+                if ([axRead(window, kAXMinimizedAttribute) isEqual:@NO]) return IR_ACTION_OK;
+                usleep(20000);
+            }
+            return IR_ACTION_UNVERIFIED;
+        }
+        CGRect current;
+        if (!axFrame(window, &current) || CGRectIsEmpty(current)) return IR_ACTION_STALE;
+        CGRect desired;
+        if (maximize) {
+            desired = windowWorkArea(current);
+        } else {
+            desired = placementFrame(placement->original);
+            if (CGRectIsEmpty(desired) || !framesMatch(current, placementFrame(placement->maximized)) ||
+                CGRectIsEmpty(windowWorkArea(desired))) {
+                return IR_ACTION_UNSUPPORTED;
+            }
+        }
+        if (CGRectIsEmpty(desired)) return IR_ACTION_UNSUPPORTED;
+        if (framesMatch(current, desired)) return IR_ACTION_OK;
+        if (!axSettable(window, kAXPositionAttribute) || !axSettable(window, kAXSizeAttribute)) {
+            return IR_ACTION_UNSUPPORTED;
+        }
+        if (!apply) return IR_ACTION_OK;
+        if (ir_get_monitor_state() != IR_MONITOR_ACTIVE) return IR_ACTION_BUSY;
+        if (!setWindowGeometry(window, kAXPositionAttribute, kAXValueCGPointType, &desired.origin) ||
+            ir_get_monitor_state() != IR_MONITOR_ACTIVE ||
+            !setWindowGeometry(window, kAXSizeAttribute, kAXValueCGSizeType, &desired.size)) {
+            return IR_ACTION_UNVERIFIED;
+        }
+        for (int i = 0; i < 10 && ir_get_monitor_state() == IR_MONITOR_ACTIVE; i++) {
+            CGRect after;
+            if (axFrame(window, &after) && framesMatch(after, desired)) {
+                placement->original = placementBounds(current);
+                placement->maximized = placementBounds(after);
+                placement->changed = 1;
                 return IR_ACTION_OK;
             }
-            if (ir_get_monitor_state() != IR_MONITOR_ACTIVE) {
-                return IR_ACTION_BUSY;
-            }
-            ir_note_activation(target.pid);
-            return AXUIElementSetAttributeValue(element, kAXMinimizedAttribute, kCFBooleanFalse) == kAXErrorSuccess ?
-                IR_ACTION_OK : IR_ACTION_UNVERIFIED;
+            usleep(20000);
         }
-        id item = action == IR_AX_MAXIMIZE ? axRead((__bridge AXUIElementRef)window, kAXZoomButtonAttribute) :
-                                           resolveControl(window, reference);
+        return IR_ACTION_UNVERIFIED;
+    }
+}
+
+enum ir_action_status ir_ax_apply(struct ir_target_window target, const char *title, const char *reference,
+                                  enum ir_ax_action action, const char *text, int apply) {
+    @autoreleasepool {
+        if (!AXIsProcessTrusted()) return IR_ACTION_PERMISSION;
+        id window = axWindow(target, [NSString stringWithUTF8String:title], NO);
+        if (window == nil) return IR_ACTION_STALE;
+        id item = resolveControl(window, reference);
         if (item == nil) {
-            return action == IR_AX_MAXIMIZE ? IR_ACTION_UNSUPPORTED : IR_ACTION_STALE;
+            return IR_ACTION_STALE;
         }
         AXUIElementRef element = (__bridge AXUIElementRef)item;
         id enabled = axRead(element, kAXEnabledAttribute);
@@ -364,9 +459,8 @@ enum ir_action_status ir_ax_apply(struct ir_target_window target, const char *ti
         }
         if (action == IR_AX_SET_TEXT) {
             NSDictionary *identity = controlIdentity(element);
-            Boolean settable = false;
             if (!editableRole(identity[@"role"]) || secureControl(identity) ||
-                AXUIElementIsAttributeSettable(element, kAXValueAttribute, &settable) != kAXErrorSuccess || !settable) {
+                !axSettable(element, kAXValueAttribute)) {
                 return IR_ACTION_UNSUPPORTED;
             }
         } else {
@@ -409,10 +503,27 @@ static id focusedEditable(struct ir_target_window target, const char *title) {
     return identity != nil && editableRole(identity[@"role"]) && !secureControl(identity) ? element : nil;
 }
 
-char *ir_ax_expected_text(struct ir_target_window target, const char *title, const char *text) {
+static BOOL editableTextArea(id item) {
+    if (item == nil) return NO;
+    AXUIElementRef element = (__bridge AXUIElementRef)item;
+    return [axRead(element, kAXRoleAttribute) isEqual:(__bridge NSString *)kAXTextAreaRole] &&
+           ![axRead(element, kAXSubroleAttribute) isEqual:(__bridge NSString *)kAXSecureTextFieldSubrole] &&
+           axSettable(element, kAXValueAttribute);
+}
+
+int ir_ax_text_area_at(struct ir_target_window target, const char *title, int x, int y) {
+    @autoreleasepool {
+        return editableTextArea(windowElementAt(target, title, x, y));
+    }
+}
+
+void *ir_ax_expected_text(struct ir_target_window target, const char *title, const char *text,
+                          int multiline, void *previous) {
     @autoreleasepool {
         id item = focusedEditable(target, title);
-        if (item == nil) {
+        NSDictionary *prior = (__bridge NSDictionary *)previous;
+        if (item == nil || (multiline && !editableTextArea(item)) ||
+            (prior != nil && !CFEqual((__bridge CFTypeRef)item, (__bridge CFTypeRef)prior[@"element"]))) {
             return NULL;
         }
         AXUIElementRef element = (__bridge AXUIElementRef)item;
@@ -430,26 +541,35 @@ char *ir_ax_expected_text(struct ir_target_window target, const char *title, con
             return NULL;
         }
         NSString *expected = [value stringByReplacingCharactersInRange:NSMakeRange(range.location, range.length) withString:typed];
-        NSDictionary *identity = controlIdentity(element);
-        if (identity == nil) {
-            return NULL;
-        }
-        NSData *data = [NSJSONSerialization dataWithJSONObject:@{@"identity":identity, @"value":expected} options:0 error:NULL];
-        NSString *encoded = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-        return encoded == nil ? NULL : strdup(encoded.UTF8String);
+        return (void *)CFBridgingRetain(@{@"element":item, @"value":expected, @"multiline":@(multiline),
+                                        @"caret":@(range.location + typed.length)});
     }
 }
 
-int ir_ax_verify_text(struct ir_target_window target, const char *title, const char *expected) {
+int ir_ax_text_target(struct ir_target_window target, const char *title, void *expected) {
     @autoreleasepool {
+        NSDictionary *prediction = (__bridge NSDictionary *)expected;
         id item = focusedEditable(target, title);
-        if (item == nil) {
+        return item != nil && CFEqual((__bridge CFTypeRef)item, (__bridge CFTypeRef)prediction[@"element"]);
+    }
+}
+
+int ir_ax_verify_text(struct ir_target_window target, const char *title, void *expected) {
+    @autoreleasepool {
+        NSDictionary *prediction = (__bridge NSDictionary *)expected;
+        id item = focusedEditable(target, title);
+        if (item == nil || !CFEqual((__bridge CFTypeRef)item, (__bridge CFTypeRef)prediction[@"element"])) {
             return 0;
         }
         AXUIElementRef element = (__bridge AXUIElementRef)item;
-        NSData *json = [[NSString stringWithUTF8String:expected] dataUsingEncoding:NSUTF8StringEncoding];
-        NSDictionary *parsed = [NSJSONSerialization JSONObjectWithData:json options:0 error:NULL];
-        return [controlIdentity(element) isEqual:parsed[@"identity"]] &&
-               [axRead(element, kAXValueAttribute) isEqual:parsed[@"value"]];
+        if (![axRead(element, kAXValueAttribute) isEqual:prediction[@"value"]]) return 0;
+        if (![prediction[@"multiline"] boolValue]) return 1;
+        CFRange selection;
+        return axGeometryValue(axRead(element, kAXSelectedTextRangeAttribute), kAXValueCFRangeType, &selection) &&
+               selection.length == 0 && selection.location == [prediction[@"caret"] longLongValue];
     }
+}
+
+void ir_ax_free_text(void *expected) {
+    if (expected != NULL) CFRelease(expected);
 }
