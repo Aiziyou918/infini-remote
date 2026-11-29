@@ -187,7 +187,7 @@ static NSData *encodeScreenshot(CGImageRef image, BOOL jpeg) {
 }
 
 API_AVAILABLE(macos(14.0))
-static struct ir_capture_result captureImage(NSString *title, int maxWidth, BOOL jpeg) {
+static SCShareableContent *listShareableContent(dispatch_time_t deadline, NSString **failure) {
     dispatch_semaphore_t contentReady = dispatch_semaphore_create(0);
     __block SCShareableContent *content;
     __block NSError *contentError;
@@ -197,13 +197,23 @@ static struct ir_capture_result captureImage(NSString *title, int maxWidth, BOOL
             contentError = error;
             dispatch_semaphore_signal(contentReady);
         }];
-    if (dispatch_semaphore_wait(contentReady, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) != 0) {
-        return captureFailure(@"ScreenCaptureKit timed out listing desktop content");
+    if (dispatch_semaphore_wait(contentReady, deadline) != 0) {
+        *failure = @"ScreenCaptureKit timed out listing desktop content";
+        return nil;
     }
     if (content == nil) {
-        return captureFailure(contentError.localizedDescription ?: @"ScreenCaptureKit could not list desktop content");
+        *failure = contentError.localizedDescription ?: @"ScreenCaptureKit could not list desktop content";
     }
+    return content;
+}
 
+API_AVAILABLE(macos(14.0))
+static struct ir_capture_result captureImage(NSString *title, int maxWidth, BOOL jpeg) {
+    NSString *failure = nil;
+    SCShareableContent *content = listShareableContent(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), &failure);
+    if (content == nil) return captureFailure(failure);
+
+    NSMutableSet<NSNumber *> *excludedIDs = nil;
     NSMutableArray<SCContentFilter *> *filters = [NSMutableArray array];
     NSMutableArray<NSValue *> *frames = [NSMutableArray array];
     SCWindow *window = nil;
@@ -229,12 +239,30 @@ static struct ir_capture_result captureImage(NSString *title, int maxWidth, BOOL
         bounds = CGRectIntegral(window.frame);
         [frames addObject:[NSValue valueWithRect:bounds]];
     } else {
-        NSSet *noticeIDs = ir_usage_window_ids();
+        excludedIDs = [NSMutableSet set];
         NSMutableArray<SCWindow *> *excluded = [NSMutableArray array];
-        for (SCWindow *candidate in content.windows) {
-            if (candidate.owningApplication.processID == getpid() || [noticeIDs containsObject:@(candidate.windowID)]) {
-                [excluded addObject:candidate];
+        NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 0.25;
+        for (;;) {
+            NSSet *noticeIDs = ir_usage_window_ids();
+            [excluded removeAllObjects];
+            [excludedIDs removeAllObjects];
+            for (SCWindow *candidate in content.windows) {
+                NSNumber *number = @(candidate.windowID);
+                if (candidate.owningApplication.processID == getpid() || [noticeIDs containsObject:number]) {
+                    [excluded addObject:candidate];
+                    [excludedIDs addObject:number];
+                }
             }
+            if ([noticeIDs isSubsetOfSet:excludedIDs] && (noticeIDs.count > 0 || !ir_usage_visible())) break;
+            if (!ir_usage_active()) return (struct ir_capture_result){.status = IR_CAPTURE_NO_SESSION};
+
+            // Newly ordered panels can be drawn before ScreenCaptureKit lists them.
+            NSTimeInterval remaining = deadline - NSProcessInfo.processInfo.systemUptime;
+            if (remaining > 0) usleep((useconds_t)(MIN(remaining, 0.015) * 1000000));
+            remaining = deadline - NSProcessInfo.processInfo.systemUptime;
+            if (remaining <= 0) return captureFailure(@"the macOS desktop notice could not be excluded from the screenshot. Retry the observation");
+            content = listShareableContent(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(remaining * NSEC_PER_SEC)), &failure);
+            if (content == nil) return captureFailure(failure);
         }
         for (SCDisplay *display in content.displays) {
             CGRect frame = CGRectIntegral(display.frame);
@@ -263,9 +291,11 @@ static struct ir_capture_result captureImage(NSString *title, int maxWidth, BOOL
     for (NSValue *frame in frames) {
         [tiles addObject:[NSValue valueWithRect:desktopTile(frame.rectValue, bounds, outputScale, height)]];
     }
-    NSString *failure = nil;
     id screenshot = captureTiles(filters, tiles, width, height, &failure);
     if (screenshot == nil) return captureFailure(failure);
+    if (excludedIDs != nil && ![ir_usage_window_ids() isSubsetOfSet:excludedIDs]) {
+        return captureFailure(@"the macOS desktop notice changed during screenshot capture. Retry the observation");
+    }
     CGImageRef image = (__bridge CGImageRef)screenshot;
     NSData *encoded = encodeScreenshot(image, jpeg);
     if (encoded.length == 0) {
