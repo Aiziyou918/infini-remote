@@ -136,12 +136,16 @@ func taskbarButtonAtElement(element *uiaObject, bar uintptr) (taskbarButton, boo
 }
 
 func findTaskbarButton(target uintptr) (taskbarButton, bool) {
-	var button taskbarButton
-	found := false
+	return findTaskbarButtonWithFilter(target, nil)
+}
+
+func findTaskbarButtonWithFilter(target uintptr, preferred func(taskbarButton) bool) (taskbarButton, bool) {
+	var fallback taskbarButton
+	hasFallback := false
 	shell, _, _ := procGetShellWindow.Call()
 	shellPID, targetPID := windowsProcessID(shell), windowsProcessID(target)
 	if shellPID == 0 || targetPID == 0 || !taskbarEligibleWindow(target) {
-		return button, false
+		return fallback, false
 	}
 	allWindows := topLevelWindows()
 	title := getWindowText(target)
@@ -172,7 +176,7 @@ func findTaskbarButton(target uintptr) (taskbarButton, bool) {
 		}
 		return nil
 	}); err != nil || !uniqueApp {
-		return button, false
+		return fallback, false
 	}
 	for _, bar := range allWindows {
 		class := getClassName(bar)
@@ -183,6 +187,7 @@ func findTaskbarButton(target uintptr) (taskbarButton, bool) {
 		if !ok {
 			continue
 		}
+		var button taskbarButton
 		matches := 0
 		err := withUIAutomation(bar, func(walker, root *uiaObject) {
 			walkUIAutomation(walker, root, func(element *uiaObject) bool {
@@ -195,11 +200,15 @@ func findTaskbarButton(target uintptr) (taskbarButton, bool) {
 			})
 		})
 		if err == nil && matches == 1 {
-			found = true
-			break
+			if preferred == nil || preferred(button) {
+				return button, true
+			}
+			if !hasFallback {
+				fallback, hasFallback = button, true
+			}
 		}
 	}
-	return button, found
+	return fallback, hasFallback
 }
 
 func rectContains(outer, inner winRect) bool {
@@ -241,7 +250,11 @@ func (button taskbarButton) unchanged() bool {
 }
 
 func (b *windowsBackend) tryTaskbarActivate(target, foreground uintptr, lease *desktopLease, guard func() error) (bool, error) {
-	button, ok := findTaskbarButton(target)
+	button, ok := findTaskbarButtonWithFilter(target, func(candidate taskbarButton) bool {
+		x := int(candidate.bounds.Left+candidate.bounds.Right) / 2
+		y := int(candidate.bounds.Top+candidate.bounds.Bottom) / 2
+		return !b.pointOnUsageButton(x, y) && rootWindow(b.windowAt(x, y)) == candidate.bar
+	})
 	if err := guard(); err != nil {
 		return false, err
 	}

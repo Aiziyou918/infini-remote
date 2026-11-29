@@ -23,12 +23,16 @@ func (b *windowsBackend) ValidateControl(snap *StoredSnapshot, params protocol.G
 		return err
 	}
 	foreground, _, _ := procGetForegroundWindow.Call()
+	if rootWindow(foreground) == target {
+		return nil
+	}
 	return b.foregroundPermission(foreground)
 }
 
 func (b *windowsBackend) ActControl(snap *StoredSnapshot, ctrl *StoredControl, params protocol.GUIActParams, checkLease func() error) (string, error) {
 	windowAction := params.Action == "restore" || params.Action == "maximize"
-	protected := windowAction || params.Action == "invoke" || params.Action == "click"
+	textAction := params.Action == "set_text" || params.Action == "type"
+	protected := windowAction || textAction || params.Action == "invoke" || params.Action == "click"
 	if !protected {
 		return b.actControl(snap, ctrl, params, func() error { return nil })
 	}
@@ -51,20 +55,28 @@ func (b *windowsBackend) ActControl(snap *StoredSnapshot, ctrl *StoredControl, p
 		lease.previousWindow.Store(previousApplicationWindow(target))
 		lease.activated.Store(target)
 		lease.protectedControl.Store(true)
+		lease.existingRelated = visibleRelatedWindows(target)
+		lease.input.beginControlAction()
 		called = true
 		return nil
 	}
 	var mechanism string
 	var err error
 	if windowAction {
-		mechanism, err = b.changeWindowState(target, params.Action, beforeCall, guard)
+		mechanism, err = b.changeWindowState(target, params.Action, lease.input, beforeCall, guard)
 	} else {
 		mechanism, err = b.actControl(snap, ctrl, params, beforeCall)
 	}
 	if called {
-		// Control providers can queue work, such as opening a dialog, after returning.
-		// Keep monitoring briefly before the caller restores the desktop.
-		settleErr := waitForActivation(func() bool { return false }, guard, 200*time.Millisecond)
+		lease.input.enterControlSettle()
+		defer lease.input.endControlAction()
+		// Control providers can queue work, such as opening a dialog or moving focus,
+		// after returning. Keep monitoring briefly before the caller restores the desktop.
+		settleWait := 200 * time.Millisecond
+		if textAction {
+			settleWait = 50 * time.Millisecond
+		}
+		settleErr := waitForActivation(func() bool { return false }, guard, settleWait)
 		if err == nil && settleErr != nil && !errors.Is(settleErr, errForegroundTimeout) {
 			err = partialGUIError(settleErr, "the control was invoked before the desktop was interrupted", nil)
 		}
@@ -72,7 +84,7 @@ func (b *windowsBackend) ActControl(snap *StoredSnapshot, ctrl *StoredControl, p
 	return mechanism, err
 }
 
-func (b *windowsBackend) changeWindowState(target uintptr, action string, beforeCall, guard func() error) (string, error) {
+func (b *windowsBackend) changeWindowState(target uintptr, action string, monitor *desktopInputMonitor, beforeCall, guard func() error) (string, error) {
 	const showMaximized, showRestore = 3, 9
 	command := uintptr(showRestore)
 	wasMinimized := isWindowMinimized(target)
@@ -95,7 +107,9 @@ func (b *windowsBackend) changeWindowState(target uintptr, action string, before
 	if err := beforeCall(); err != nil {
 		return "", err
 	}
-	if accepted, _, _ := procShowWindowAsync.Call(target, command); accepted == 0 {
+	accepted, _, _ := procShowWindowAsync.Call(target, command)
+	monitor.enterControlSettle()
+	if accepted == 0 {
 		return "", protocol.OutcomeUnknownError("Windows did not accept the window-state request", nil)
 	}
 	if err := waitForActivation(matches, guard, 350*time.Millisecond); err != nil {

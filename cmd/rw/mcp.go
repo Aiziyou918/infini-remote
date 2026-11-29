@@ -102,7 +102,7 @@ func (m *MCPServer) getSession(ctx context.Context, host string) (*transport.Cli
 func cmdMCPServe(cfg globalConfig, args []string) error {
 	fs := flag.NewFlagSet("mcp-serve", flag.ContinueOnError)
 	directHostsJSON := fs.String("direct-hosts-json", os.Getenv("RW_DIRECT_HOSTS_JSON"), "optional JSON map of host->argv for local testing")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	directMap := make(map[string][]string)

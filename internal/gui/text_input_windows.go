@@ -5,7 +5,6 @@ package gui
 import (
 	"errors"
 	"slices"
-	"strings"
 	"time"
 	"unicode/utf16"
 	"unsafe"
@@ -16,11 +15,17 @@ import (
 
 const maxTextReadback = 65536
 const (
-	textInputDrain      = 150 * time.Millisecond
-	textReadbackTimeout = 2500 * time.Millisecond
-	textReadbackQuiet   = 300 * time.Millisecond
-	textResumeHint      = "Re-observe the current control value before resuming. Readback counts describe an observation, and pending input may still reach the control."
+	textInputDrain          = 200 * time.Millisecond
+	textBackpressureDrain   = 350 * time.Millisecond
+	textRestoreHeadroom     = 300 * time.Millisecond
+	textMaxInFlightRunes    = 24
+	textReadbackTimeout     = 2500 * time.Millisecond
+	textReadbackQuiet       = 300 * time.Millisecond
+	textResumeHint          = "Re-observe the current control value before resuming. Readback counts describe an observation, and pending input may still reach the control."
+	textLongInputResumeHint = "Re-observe the current control value before resuming, or prefer the set_text control action for long text."
 )
+
+var errTextLeaseLimit = errors.New("the input lease reached its text time limit")
 
 func typeDesktopText(target uintptr, text string, expires time.Time, progress *textInputProgress, guard func() error) error {
 	want := []rune(text)
@@ -33,41 +38,160 @@ func typeDesktopText(target uintptr, text string, expires time.Time, progress *t
 		}
 		return nil
 	}
-	progress.verification = protocol.GUITextUnavailable
-	var sendErr error
+	var err error
 	withFocusedTextReader(target, func(read func() (string, bool)) {
-		var before string
-		known := false
-		if read != nil && !strings.ContainsRune(text, '\r') {
-			before, known = read()
-		}
-		drain := min(textInputDrain, max(0, time.Until(expires)/3))
-		deadline := expires.Add(-drain)
-		sendErr = sendUnicodeText(utf16.Encode(want), progress, func() error {
-			if err := guard(); err != nil {
-				return err
-			}
-			if !time.Now().Before(deadline) {
-				return protocol.StaleGUIRefError("the input lease reached its text time limit", nil)
-			}
-			return nil
-		})
-		if progress.release != nil {
-			// Let already queued events reach the edit once. The monitor can still
-			// yield immediately during this pause. Readback itself uses no lease.
-			if sendErr == nil && progress.injected > 0 {
-				time.Sleep(min(drain, max(0, time.Until(expires))))
-			}
-			progress.release()
-		}
-		if known && progress.injected > 0 {
-			progress.confirmed, progress.verification = confirmTypedText(read, before, want[:progress.injected], textReadbackTimeout, textReadbackQuiet)
-		}
+		err = typeDesktopTextWithSender(want, expires, progress, guard, read, sendUnicodeBatch)
 	})
+	return err
+}
+
+func typeDesktopTextWithSender(
+	want []rune,
+	expires time.Time,
+	progress *textInputProgress,
+	guard func() error,
+	read func() (string, bool),
+	sendBatch func(units []uint16) (int, error),
+) error {
+	progress.verification = protocol.GUITextUnavailable
+	var before string
+	known := false
+	if read != nil && !slices.Contains(want, '\r') {
+		before, known = read()
+	}
+	baseline := []rune(normalizeControlText(before))
+	totalBudget := max(0, time.Until(expires))
+	restoreHeadroom := min(textRestoreHeadroom, totalBudget/5)
+	drainBudget := min(textInputDrain, totalBudget/3)
+	if known {
+		drainBudget = min(textBackpressureDrain, max(0, (totalBudget-restoreHeadroom)/3))
+	}
+	drainDeadline := expires.Add(-restoreHeadroom)
+	injectDeadline := drainDeadline.Add(-drainBudget)
+
+	perUnitDelay := 3 * time.Millisecond
+	if known {
+		perUnitDelay = 2 * time.Millisecond
+	}
+	readConfirmed := func(injected int) (int, bool) {
+		after, ok := read()
+		if !ok {
+			return 0, false
+		}
+		afterRunes := []rune(normalizeControlText(after))
+		if slices.Equal(baseline, afterRunes) {
+			return 0, true
+		}
+		return confirmedTextPrefix(baseline, afterRunes, want[:injected])
+	}
+
+	units := utf16.Encode(want)
+	unitsDelivered := 0
+	lastConfirmed := 0
+	trackBackpressure := known
+	startedAt := time.Now()
+	var sendErr error
+
+	for unitsDelivered < len(units) {
+		if err := guard(); err != nil {
+			sendErr = err
+			break
+		}
+		if !time.Now().Before(injectDeadline) {
+			sendErr = errTextLeaseLimit
+			break
+		}
+		for trackBackpressure && progress.injected-lastConfirmed >= textMaxInFlightRunes {
+			count, trackable := readConfirmed(progress.injected)
+			if !trackable {
+				trackBackpressure = false
+				perUnitDelay = 3 * time.Millisecond
+				break
+			}
+			lastConfirmed = count
+			if progress.injected-lastConfirmed < textMaxInFlightRunes {
+				break
+			}
+			if !time.Now().Before(injectDeadline) {
+				sendErr = errTextLeaseLimit
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+			if err := guard(); err != nil {
+				sendErr = err
+				break
+			}
+		}
+		if sendErr != nil {
+			break
+		}
+		end := min(len(units), unitsDelivered+8)
+		if end < len(units) && units[end-1] >= 0xd800 && units[end-1] <= 0xdbff {
+			end++
+		}
+		delivered, err := sendBatch(units[unitsDelivered:end])
+		unitsDelivered += delivered
+		progress.injected = completedTextRunes(units[:unitsDelivered])
+		if err != nil {
+			sendErr = err
+			break
+		}
+		if unitsDelivered < len(units) {
+			targetTime := startedAt.Add(time.Duration(unitsDelivered) * perUnitDelay)
+			if wait := time.Until(targetTime); wait > 0 {
+				time.Sleep(wait)
+			}
+		}
+	}
+
+	leaseLimitHit := errors.Is(sendErr, errTextLeaseLimit)
+	if progress.injected > 0 && (sendErr == nil || leaseLimitHit) {
+		// Wait for already queued keystrokes to land in the target control before
+		// restoring foreground focus, preventing dropped characters or cross-window leaks.
+		if trackBackpressure {
+			for {
+				if count, trackable := readConfirmed(progress.injected); !trackable {
+					trackBackpressure = false
+					break
+				} else if count >= progress.injected {
+					break
+				}
+				if !time.Now().Before(drainDeadline) {
+					break
+				}
+				time.Sleep(15 * time.Millisecond)
+				if err := guard(); err != nil {
+					sendErr = err
+					leaseLimitHit = false
+					break
+				}
+			}
+		}
+		if !trackBackpressure && (sendErr == nil || leaseLimitHit) {
+			blindEnd := time.Now().Add(min(textInputDrain, max(0, time.Until(drainDeadline))))
+			for time.Now().Before(blindEnd) {
+				time.Sleep(15 * time.Millisecond)
+				if err := guard(); err != nil {
+					sendErr = err
+					leaseLimitHit = false
+					break
+				}
+			}
+		}
+	}
+	if progress.release != nil {
+		progress.release()
+	}
+	if known && progress.injected > 0 {
+		progress.confirmed, progress.verification = confirmTypedText(read, before, want[:progress.injected], textReadbackTimeout, textReadbackQuiet)
+	}
 	if sendErr == nil && progress.verification != protocol.GUITextPending {
 		return nil
 	}
 	if progress.injected == 0 {
+		if leaseLimitHit {
+			return protocol.StaleGUIRefError(errTextLeaseLimit.Error(), nil)
+		}
 		return sendErr
 	}
 	details := map[string]any{
@@ -79,10 +203,16 @@ func typeDesktopText(target uintptr, text string, expires time.Time, progress *t
 		details["text_runes_delivered"] = *progress.confirmed
 	}
 	if sendErr != nil {
-		err := partialGUIError(sendErr, "text input did not complete", details)
+		cause := sendErr
+		hint := textResumeHint
+		if leaseLimitHit {
+			cause = protocol.StaleGUIRefError(errTextLeaseLimit.Error(), nil)
+			hint = textLongInputResumeHint
+		}
+		err := partialGUIError(cause, "text input did not complete", details)
 		var rpcErr *protocol.RPCError
 		if errors.As(err, &rpcErr) {
-			rpcErr.RecoveryHint = textResumeHint
+			rpcErr.RecoveryHint = hint
 		}
 		return err
 	}

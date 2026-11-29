@@ -59,7 +59,7 @@ type Backend interface {
 	StopUsage()
 	OverlayVisible() bool
 	StartLeaseMonitor(onHumanYield func(reason string), expiresAt time.Time) error
-	StopLeaseMonitor() string // Physical input observed before teardown, if any.
+	StopLeaseMonitor() (string, bool) // Physical input observed before teardown (if any), and whether focus restoration failed.
 	Close()
 }
 
@@ -131,23 +131,23 @@ const maxDesktopLeaseMs = 3000
 
 // endLease serializes monitor teardown with any new acquisition. Each hook and timer
 // is bound to the generation that created it.
-func (w *Worker) endLease(generation uint64, humanReason string) {
+func (w *Worker) endLease(generation uint64, humanReason string) bool {
 	w.leaseMu.Lock()
 	defer w.leaseMu.Unlock()
-	w.stopLease(generation, humanReason)
+	return w.stopLease(generation, humanReason)
 }
 
-func (w *Worker) stopLease(generation uint64, humanReason string) {
+func (w *Worker) stopLease(generation uint64, humanReason string) bool {
 	w.mu.Lock()
 	if !w.leaseActive || (generation != 0 && w.leaseGeneration != generation) {
 		w.mu.Unlock()
-		return
+		return false
 	}
 	w.leaseActive = false
 	w.leaseExpiresAt = time.Time{}
 	w.leaseTimer.Stop()
 	w.mu.Unlock()
-	observed := w.backend.StopLeaseMonitor()
+	observed, focusRestoreFailed := w.backend.StopLeaseMonitor()
 	if humanReason == "" {
 		humanReason = observed
 	}
@@ -158,7 +158,9 @@ func (w *Worker) stopLease(generation uint64, humanReason string) {
 		w.sessionEpoch = uuid.NewString()
 		clear(w.snapshots)
 		w.mu.Unlock()
+		return false
 	}
+	return focusRestoreFailed
 }
 
 // Serve listens on the user-private GUI worker IPC endpoint until ctx is cancelled.
@@ -559,7 +561,8 @@ func (w *Worker) Act(params protocol.GUIActParams) (*protocol.GUIActResult, []by
 		}
 		var mechanism string
 		var err error
-		if windowAction || params.Action == "click" || params.Action == "invoke" {
+		var focusRestoreFailed bool
+		if windowAction || params.Action == "click" || params.Action == "invoke" || params.Action == "set_text" || params.Action == "type" {
 			validate := func() error { return w.backend.ValidateControl(snap, params) }
 			if err := validate(); err != nil {
 				return nil, nil, err
@@ -569,12 +572,12 @@ func (w *Worker) Act(params protocol.GUIActParams) (*protocol.GUIActResult, []by
 				return nil, nil, leaseErr
 			}
 			mechanism, err = w.backend.ActControl(snap, ctrl, params, checkLease)
-			w.endLease(generation, "")
+			focusRestoreFailed = w.endLease(generation, "")
 		} else {
 			mechanism, err = w.backend.ActControl(snap, ctrl, params, nil)
 		}
 		if err == nil {
-			return w.finishAct(params, mechanism, false, usageID, textInputProgress{})
+			return w.finishAct(params, mechanism, false, usageID, textInputProgress{}, focusRestoreFailed)
 		}
 		var rpcErr *protocol.RPCError
 		if windowAction || params.Action == "set_text" || !params.AllowRealInput || !errors.As(err, &rpcErr) ||
@@ -615,8 +618,13 @@ func (w *Worker) Act(params protocol.GUIActParams) (*protocol.GUIActResult, []by
 		return nil, nil, err
 	}
 	var progress textInputProgress
+	var focusRestoreFailed bool
 	if input.Action == "type" {
-		progress.release = func() { w.endLease(generation, "") }
+		progress.release = func() {
+			if w.endLease(generation, "") {
+				focusRestoreFailed = true
+			}
+		}
 	}
 	if err := w.backend.ActCoordinate(snap, screenX, screenY, input, &progress, checkLease); err != nil {
 		var rpcErr *protocol.RPCError
@@ -631,9 +639,11 @@ func (w *Worker) Act(params protocol.GUIActParams) (*protocol.GUIActResult, []by
 		mechanism = "window_api"
 	}
 	if acquired && duration <= 0 {
-		w.endLease(generation, "")
+		if w.endLease(generation, "") {
+			focusRestoreFailed = true
+		}
 	}
-	return w.finishAct(params, mechanism, true, usageID, progress)
+	return w.finishAct(params, mechanism, true, usageID, progress, focusRestoreFailed)
 }
 
 func (w *Worker) startActionLease(snap *StoredSnapshot, usageID string, duration int64, validate func() error) (uint64, bool, func() error, error) {
@@ -663,7 +673,7 @@ func (w *Worker) startActionLease(snap *StoredSnapshot, usageID string, duration
 	return generation, acquired, checkLease, nil
 }
 
-func (w *Worker) finishAct(params protocol.GUIActParams, mech string, usedReal bool, usageID string, progress textInputProgress) (*protocol.GUIActResult, []byte, error) {
+func (w *Worker) finishAct(params protocol.GUIActParams, mech string, usedReal bool, usageID string, progress textInputProgress, focusRestoreFailed bool) (*protocol.GUIActResult, []byte, error) {
 	w.mu.Lock()
 	yielded := w.humanYielded
 	w.mu.Unlock()
@@ -674,6 +684,10 @@ func (w *Worker) finishAct(params protocol.GUIActParams, mech string, usedReal b
 		UsedRealInput:            usedReal,
 		HumanYielded:             yielded,
 		SaveVerificationRequired: !usedReal && (params.Action == "set_text" || params.Action == "type"),
+	}
+	if focusRestoreFailed && !yielded {
+		res.FocusRestoreFailed = true
+		res.Warning = "Windows did not return keyboard focus to the previous foreground window after the action"
 	}
 	if usedReal && params.Action == "type" {
 		res.TextRunesInjected = &progress.injected

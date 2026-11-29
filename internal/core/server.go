@@ -136,6 +136,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	if err := s.RecoverOnStartup(ctx); err != nil {
 		return err
 	}
+	platform.CleanupOldBootstrappedBinaries(s.SelfBin)
 	ep, err := platform.ServeEndpoint(s.StateDir)
 	if err != nil {
 		return err

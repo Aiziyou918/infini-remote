@@ -13,19 +13,20 @@ import (
 )
 
 type mockGUIBackend struct {
-	windowMoved     bool
-	occluded        bool
-	controlText     string
-	lastClickX      int
-	lastClickY      int
-	onHumanYield    func(string)
-	leaseStopped    bool
-	leaseStarts     int
-	recentInput     bool
-	onUsageEnd      func()
-	usageVisible    atomic.Bool
-	windowMinimized bool
-	invocations     int
+	windowMoved        bool
+	occluded           bool
+	controlText        string
+	lastClickX         int
+	lastClickY         int
+	onHumanYield       func(string)
+	leaseStopped       bool
+	leaseStarts        int
+	recentInput        bool
+	focusRestoreFailed bool
+	onUsageEnd         func()
+	usageVisible       atomic.Bool
+	windowMinimized    bool
+	invocations        int
 }
 
 func (m *mockGUIBackend) Name() string              { return "mock_gui" }
@@ -102,9 +103,10 @@ func TestWindowAndInvokeActionsRequireQuietDesktop(t *testing.T) {
 		return result
 	}
 	snap := observe()
-	// A direct editable-value write uses no shared desktop lease.
-	if _, _, err := worker.Act(protocol.GUIActParams{SnapshotID: snap.SnapshotID, ControlRef: "c1", Action: "set_text", Text: "value"}); err != nil {
-		t.Fatal(err)
+	// Control writes (such as Win11 Notepad set_text) can move foreground focus and must wait for a quiet desktop.
+	if _, _, err := worker.Act(protocol.GUIActParams{SnapshotID: snap.SnapshotID, ControlRef: "c1", Action: "set_text", Text: "value"}); err == nil ||
+		backend.controlText != "" || backend.leaseStarts != 0 {
+		t.Fatalf("busy desktop allowed control set_text: text=%q starts=%d err=%v", backend.controlText, backend.leaseStarts, err)
 	}
 	if _, _, err := worker.Act(protocol.GUIActParams{SnapshotID: snap.SnapshotID, ControlRef: "c1", Action: "invoke", AllowRealInput: true}); err == nil ||
 		backend.invocations != 0 || backend.leaseStarts != 0 {
@@ -124,13 +126,20 @@ func TestWindowAndInvokeActionsRequireQuietDesktop(t *testing.T) {
 		t.Fatalf("minimized coordinate action did not explain the window state: %v", err)
 	}
 	backend.recentInput = false
+	backend.focusRestoreFailed = true
 	if result, _, err := worker.Act(protocol.GUIActParams{SnapshotID: snap.SnapshotID, Action: "restore"}); err != nil || result.UsedRealInput ||
-		result.Mechanism != "window_api" || backend.windowMinimized || worker.Status().Active || backend.leaseStarts != 1 {
-		t.Fatalf("quiet desktop restore did not use and release its protected lease: %+v, %v", result, err)
+		result.Mechanism != "window_api" || backend.windowMinimized || worker.Status().Active || backend.leaseStarts != 1 ||
+		!result.FocusRestoreFailed || result.Warning == "" {
+		t.Fatalf("quiet desktop restore did not report focus restoration failure: %+v, %v", result, err)
 	}
+	backend.focusRestoreFailed = false
 	snap = observe()
+	if result, _, err := worker.Act(protocol.GUIActParams{SnapshotID: snap.SnapshotID, ControlRef: "c1", Action: "set_text", Text: "value"}); err != nil ||
+		result.UsedRealInput || backend.controlText != "value" || worker.Status().Active || backend.leaseStarts != 2 || result.FocusRestoreFailed {
+		t.Fatalf("quiet set_text did not use and release its protected lease: %+v, %v", result, err)
+	}
 	if result, _, err := worker.Act(protocol.GUIActParams{SnapshotID: snap.SnapshotID, ControlRef: "c1", Action: "invoke"}); err != nil || result.UsedRealInput ||
-		worker.Status().Active || backend.leaseStarts != 2 || backend.invocations != 2 {
+		worker.Status().Active || backend.leaseStarts != 3 || backend.invocations != 2 {
 		t.Fatalf("quiet invocation did not use and release its protected lease: %+v, %v", result, err)
 	}
 }
@@ -175,9 +184,9 @@ func (m *mockGUIBackend) StartLeaseMonitor(onHumanYield func(reason string), exp
 	return nil
 }
 
-func (m *mockGUIBackend) StopLeaseMonitor() string {
+func (m *mockGUIBackend) StopLeaseMonitor() (string, bool) {
 	m.leaseStopped = true
-	return ""
+	return "", m.focusRestoreFailed
 }
 
 func TestDesktopUseCanEndAndExpireIndependentlyOfLease(t *testing.T) {
@@ -392,8 +401,8 @@ func TestGUILeasePreflightExpiryAndRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := worker.Act(protocol.GUIActParams{SnapshotID: current.SnapshotID, Action: "set_text", ControlRef: "c1", Text: "updated"}); err != nil || backend.controlText != "updated" {
-		t.Fatalf("fresh non-input control action after yield: %q, %v", backend.controlText, err)
+	if _, _, err := worker.Act(protocol.GUIActParams{SnapshotID: current.SnapshotID, Action: "set_text", ControlRef: "c1", Text: "updated"}); err == nil {
+		t.Fatal("control set_text ran while the human was still active")
 	}
 	click.SnapshotID = current.SnapshotID
 	click.LeaseDurationMs = 0
@@ -405,6 +414,9 @@ func TestGUILeasePreflightExpiryAndRecovery(t *testing.T) {
 		t.Fatal("an overlay appeared before the desktop became idle")
 	}
 	backend.recentInput = false
+	if _, _, err := worker.Act(protocol.GUIActParams{SnapshotID: current.SnapshotID, Action: "set_text", ControlRef: "c1", Text: "updated"}); err != nil || backend.controlText != "updated" {
+		t.Fatalf("fresh control action after desktop became quiet: %q, %v", backend.controlText, err)
+	}
 	if _, _, err := worker.Act(click); err != nil {
 		t.Fatalf("fresh click after the desktop became quiet: %v", err)
 	}

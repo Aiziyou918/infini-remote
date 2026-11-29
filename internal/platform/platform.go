@@ -7,6 +7,8 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 
 	"github.com/infini-remote/infini-remote/pkg/protocol"
@@ -166,4 +168,68 @@ func (pl *PathLocker) Lock(key string) func() {
 func SHA256Hex(b []byte) string {
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
+}
+
+// CleanupOldBootstrappedBinaries removes older hash-versioned rwd executables in
+// the bootstrapped bin directory (~/.infini-remote/bin or ~/.local/share/infini-remote/bin)
+// while keeping selfExe and skipping any files currently held open by running processes.
+func CleanupOldBootstrappedBinaries(selfExe string) int {
+	if selfExe == "" {
+		return 0
+	}
+	abs, err := filepath.Abs(selfExe)
+	if err != nil {
+		return 0
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		abs = resolved
+	}
+	dir := filepath.Dir(abs)
+	parent := filepath.Base(filepath.Dir(dir))
+	if !strings.EqualFold(filepath.Base(dir), "bin") || (parent != ".infini-remote" && parent != "infini-remote") {
+		return 0
+	}
+	selfBase := filepath.Base(abs)
+	windowsExt := strings.HasSuffix(strings.ToLower(selfBase), ".exe")
+	if !isBootstrappedRWDBinary(selfBase, windowsExt) {
+		return 0
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	removed := 0
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if strings.EqualFold(name, selfBase) || !isBootstrappedRWDBinary(name, windowsExt) {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, name)); err == nil {
+			removed++
+		}
+	}
+	return removed
+}
+
+func isBootstrappedRWDBinary(name string, windowsExt bool) bool {
+	if windowsExt {
+		if !strings.HasSuffix(strings.ToLower(name), ".exe") {
+			return false
+		}
+		name = name[:len(name)-4]
+	}
+	hash, ok := strings.CutPrefix(name, "rwd-")
+	if !ok || len(hash) != 12 {
+		return false
+	}
+	for i := 0; i < len(hash); i++ {
+		c := hash[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }

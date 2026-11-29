@@ -11,9 +11,11 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf16"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -35,6 +37,10 @@ func TestWindowsRealGUIBackendObserveAndLeaseMonitor(t *testing.T) {
 		Format:          "png",
 	})
 	if err != nil {
+		var rpcErr *protocol.RPCError
+		if errors.As(err, &rpcErr) && rpcErr.Code == protocol.ErrCapabilityUnavailable && rpcErr.Details["state"] == protocol.CapSessionUnavailable {
+			t.Skipf("interactive desktop capture unavailable: %v", err)
+		}
 		if avail, reason := b.Available(); !avail {
 			t.Skipf("interactive desktop became unavailable: %s", reason)
 		}
@@ -154,7 +160,7 @@ func TestWindowsRealGUIBackendObserveAndLeaseMonitor(t *testing.T) {
 		return p
 	}
 	time.Sleep(35 * time.Millisecond)
-	if reason := b.StopLeaseMonitor(); reason != "" {
+	if reason, _ := b.StopLeaseMonitor(); reason != "" {
 		t.Fatalf("the input monitor rejected the injected cursor move: %s", reason)
 	}
 	if got := cursor(); got.X < original.X-1 || got.X > original.X+1 || got.Y < original.Y-1 || got.Y > original.Y+1 {
@@ -207,14 +213,52 @@ func TestWindowsInputMonitoringFailsClosed(t *testing.T) {
 	if state.lastPhysical.Load() != 0xfffffff0 || !monitor.confirms(0x10, true) {
 		t.Fatal("injected input was counted as physical or left unexplained")
 	}
-	if monitor.confirms(0x11, true) || monitor.confirms(0x10, false) {
-		t.Fatal("new or unavailable system input was accepted without a hook event")
+	// Windows can advance GetLastInputInfo on the next 15.6ms timer tick after worker SendInput.
+	if !monitor.confirms(0x10+16, true) || !monitor.confirms(0x10+workerInputTickSkew, true) {
+		t.Fatal("bounded Windows timer-tick skew after worker input was falsely rejected")
+	}
+	if state.lastPhysical.Load() != 0xfffffff0 {
+		t.Fatal("worker tick skew was counted as physical user input")
+	}
+	if monitor.confirms(0x10+workerInputTickSkew+1, true) || monitor.confirms(0x10, false) {
+		t.Fatal("system input beyond worker tick skew or unavailable tick was accepted without a hook event")
 	}
 	reasons := make(chan string, 1)
-	monitor.lease.Store(&desktopLease{onYield: func(reason string) { reasons <- reason }})
-	monitor.observe(0x11, false, "physical")
-	if state.lastPhysical.Load() != 0x11 || !monitor.confirms(0x11, true) {
+	lease := &desktopLease{onYield: func(reason string) { reasons <- reason }, initialInput: 0xfffffff0}
+	monitor.lease.Store(lease)
+
+	// Protected control actions (such as UIA Invoke/SetValue) may advance GetLastInputInfo
+	// without generating low-level hook events, while sustained unexplained jumps fail closed.
+	monitor.controlMu.Lock()
+	monitor.controlInFlight = true
+	monitor.controlStartTick = 0x100
+	monitor.controlMu.Unlock()
+	if !monitor.confirms(0x108, true) || state.lastPhysical.Load() != 0xfffffff0 {
+		t.Fatal("in-flight protected control tick update was falsely rejected")
+	}
+	monitor.controlMu.Lock()
+	monitor.controlInFlight = false
+	monitor.controlSettling = true
+	monitor.controlAnchorTick = 0x110
+	monitor.hasControlAnchor = true
+	monitor.controlMu.Unlock()
+	if !monitor.confirms(0x110+16, true) {
+		t.Fatal("bounded clock skew after control call was falsely rejected")
+	}
+	if !monitor.confirms(0x200, true) || !monitor.confirms(0x300, true) {
+		t.Fatal("discrete async control settle tick updates were falsely rejected")
+	}
+	if monitor.confirms(0x400, true) {
+		t.Fatal("sustained unexplained ticks during control settle were not rejected")
+	}
+	monitor.endControlAction()
+
+	monitor.observe(0x500, false, "physical")
+	if state.lastPhysical.Load() != 0x500 || !monitor.confirms(0x500, true) {
 		t.Fatal("physical input was not recorded")
+	}
+	if monitor.confirms(0x501, true) {
+		t.Fatal("new system input after physical input was accepted without a hook event")
 	}
 	select {
 	case reason := <-reasons:
@@ -223,6 +267,122 @@ func TestWindowsInputMonitoringFailsClosed(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("physical input did not yield the lease")
+	}
+}
+
+func TestWindowsTextBackpressureAndDrainBeforeRelease(t *testing.T) {
+	// 1. Slow consumer: backpressure must cap in-flight runes and wait for all queued
+	// runes to land before releasing foreground focus.
+	var mu sync.Mutex
+	var queued []rune
+	var visible []rune
+	released := false
+	maxInFlight := 0
+	var visibleAtRelease int
+	stopConsumer := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(4 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopConsumer:
+				return
+			case <-ticker.C:
+				mu.Lock()
+				if !released && len(visible) < len(queued) {
+					visible = append(visible, queued[len(visible)])
+				}
+				mu.Unlock()
+			}
+		}
+	}()
+	defer close(stopConsumer)
+
+	want := []rune(strings.Repeat("0123456789", 8)) // 80 runes (~320ms to consume at 4ms/rune)
+	progress := textInputProgress{
+		release: func() {
+			mu.Lock()
+			released = true
+			visibleAtRelease = len(visible)
+			mu.Unlock()
+		},
+	}
+	read := func() (string, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		return string(visible), true
+	}
+	sendBatch := func(units []uint16) (int, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		queued = append(queued, utf16.Decode(units)...)
+		if inFlight := len(queued) - len(visible); inFlight > maxInFlight {
+			maxInFlight = inFlight
+		}
+		return len(units), nil
+	}
+	err := typeDesktopTextWithSender(want, time.Now().Add(2*time.Second), &progress, func() error { return nil }, read, sendBatch)
+	if err != nil || progress.injected != len(want) || progress.confirmed == nil || *progress.confirmed != len(want) ||
+		progress.verification != protocol.GUITextSettled {
+		t.Fatalf("slow consumer typing failed: injected=%d confirmed=%v verification=%s err=%v",
+			progress.injected, progress.confirmed, progress.verification, err)
+	}
+	if visibleAtRelease != len(want) {
+		t.Fatalf("foreground was released before queued keystrokes landed: visible_at_release=%d want=%d", visibleAtRelease, len(want))
+	}
+	if maxInFlight > textMaxInFlightRunes+8 {
+		t.Fatalf("backpressure allowed %d runes in flight (limit %d+8)", maxInFlight, textMaxInFlightRunes)
+	}
+
+	// 2. Lease time limit reached on very long text with slow consumer:
+	// drains remaining in-flight runes before release and hints set_text.
+	mu.Lock()
+	queued, visible, released, visibleAtRelease = nil, nil, false, 0
+	mu.Unlock()
+	longWant := []rune(strings.Repeat("abcdefghij", 100)) // 1000 runes
+	longProgress := textInputProgress{
+		release: func() {
+			mu.Lock()
+			released = true
+			visibleAtRelease = len(visible)
+			mu.Unlock()
+		},
+	}
+	err = typeDesktopTextWithSender(longWant, time.Now().Add(450*time.Millisecond), &longProgress, func() error { return nil }, read, sendBatch)
+	var rpcErr *protocol.RPCError
+	if !errors.As(err, &rpcErr) || rpcErr.SideEffectState != protocol.SideEffectApplied || rpcErr.Details["partial"] != true {
+		t.Fatalf("expected partial applied error on lease limit, got %v", err)
+	}
+	if !strings.Contains(rpcErr.RecoveryHint, "set_text") {
+		t.Fatalf("expected long-text recovery hint recommending set_text, got %q", rpcErr.RecoveryHint)
+	}
+	if longProgress.injected == 0 || longProgress.confirmed == nil || *longProgress.confirmed != longProgress.injected || visibleAtRelease != longProgress.injected {
+		t.Fatalf("partial slow-consumer text did not drain before release: injected=%d confirmed=%v visibleAtRelease=%d",
+			longProgress.injected, longProgress.confirmed, visibleAtRelease)
+	}
+}
+
+func TestWindowsActivationFailureClassification(t *testing.T) {
+	// Zero input sent and foreground unchanged -> E_CAPABILITY_UNAVAILABLE with SideEffectNone.
+	rpcErr := classifyActivationFailure(controlUnavailable("the verified taskbar button is no longer clickable"), false, false, true)
+	if rpcErr.Code != protocol.ErrCapabilityUnavailable || rpcErr.SideEffectState != protocol.SideEffectNone {
+		t.Fatalf("expected E_CAPABILITY_UNAVAILABLE (none), got %v", rpcErr)
+	}
+	// Human yield before any input -> E_STALE_GUI_REF with SideEffectNone.
+	yieldErr := protocol.StaleGUIRefError("physical input interrupted", map[string]any{"human_yielded": true})
+	rpcErr = classifyActivationFailure(yieldErr, false, false, true)
+	if rpcErr.Code != protocol.ErrStaleGUIRef || rpcErr.SideEffectState != protocol.SideEffectNone || rpcErr.Details["human_yielded"] != true {
+		t.Fatalf("expected E_STALE_GUI_REF (none, human_yielded), got %v", rpcErr)
+	}
+	// Taskbar click was actually sent -> E_OUTCOME_UNKNOWN with SideEffectUnknown.
+	rpcErr = classifyActivationFailure(errForegroundTimeout, false, true, true)
+	if rpcErr.Code != protocol.ErrOutcomeUnknown || rpcErr.SideEffectState != protocol.SideEffectUnknown || rpcErr.Details["taskbar_click_attempted"] != true {
+		t.Fatalf("expected E_OUTCOME_UNKNOWN (unknown) after taskbar click, got %v", rpcErr)
+	}
+	// Foreground changed unexpectedly even without taskbar click -> E_OUTCOME_UNKNOWN.
+	rpcErr = classifyActivationFailure(errForegroundTimeout, true, false, false)
+	if rpcErr.Code != protocol.ErrOutcomeUnknown || rpcErr.SideEffectState != protocol.SideEffectUnknown {
+		t.Fatalf("expected E_OUTCOME_UNKNOWN (unknown) when foreground changed, got %v", rpcErr)
 	}
 }
 
@@ -512,7 +672,7 @@ func TestWindowsLeaseRestoresForegroundAndStacking(t *testing.T) {
 		}
 	}
 	var releaseReason string
-	release := func() { releaseReason = backend.StopLeaseMonitor() }
+	release := func() { releaseReason, _ = backend.StopLeaseMonitor() }
 	verifyRestored := func() {
 		t.Helper()
 		if releaseReason != "" {
@@ -621,7 +781,7 @@ func TestWindowsLeaseRestoresForegroundAndStacking(t *testing.T) {
 		if mechanism, err := backend.ActControl(snapshot, nil, action, quiet); err != nil || mechanism != "window_api" {
 			t.Fatalf("the minimized window could not be restored under the lease: %s %v", mechanism, err)
 		}
-		if reason := backend.StopLeaseMonitor(); reason != "" {
+		if reason, _ := backend.StopLeaseMonitor(); reason != "" {
 			t.Skipf("desktop input interrupted the test: %s", reason)
 		}
 		if isWindowMinimized(target) || currentForeground() != foreground {
@@ -713,14 +873,17 @@ func TestWindowsNativeAutomationAndForegroundGuard(t *testing.T) {
 	if edit == nil {
 		t.Fatalf("UI Automation did not enumerate the test Edit: %+v", controls)
 	}
-	mechanism, err := backend.ActControl(snapshot, edit, protocol.GUIActParams{Action: "set_text", Text: "中文 UIA"}, nil)
+	var rpcErr *protocol.RPCError
+	if _, err := backend.ActControl(snapshot, edit, protocol.GUIActParams{Action: "set_text", Text: "no lease"}, nil); !errors.As(err, &rpcErr) || rpcErr.Code != protocol.ErrStaleGUIRef {
+		t.Fatalf("protected set_text ran without an active lease: %v", err)
+	}
+	mechanism, err := backend.actControl(snapshot, edit, protocol.GUIActParams{Action: "set_text", Text: "中文 UIA"}, func() error { return nil })
 	if err != nil || mechanism != "ui_automation" || getControlTextSafe(fixtureWindow.edit) != "中文 UIA" {
 		t.Fatalf("UI Automation set and readback failed: %s, %v", mechanism, err)
 	}
-	var rpcErr *protocol.RPCError
 	labelBounds, _ := windowRect(fixtureWindow.label)
 	label := &StoredControl{Handle: fixtureWindow.label, Public: protocol.GUIControl{Class: "Static", Name: "initial", Bounds: controlImageBounds(snapshot.Captured, labelBounds)}}
-	_, err = backend.ActControl(snapshot, label, protocol.GUIActParams{Action: "set_text", Text: "wrong target"}, nil)
+	_, err = backend.actControl(snapshot, label, protocol.GUIActParams{Action: "set_text", Text: "wrong target"}, func() error { return nil })
 	if !errors.As(err, &rpcErr) || rpcErr.Code != protocol.ErrCapabilityUnavailable || getControlTextSafe(fixtureWindow.label) != "initial" {
 		t.Fatalf("unsupported control accepted a text write: %v", err)
 	}

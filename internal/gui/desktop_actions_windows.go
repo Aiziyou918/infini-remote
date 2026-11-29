@@ -179,55 +179,98 @@ func foregroundFillsMonitor(hwnd uintptr) bool {
 }
 
 func (b *windowsBackend) activateDesktopTarget(target uintptr, lease *desktopLease, guard func() error) (bool, error) {
+	activated, _, err := b.activateDesktopTargetForAction(target, lease, guard, nil)
+	return activated, err
+}
+
+func (b *windowsBackend) activateDesktopTargetForAction(target uintptr, lease *desktopLease, guard func() error, canDirectPoint func() bool) (bool, bool, error) {
 	target = rootWindow(target)
 	if err := b.desktopActivationAllowed(target); err != nil {
-		return false, err
+		return false, false, err
 	}
 	if err := guard(); err != nil {
-		return false, err
+		return false, false, err
 	}
 	fg, _, _ := procGetForegroundWindow.Call()
 	if fg != 0 && rootWindow(fg) == target {
-		return false, nil
+		return false, false, nil
 	}
 
 	lease.activated.Store(target)
 	lease.previousWindow.Store(previousApplicationWindow(target))
 	requested, err := requestForegroundWindow(target, fg, guard)
 	if err != nil {
-		return false, err
+		lease.activated.Store(0)
+		return false, false, err
 	}
 	matches := func() bool {
 		fg, _, _ := procGetForegroundWindow.Call()
 		return fg != 0 && rootWindow(fg) == target
 	}
-	err = waitForActivation(matches, guard, 350*time.Millisecond)
+	waitBudget := 350 * time.Millisecond
+	if !requested {
+		waitBudget = 50 * time.Millisecond
+	}
+	err = waitForActivation(matches, guard, waitBudget)
 	var clicked bool
-	if !requested && errors.Is(err, errForegroundTimeout) && windowCoveredByForeground(target, rootWindow(fg)) {
+	if errors.Is(err, errForegroundTimeout) {
 		clicked, err = b.tryTaskbarActivate(target, fg, lease, guard)
 		if err == nil {
 			err = waitForActivation(matches, guard, 350*time.Millisecond)
 		}
 	}
 	if err != nil {
-		var rpcErr *protocol.RPCError
-		details := map[string]any{}
-		if errors.As(err, &rpcErr) && rpcErr.Details["human_yielded"] == true {
-			details["human_yielded"] = true
-		} else {
+		currentFg, _, _ := procGetForegroundWindow.Call()
+		foregroundUnchanged := rootWindow(currentFg) == rootWindow(fg) && rootWindow(currentFg) != target
+		if !clicked && foregroundUnchanged && !isHumanYieldError(err) && canDirectPoint != nil && canDirectPoint() {
+			return false, true, nil
+		}
+		if !clicked && foregroundUnchanged {
+			lease.activated.Store(0)
+		}
+		classified := classifyActivationFailure(err, requested, clicked, foregroundUnchanged)
+		if !isHumanYieldError(err) && classified.Code != protocol.ErrStaleGUIRef {
 			b.mu.Lock()
 			b.focusFailure = foregroundFailure{target: target, foreground: rootWindow(fg), retryAfter: time.Now().Add(15 * time.Second)}
 			b.mu.Unlock()
 		}
-		details["windows_accepted_request"] = requested
-		if clicked {
-			details["taskbar_click_attempted"] = true
-		}
-		return false, protocol.NewError(protocol.ErrOutcomeUnknown, false, protocol.SideEffectUnknown,
-			"Windows did not confirm foreground activation: "+err.Error(),
-			"Observe the desktop again. If Windows denied focus, ask the user to bring the target forward or use a control action.", details)
+		return false, false, classified
 	}
-	return true, nil
+	return true, false, nil
+}
+
+func isHumanYieldError(err error) bool {
+	var rpcErr *protocol.RPCError
+	return errors.As(err, &rpcErr) && rpcErr.Details["human_yielded"] == true
+}
+
+func classifyActivationFailure(err error, requested, clicked, foregroundUnchanged bool) *protocol.RPCError {
+	details := map[string]any{"windows_accepted_request": requested}
+	if clicked {
+		details["taskbar_click_attempted"] = true
+	}
+	var rpcErr *protocol.RPCError
+	hasRPC := errors.As(err, &rpcErr)
+	if hasRPC && rpcErr.Details["human_yielded"] == true {
+		details["human_yielded"] = true
+		if !clicked && foregroundUnchanged {
+			return protocol.StaleGUIRefError("foreground activation interrupted before input was sent: "+rpcErr.Message, details)
+		}
+		return protocol.NewError(protocol.ErrOutcomeUnknown, false, protocol.SideEffectUnknown,
+			"Windows did not confirm foreground activation: "+rpcErr.Message,
+			"Observe the desktop again before retrying.", details)
+	}
+	if !clicked && foregroundUnchanged {
+		if hasRPC && rpcErr.Code == protocol.ErrStaleGUIRef {
+			return protocol.StaleGUIRefError(rpcErr.Message, details)
+		}
+		return protocol.NewError(protocol.ErrCapabilityUnavailable, false, protocol.SideEffectNone,
+			"Windows did not confirm foreground activation: "+err.Error(),
+			"Wait for the desktop state to change, ask the user to bring the target forward, or use a control action.", details)
+	}
+	return protocol.NewError(protocol.ErrOutcomeUnknown, false, protocol.SideEffectUnknown,
+		"Windows did not confirm foreground activation: "+err.Error(),
+		"Observe the desktop again. If Windows denied focus, ask the user to bring the target forward or use a control action.", details)
 }
 
 // Join the foreground input queue only for the activation request; never send
@@ -274,55 +317,129 @@ func previousApplicationWindow(hwnd uintptr) uintptr {
 	}
 }
 
+func visibleRelatedWindows(target uintptr) map[uintptr]struct{} {
+	existing := make(map[uintptr]struct{})
+	for _, hwnd := range topLevelWindows() {
+		if getClassName(hwnd) == leaseOverlayClassName {
+			continue
+		}
+		if visible, _, _ := procIsWindowVisible.Call(hwnd); visible != 0 && windowRelatedTo(hwnd, target) {
+			existing[hwnd] = struct{}{}
+		}
+	}
+	return existing
+}
+
+func newRelatedWindows(target, original uintptr, existing map[uintptr]struct{}) []uintptr {
+	var created []uintptr
+	for _, hwnd := range topLevelWindows() {
+		if hwnd == target || hwnd == original || getClassName(hwnd) == leaseOverlayClassName {
+			continue
+		}
+		if _, known := existing[hwnd]; known {
+			continue
+		}
+		if visible, _, _ := procIsWindowVisible.Call(hwnd); visible != 0 && windowRelatedTo(hwnd, target) {
+			created = append(created, hwnd)
+		}
+	}
+	return created
+}
+
+func placeWindowAfter(hwnd, insertAfter uintptr) {
+	if hwnd == 0 || insertAfter == 0 || hwnd == insertAfter {
+		return
+	}
+	if exists, _, _ := procIsWindow.Call(hwnd); exists == 0 {
+		return
+	}
+	if exists, _, _ := procIsWindow.Call(insertAfter); exists == 0 {
+		return
+	}
+	if previousApplicationWindow(hwnd) == insertAfter {
+		return
+	}
+	const gwlExStyle = ^uintptr(19) // -20
+	targetStyle, _, _ := procGetWindowLongPtrW.Call(hwnd, gwlExStyle)
+	anchorStyle, _, _ := procGetWindowLongPtrW.Call(insertAfter, gwlExStyle)
+	if targetStyle&wsExTopmost == anchorStyle&wsExTopmost {
+		const restoreFlags = 0x0001 | 0x0002 | 0x0010 | 0x0200 | 0x4000 // size, position, activation, owner order, async
+		procSetWindowPos.Call(hwnd, insertAfter, 0, 0, 0, 0, restoreFlags)
+	}
+}
+
 func (b *windowsBackend) restoreDesktopFocus(lease *desktopLease, quiet func() bool) {
 	target := lease.activated.Load()
 	fg, _, _ := procGetForegroundWindow.Call()
 	rootForeground, original := rootWindow(fg), rootWindow(lease.initialWindow)
 	protected := lease.protectedControl.Load()
-	if target == 0 || (!protected && (target == original || rootForeground != target)) || !quiet() {
+	if target == 0 || (!protected && (target == original || (rootForeground != target && !windowRelatedTo(rootForeground, target)))) || !quiet() {
 		return
 	}
-	if exists, _, _ := procIsWindow.Call(lease.initialWindow); exists != 0 && rootForeground != original &&
-		(rootForeground == target || (protected && windowRelatedTo(rootForeground, target))) {
+	focusTaken := rootForeground != original && (rootForeground == target || windowRelatedTo(rootForeground, target))
+	if exists, _, _ := procIsWindow.Call(lease.initialWindow); exists != 0 && focusTaken {
 		restoring := func() error {
 			if !quiet() {
 				return desktopBusy()
 			}
 			return nil
 		}
-		accepted, err := requestForegroundWindow(lease.initialWindow, fg, restoring)
+		_, err := requestForegroundWindow(lease.initialWindow, fg, restoring)
 		matches := func() bool {
 			current, _, _ := procGetForegroundWindow.Call()
-			return rootWindow(current) == rootWindow(lease.initialWindow)
+			return rootWindow(current) == original
 		}
 		if err == nil {
-			err = waitForActivation(matches, restoring, 120*time.Millisecond)
+			err = waitForActivation(matches, restoring, 150*time.Millisecond)
 		}
-		if !accepted && errors.Is(err, errForegroundTimeout) && time.Now().Before(lease.expires) {
+		if errors.Is(err, errForegroundTimeout) && time.Now().Before(lease.expires) {
 			guard := func() error {
 				if !time.Now().Before(lease.expires) {
 					return desktopBusy()
 				}
 				return restoring()
 			}
-			if _, err := b.tryTaskbarActivate(rootWindow(lease.initialWindow), fg, lease, guard); err == nil {
-				_ = waitForActivation(matches, guard, 120*time.Millisecond)
+			currentFg, _, _ := procGetForegroundWindow.Call()
+			if currentFg != 0 && rootWindow(currentFg) != original {
+				if _, err := b.tryTaskbarActivate(original, currentFg, lease, guard); err == nil {
+					_ = waitForActivation(matches, guard, 350*time.Millisecond)
+				}
 			}
 		}
+		if !matches() {
+			if quiet() {
+				lease.focusRestoreFailed.Store(true)
+			}
+			// Never push the still-focused window behind the previous foreground window,
+			// which would route the user's typing into a hidden window.
+			return
+		}
 	}
-	previous := lease.previousWindow.Load()
-	if target == original || previous == 0 || previousApplicationWindow(target) == previous || !quiet() {
+	if target == original || !quiet() {
 		return
 	}
-	if exists, _, _ := procIsWindow.Call(previous); exists == 0 {
+	insertAfter := lease.previousWindow.Load()
+	if insertAfter == 0 || insertAfter == target {
+		insertAfter = original
+	} else if exists, _, _ := procIsWindow.Call(insertAfter); exists == 0 {
+		insertAfter = original
+	}
+	if insertAfter == 0 {
 		return
 	}
-	const gwlExStyle = ^uintptr(19) // -20
-	targetStyle, _, _ := procGetWindowLongPtrW.Call(target, gwlExStyle)
-	previousStyle, _, _ := procGetWindowLongPtrW.Call(previous, gwlExStyle)
-	if targetStyle&wsExTopmost == previousStyle&wsExTopmost {
-		const restoreFlags = 0x0001 | 0x0002 | 0x0010 | 0x0200 | 0x4000 // size, position, activation, owner order, async
-		procSetWindowPos.Call(target, previous, 0, 0, 0, 0, restoreFlags)
+	placeWindowAfter(target, insertAfter)
+	if protected {
+		popupAnchor := insertAfter
+		if windowRelatedTo(popupAnchor, target) {
+			popupAnchor = original
+		}
+		popups := newRelatedWindows(target, original, lease.existingRelated)
+		for i := len(popups) - 1; i >= 0; i-- {
+			if !quiet() {
+				return
+			}
+			placeWindowAfter(popups[i], popupAnchor)
+		}
 	}
 }
 

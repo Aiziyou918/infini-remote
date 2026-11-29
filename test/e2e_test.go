@@ -69,7 +69,16 @@ func TestEndToEndEditBuildRecoverArtifact(t *testing.T) {
 		time.Sleep(250 * time.Millisecond)
 	}()
 
-	// 1. rw doctor (auto-starts rwd serve via rwd connect --stdio!).
+	// 1. Verify --help exits cleanly (not E_INTERNAL) and unknown GUI flags return E_INVALID_PARAMS.
+	if out, err := exec.Command(rwBin, "run", "--help").CombinedOutput(); err != nil || strings.Contains(string(out), "E_INTERNAL") {
+		t.Fatalf("rw run --help failed: err=%v out=%s", err, string(out))
+	}
+	badGUI := runRWJSON(t, rwBin, directCmd, "gui", "observe", "local", "--max-width", "800")
+	if badGUI["ok"] != false || badGUI["error"].(map[string]any)["code"] != "E_INVALID_PARAMS" {
+		t.Fatalf("expected E_INVALID_PARAMS on unknown gui observe flag, got %+v", badGUI)
+	}
+
+	// 1b. rw doctor (auto-starts rwd serve via rwd connect --stdio!).
 	doc := runRWJSON(t, rwBin, directCmd, "doctor", "local")
 	if doc["ok"] != true {
 		t.Fatalf("rw doctor failed: %+v", doc)

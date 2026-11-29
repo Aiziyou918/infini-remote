@@ -410,6 +410,8 @@ type GUIActResult struct {
 	Mechanism                string              `json:"mechanism"` // control_api, ui_automation, send_input, window_api
 	UsedRealInput            bool                `json:"used_real_input"`
 	HumanYielded             bool                `json:"human_yielded,omitempty"`
+	FocusRestoreFailed       bool                `json:"focus_restore_failed,omitempty"`
+	Warning                  string              `json:"warning,omitempty"`
 	SaveVerificationRequired bool                `json:"save_verification_required,omitempty"`
 	TextRunesDelivered       *int                `json:"text_runes_delivered,omitempty"`
 	TextRunesInjected        *int                `json:"text_runes_injected,omitempty"`

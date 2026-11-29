@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -16,6 +18,42 @@ import (
 	"github.com/infini-remote/infini-remote/pkg/protocol"
 	"github.com/infini-remote/infini-remote/pkg/transport"
 )
+
+func invalidParamsError(msg, hint string) error {
+	return protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, msg, hint, nil)
+}
+
+func isHelpArg(arg string) bool {
+	return arg == "-h" || arg == "--help" || arg == "-help"
+}
+
+func helpUsage(usage string) error {
+	fmt.Fprintln(os.Stderr, usage)
+	return flag.ErrHelp
+}
+
+func parseFlags(fs *flag.FlagSet, args []string) error {
+	var out bytes.Buffer
+	fs.SetOutput(&out)
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			_, _ = os.Stderr.Write(out.Bytes())
+			return flag.ErrHelp
+		}
+		return invalidParamsError(err.Error(), "")
+	}
+	return nil
+}
+
+func parseFlagsNoExtraArgs(fs *flag.FlagSet, args []string) error {
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return invalidParamsError("unexpected arguments: "+strings.Join(fs.Args(), " "), "")
+	}
+	return nil
+}
 
 func connectHost(ctx context.Context, cfg globalConfig, host string) (*transport.ClientSession, error) {
 	return transport.Dial(ctx, cfg.dialOptions(host))
@@ -50,8 +88,11 @@ func cmdHosts(cfg globalConfig) error {
 }
 
 func cmdDoctor(cfg globalConfig, args []string) error {
-	if len(args) < 1 {
-		return fmt.Errorf("usage: rw doctor <host>")
+	if len(args) > 0 && isHelpArg(args[0]) {
+		return helpUsage("usage: rw doctor <host>")
+	}
+	if len(args) != 1 {
+		return invalidParamsError("usage: rw doctor <host>", "")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -74,8 +115,11 @@ func cmdDoctor(cfg globalConfig, args []string) error {
 }
 
 func cmdShutdown(cfg globalConfig, args []string) error {
-	if len(args) < 1 {
-		return fmt.Errorf("usage: rw shutdown <host>")
+	if len(args) > 0 && isHelpArg(args[0]) {
+		return helpUsage("usage: rw shutdown <host>")
+	}
+	if len(args) != 1 {
+		return invalidParamsError("usage: rw shutdown <host>", "")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -92,33 +136,41 @@ func cmdShutdown(cfg globalConfig, args []string) error {
 }
 
 func cmdWorkspace(cfg globalConfig, args []string) error {
-	if len(args) < 2 {
-		return fmt.Errorf("usage: rw workspace <add|list|remove|reload-env> <host> ...")
+	if len(args) == 0 || isHelpArg(args[0]) {
+		if len(args) > 0 && isHelpArg(args[0]) {
+			return helpUsage("usage: rw workspace <add|list|remove|reload-env> <host> ...")
+		}
+		return invalidParamsError("usage: rw workspace <add|list|remove|reload-env> <host> ...", "")
 	}
 	action := args[0]
+	if len(args) == 2 && isHelpArg(args[1]) {
+		return helpUsage("usage: rw workspace <add|list|remove|reload-env> <host> ...")
+	}
+	if len(args) < 2 {
+		return invalidParamsError("usage: rw workspace <add|list|remove|reload-env> <host> ...", "")
+	}
 	host := args[1]
 	rest := args[2:]
-
-	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
-	defer cancel()
-	sess, err := connectHost(ctx, cfg, host)
-	if err != nil {
-		return err
-	}
-	defer sess.Close()
 
 	switch action {
 	case "add":
 		fs := flag.NewFlagSet("workspace add", flag.ContinueOnError)
 		setupScript := fs.String("setup-script", "", "one-time environment setup script (vcvars/conda/venv)")
 		shell := fs.String("shell", "", "shell for setup script")
-		if err := fs.Parse(rest); err != nil {
+		if err := parseFlags(fs, rest); err != nil {
 			return err
 		}
 		pos := fs.Args()
 		if len(pos) < 2 {
-			return fmt.Errorf("usage: rw workspace add <host> [--setup-script ...] <name> <root_path>")
+			return invalidParamsError("usage: rw workspace add <host> [--setup-script ...] <name> <root_path>", "")
 		}
+		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+		defer cancel()
+		sess, err := connectHost(ctx, cfg, host)
+		if err != nil {
+			return err
+		}
+		defer sess.Close()
 		p := protocol.WorkspaceRegisterParams{Name: pos[0], RootPath: pos[1]}
 		if *setupScript != "" {
 			p.EnvConfig = &protocol.WorkspaceEnvConfig{SetupScript: *setupScript, Shell: *shell}
@@ -129,6 +181,17 @@ func cmdWorkspace(cfg globalConfig, args []string) error {
 		}
 		return outputData(cfg, out, fmt.Sprintf("[OK] workspace %s -> %s (env=%d)", out.Name, out.RootPath, out.EnvCount))
 	case "list":
+		fs := flag.NewFlagSet("workspace list", flag.ContinueOnError)
+		if err := parseFlagsNoExtraArgs(fs, rest); err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+		defer cancel()
+		sess, err := connectHost(ctx, cfg, host)
+		if err != nil {
+			return err
+		}
+		defer sess.Close()
 		var out protocol.WorkspaceListResult
 		if err := sess.Call(ctx, "workspace.list", nil, &out); err != nil {
 			return err
@@ -139,25 +202,45 @@ func cmdWorkspace(cfg globalConfig, args []string) error {
 		}
 		return outputData(cfg, out, strings.Join(lines, "\n"))
 	case "remove":
-		if len(rest) < 1 {
-			return fmt.Errorf("usage: rw workspace remove <host> <name>")
+		if len(rest) > 0 && isHelpArg(rest[0]) {
+			return helpUsage("usage: rw workspace remove <host> <name>")
 		}
+		if len(rest) < 1 {
+			return invalidParamsError("usage: rw workspace remove <host> <name>", "")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+		defer cancel()
+		sess, err := connectHost(ctx, cfg, host)
+		if err != nil {
+			return err
+		}
+		defer sess.Close()
 		var out map[string]any
 		if err := sess.Call(ctx, "workspace.remove", protocol.WorkspaceRemoveParams{Name: rest[0]}, &out); err != nil {
 			return err
 		}
 		return outputData(cfg, out, "[OK] removed workspace "+rest[0])
 	case "reload-env":
-		if len(rest) < 1 {
-			return fmt.Errorf("usage: rw workspace reload-env <host> <name>")
+		if len(rest) > 0 && isHelpArg(rest[0]) {
+			return helpUsage("usage: rw workspace reload-env <host> <name>")
 		}
+		if len(rest) < 1 {
+			return invalidParamsError("usage: rw workspace reload-env <host> <name>", "")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+		defer cancel()
+		sess, err := connectHost(ctx, cfg, host)
+		if err != nil {
+			return err
+		}
+		defer sess.Close()
 		var out protocol.WorkspaceInfo
 		if err := sess.Call(ctx, "workspace.env_reload", protocol.WorkspaceEnvReloadParams{Name: rest[0]}, &out); err != nil {
 			return err
 		}
 		return outputData(cfg, out, fmt.Sprintf("[OK] reloaded env for %s (env=%d)", out.Name, out.EnvCount))
 	default:
-		return fmt.Errorf("unknown workspace action: %s", action)
+		return invalidParamsError(fmt.Sprintf("unknown workspace action: %s", action), "")
 	}
 }
 
@@ -167,12 +250,12 @@ func cmdRead(cfg globalConfig, args []string) error {
 	limit := fs.Int("limit", 200, "max lines")
 	maxBytes := fs.Int("max-bytes", 65536, "max bytes")
 	encoding := fs.String("encoding", "", "text encoding override, e.g. iso-8859-1")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	pos := fs.Args()
 	if len(pos) < 3 {
-		return fmt.Errorf("usage: rw read [--offset N --limit N] <host> <workspace> <path>")
+		return invalidParamsError("usage: rw read [--offset N --limit N] <host> <workspace> <path>", "")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -207,12 +290,12 @@ func cmdEdit(cfg globalConfig, args []string) error {
 	replaceAll := fs.Bool("replace-all", false, "replace all occurrences")
 	encoding := fs.String("encoding", "", "text encoding override, e.g. iso-8859-1")
 	reqID := fs.String("request-id", "", "idempotency request_id")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	pos := fs.Args()
 	if len(pos) < 3 {
-		return fmt.Errorf("usage: rw edit --hash <sha256> --old <text> --new <text> <host> <workspace> <path>")
+		return invalidParamsError("usage: rw edit --hash <sha256> --old <text> --new <text> <host> <workspace> <path>", "")
 	}
 	if *reqID == "" {
 		*reqID = "req-" + uuid.NewString()
@@ -250,12 +333,12 @@ func cmdWrite(cfg globalConfig, args []string) error {
 	expectAbsent := fs.Bool("expect-absent", false, "fail if file already exists")
 	createParents := fs.Bool("create-parents", false, "create parent directories")
 	reqID := fs.String("request-id", "", "idempotency request_id")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	pos := fs.Args()
 	if len(pos) < 3 {
-		return fmt.Errorf("usage: rw write [--content ... | --from-file ...] <host> <workspace> <path>")
+		return invalidParamsError("usage: rw write [--content ... | --from-file ...] <host> <workspace> <path>", "")
 	}
 	body := *content
 	if *fromFile != "" {
@@ -299,12 +382,12 @@ func cmdSearch(cfg globalConfig, args []string) error {
 	caseSensitive := fs.Bool("case-sensitive", false, "case sensitive search")
 	maxMatches := fs.Int("max-matches", 100, "max matches")
 	maxLineBytes := fs.Int("max-line-bytes", 300, "max bytes per match line")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	pos := fs.Args()
 	if len(pos) < 3 {
-		return fmt.Errorf("usage: rw search [flags] <host> <workspace> <query>")
+		return invalidParamsError("usage: rw search [flags] <host> <workspace> <query>", "")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -339,8 +422,11 @@ func cmdSearch(cfg globalConfig, args []string) error {
 }
 
 func cmdGlob(cfg globalConfig, args []string) error {
+	if len(args) > 0 && isHelpArg(args[0]) {
+		return helpUsage("usage: rw glob <host> <workspace> <pattern>")
+	}
 	if len(args) < 3 {
-		return fmt.Errorf("usage: rw glob <host> <workspace> <pattern>")
+		return invalidParamsError("usage: rw glob <host> <workspace> <pattern>", "")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -377,12 +463,12 @@ func cmdRun(cfg globalConfig, args []string) error {
 	waitMs := fs.Int64("wait-ms", 15000, "wait_timeout_ms (0 for immediate async return)")
 	execTimeoutMs := fs.Int64("exec-timeout-ms", 0, "execution_timeout_ms")
 	reqID := fs.String("request-id", "", "idempotency request_id")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	pos := fs.Args()
 	if len(pos) < 2 {
-		return fmt.Errorf("usage: rw run [flags] <host> <command...>")
+		return invalidParamsError("usage: rw run [flags] <host> <command...>", "")
 	}
 	host := pos[0]
 	cmdStr := strings.Join(pos[1:], " ")
@@ -434,32 +520,54 @@ func cmdRun(cfg globalConfig, args []string) error {
 }
 
 func cmdJob(cfg globalConfig, args []string) error {
-	if len(args) < 2 {
-		return fmt.Errorf("usage: rw job <inspect|list|wait|logs|cancel|input> <host> [args...]")
+	if len(args) == 0 || isHelpArg(args[0]) {
+		if len(args) > 0 && isHelpArg(args[0]) {
+			return helpUsage("usage: rw job <inspect|list|wait|logs|cancel|input> <host> [args...]")
+		}
+		return invalidParamsError("usage: rw job <inspect|list|wait|logs|cancel|input> <host> [args...]", "")
 	}
 	action := args[0]
+	if len(args) == 2 && isHelpArg(args[1]) {
+		return helpUsage("usage: rw job <inspect|list|wait|logs|cancel|input> <host> [args...]")
+	}
+	if len(args) < 2 {
+		return invalidParamsError("usage: rw job <inspect|list|wait|logs|cancel|input> <host> [args...]", "")
+	}
 	host := args[1]
 	rest := args[2:]
 
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	sess, err := connectHost(ctx, cfg, host)
-	if err != nil {
-		return err
-	}
-	defer sess.Close()
-
 	switch action {
 	case "inspect":
-		if len(rest) < 1 {
-			return fmt.Errorf("usage: rw job inspect <host> <job_id>")
+		if len(rest) > 0 && isHelpArg(rest[0]) {
+			return helpUsage("usage: rw job inspect <host> <job_id>")
 		}
+		if len(rest) < 1 {
+			return invalidParamsError("usage: rw job inspect <host> <job_id>", "")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		sess, err := connectHost(ctx, cfg, host)
+		if err != nil {
+			return err
+		}
+		defer sess.Close()
 		var out protocol.JobInfo
 		if err := sess.Call(ctx, "job.inspect", protocol.JobInspectParams{JobID: rest[0]}, &out); err != nil {
 			return err
 		}
 		return outputData(cfg, out, fmt.Sprintf("job=%s state=%s pid=%d stdout=%dB stderr=%dB", out.JobID, out.State, out.PID, out.StdoutSize, out.StderrSize))
 	case "list":
+		fs := flag.NewFlagSet("job list", flag.ContinueOnError)
+		if err := parseFlagsNoExtraArgs(fs, rest); err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		sess, err := connectHost(ctx, cfg, host)
+		if err != nil {
+			return err
+		}
+		defer sess.Close()
 		var out protocol.JobListResult
 		if err := sess.Call(ctx, "job.list", protocol.JobListParams{Limit: 30}, &out); err != nil {
 			return err
@@ -472,10 +580,19 @@ func cmdJob(cfg globalConfig, args []string) error {
 	case "wait":
 		fs := flag.NewFlagSet("job wait", flag.ContinueOnError)
 		waitMs := fs.Int64("wait-ms", 30000, "wait timeout ms")
-		_ = fs.Parse(rest)
-		if fs.NArg() < 1 {
-			return fmt.Errorf("usage: rw job wait <host> [--wait-ms N] <job_id>")
+		if err := parseFlags(fs, rest); err != nil {
+			return err
 		}
+		if fs.NArg() < 1 {
+			return invalidParamsError("usage: rw job wait <host> [--wait-ms N] <job_id>", "")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		sess, err := connectHost(ctx, cfg, host)
+		if err != nil {
+			return err
+		}
+		defer sess.Close()
 		var out protocol.JobStartResult
 		if err := sess.Call(ctx, "job.wait", protocol.JobWaitParams{JobID: fs.Arg(0), WaitTimeoutMs: *waitMs}, &out); err != nil {
 			return err
@@ -486,10 +603,19 @@ func cmdJob(cfg globalConfig, args []string) error {
 		stream := fs.String("stream", "", "stdout|stderr|pty")
 		cursor := fs.Int64("cursor", 0, "byte offset cursor")
 		maxBytes := fs.Int("max-bytes", 65536, "max bytes")
-		_ = fs.Parse(rest)
-		if fs.NArg() < 1 {
-			return fmt.Errorf("usage: rw job logs <host> [--stream stdout --cursor 0] <job_id>")
+		if err := parseFlags(fs, rest); err != nil {
+			return err
 		}
+		if fs.NArg() < 1 {
+			return invalidParamsError("usage: rw job logs <host> [--stream stdout --cursor 0] <job_id>", "")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		sess, err := connectHost(ctx, cfg, host)
+		if err != nil {
+			return err
+		}
+		defer sess.Close()
 		var out protocol.JobLogsResult
 		if err := sess.Call(ctx, "job.logs", protocol.JobLogsParams{
 			JobID: fs.Arg(0), Stream: *stream, Cursor: *cursor, MaxBytes: *maxBytes,
@@ -498,25 +624,45 @@ func cmdJob(cfg globalConfig, args []string) error {
 		}
 		return outputData(cfg, out, fmt.Sprintf("# %s %s cursor=%d->%d eof=%v state=%s\n%s", out.JobID, out.Stream, out.Cursor, out.NextCursor, out.EOF, out.JobState, out.Data))
 	case "cancel":
-		if len(rest) < 1 {
-			return fmt.Errorf("usage: rw job cancel <host> <job_id>")
+		if len(rest) > 0 && isHelpArg(rest[0]) {
+			return helpUsage("usage: rw job cancel <host> <job_id>")
 		}
+		if len(rest) < 1 {
+			return invalidParamsError("usage: rw job cancel <host> <job_id>", "")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		sess, err := connectHost(ctx, cfg, host)
+		if err != nil {
+			return err
+		}
+		defer sess.Close()
 		var out protocol.JobInfo
 		if err := sess.Call(ctx, "job.cancel", protocol.JobCancelParams{JobID: rest[0]}, &out); err != nil {
 			return err
 		}
 		return outputData(cfg, out, fmt.Sprintf("[OK] cancelled %s state=%s", out.JobID, out.State))
 	case "input":
-		if len(rest) < 2 {
-			return fmt.Errorf("usage: rw job input <host> <job_id> <text>")
+		if len(rest) > 0 && isHelpArg(rest[0]) {
+			return helpUsage("usage: rw job input <host> <job_id> <text>")
 		}
+		if len(rest) < 2 {
+			return invalidParamsError("usage: rw job input <host> <job_id> <text>", "")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		sess, err := connectHost(ctx, cfg, host)
+		if err != nil {
+			return err
+		}
+		defer sess.Close()
 		var out map[string]any
 		if err := sess.Call(ctx, "job.input", protocol.JobInputParams{JobID: rest[0], Data: rest[1]}, &out); err != nil {
 			return err
 		}
 		return outputData(cfg, out, "[OK] sent input")
 	default:
-		return fmt.Errorf("unknown job action: %s", action)
+		return invalidParamsError(fmt.Sprintf("unknown job action: %s", action), "")
 	}
 }
 
@@ -525,10 +671,12 @@ func cmdUpload(cfg globalConfig, args []string) error {
 	resume := fs.Bool("resume", false, "resume partial upload")
 	createParents := fs.Bool("create-parents", true, "create parent dirs")
 	reqID := fs.String("request-id", "", "request_id for resumable staging")
-	_ = fs.Parse(args)
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
 	pos := fs.Args()
 	if len(pos) < 4 {
-		return fmt.Errorf("usage: rw upload [flags] <host> <workspace> <remote_path> <local_path>")
+		return invalidParamsError("usage: rw upload [flags] <host> <workspace> <remote_path> <local_path>", "")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
@@ -547,10 +695,12 @@ func cmdUpload(cfg globalConfig, args []string) error {
 func cmdDownload(cfg globalConfig, args []string) error {
 	fs := flag.NewFlagSet("download", flag.ContinueOnError)
 	resume := fs.Bool("resume", false, "resume partial download")
-	_ = fs.Parse(args)
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
 	pos := fs.Args()
 	if len(pos) < 4 {
-		return fmt.Errorf("usage: rw download [--resume] <host> <workspace> <remote_path> <local_path>")
+		return invalidParamsError("usage: rw download [--resume] <host> <workspace> <remote_path> <local_path>", "")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
@@ -567,33 +717,56 @@ func cmdDownload(cfg globalConfig, args []string) error {
 }
 
 func cmdArtifact(cfg globalConfig, args []string) error {
+	if len(args) == 0 || isHelpArg(args[0]) {
+		if len(args) > 0 && isHelpArg(args[0]) {
+			return helpUsage("usage: rw artifact <register|list|get> <host> ...")
+		}
+		return invalidParamsError("usage: rw artifact <register|list|get> <host> ...", "")
+	}
+	if len(args) == 2 && isHelpArg(args[1]) {
+		return helpUsage("usage: rw artifact <register|list|get> <host> ...")
+	}
 	if len(args) < 2 {
-		return fmt.Errorf("usage: rw artifact <register|list|get> <host> ...")
+		return invalidParamsError("usage: rw artifact <register|list|get> <host> ...", "")
 	}
 	action, host, rest := args[0], args[1], args[2:]
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-	sess, err := connectHost(ctx, cfg, host)
-	if err != nil {
-		return err
-	}
-	defer sess.Close()
 
 	switch action {
 	case "register":
+		if len(rest) > 0 && isHelpArg(rest[0]) {
+			return helpUsage("usage: rw artifact register <host> <workspace> <rel_path> [job_id]")
+		}
 		if len(rest) < 2 {
-			return fmt.Errorf("usage: rw artifact register <host> <workspace> <rel_path> [job_id]")
+			return invalidParamsError("usage: rw artifact register <host> <workspace> <rel_path> [job_id]", "")
 		}
 		jobID := ""
 		if len(rest) >= 3 {
 			jobID = rest[2]
 		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		sess, err := connectHost(ctx, cfg, host)
+		if err != nil {
+			return err
+		}
+		defer sess.Close()
 		var out protocol.ArtifactInfo
 		if err := sess.Call(ctx, "artifact.register", protocol.ArtifactRegisterParams{Workspace: rest[0], Path: rest[1], JobID: jobID}, &out); err != nil {
 			return err
 		}
 		return outputData(cfg, out, fmt.Sprintf("[OK] artifact=%s size=%d sha256=%s", out.ArtifactID, out.Size, out.SHA256))
 	case "list":
+		fs := flag.NewFlagSet("artifact list", flag.ContinueOnError)
+		if err := parseFlagsNoExtraArgs(fs, rest); err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		sess, err := connectHost(ctx, cfg, host)
+		if err != nil {
+			return err
+		}
+		defer sess.Close()
 		var out protocol.ArtifactListResult
 		if err := sess.Call(ctx, "artifact.list", protocol.ArtifactListParams{}, &out); err != nil {
 			return err
@@ -604,22 +777,35 @@ func cmdArtifact(cfg globalConfig, args []string) error {
 		}
 		return outputData(cfg, out, strings.Join(lines, "\n"))
 	case "get":
-		if len(rest) < 2 {
-			return fmt.Errorf("usage: rw artifact get <host> <artifact_id> <local_path>")
+		if len(rest) > 0 && isHelpArg(rest[0]) {
+			return helpUsage("usage: rw artifact get <host> <artifact_id> <local_path>")
 		}
+		if len(rest) < 2 {
+			return invalidParamsError("usage: rw artifact get <host> <artifact_id> <local_path>", "")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		sess, err := connectHost(ctx, cfg, host)
+		if err != nil {
+			return err
+		}
+		defer sess.Close()
 		res, err := transport.DownloadArtifact(ctx, sess, rest[0], rest[1], true)
 		if err != nil {
 			return err
 		}
 		return outputData(cfg, res, fmt.Sprintf("[OK] verified artifact %s -> %s (%dB sha256=%s)", rest[0], rest[1], res.Size, res.SHA256))
 	default:
-		return fmt.Errorf("unknown artifact action: %s", action)
+		return invalidParamsError(fmt.Sprintf("unknown artifact action: %s", action), "")
 	}
 }
 
 func cmdForward(cfg globalConfig, args []string) error {
+	if len(args) > 0 && isHelpArg(args[0]) {
+		return helpUsage("usage: rw forward <host> <local_addr> <remote_addr>")
+	}
 	if len(args) < 3 {
-		return fmt.Errorf("usage: rw forward <host> <local_addr> <remote_addr>")
+		return invalidParamsError("usage: rw forward <host> <local_addr> <remote_addr>", "")
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
@@ -639,21 +825,34 @@ func cmdForward(cfg globalConfig, args []string) error {
 }
 
 func cmdGUI(cfg globalConfig, args []string) error {
-	if len(args) < 2 {
-		return protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone,
-			"missing GUI action or host", "Use rw gui <status|begin|end|observe|act|wait|lease-acquire|lease-release> <host> ...", nil)
+	const guiUsage = "usage: rw gui <status|begin|end|observe|act|wait|lease-acquire|lease-release> <host> ..."
+	if len(args) == 0 {
+		return invalidParamsError("missing GUI action or host", "Use rw gui <status|begin|end|observe|act|wait|lease-acquire|lease-release> <host> ...")
+	}
+	if isHelpArg(args[0]) {
+		return helpUsage(guiUsage)
+	}
+	if len(args) == 2 && isHelpArg(args[1]) {
+		// Allow `rw gui observe --help` to display subcommand flag help without dialing.
+		args = []string{args[0], "", args[1]}
+	} else if len(args) < 2 {
+		return invalidParamsError("missing GUI action or host", "Use rw gui <status|begin|end|observe|act|wait|lease-acquire|lease-release> <host> ...")
 	}
 	action, host, rest := args[0], args[1], args[2:]
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	sess, err := connectHost(ctx, cfg, host)
-	if err != nil {
-		return err
-	}
-	defer sess.Close()
 
 	switch action {
 	case "status":
+		fs := flag.NewFlagSet("gui status", flag.ContinueOnError)
+		if err := parseFlagsNoExtraArgs(fs, rest); err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		sess, err := connectHost(ctx, cfg, host)
+		if err != nil {
+			return err
+		}
+		defer sess.Close()
 		var out protocol.GUILeaseStatus
 		if err := sess.Call(ctx, "gui.status", nil, &out); err != nil {
 			return err
@@ -662,9 +861,16 @@ func cmdGUI(cfg globalConfig, args []string) error {
 	case "begin", "end":
 		fs := flag.NewFlagSet("gui "+action, flag.ContinueOnError)
 		id := fs.String("usage-id", "", "end only the matching desktop use")
-		if err := fs.Parse(rest); err != nil {
+		if err := parseFlagsNoExtraArgs(fs, rest); err != nil {
 			return err
 		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		sess, err := connectHost(ctx, cfg, host)
+		if err != nil {
+			return err
+		}
+		defer sess.Close()
 		method := "gui.use_begin"
 		if action == "end" {
 			method = "gui.use_end"
@@ -683,7 +889,16 @@ func cmdGUI(cfg globalConfig, args []string) error {
 		ctrls := fs.Bool("controls", true, "include interactive controls")
 		outFile := fs.String("out", "", "save screenshot to local file")
 		usageID := fs.String("usage-id", "", "continue a specific desktop use")
-		_ = fs.Parse(rest)
+		if err := parseFlagsNoExtraArgs(fs, rest); err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		sess, err := connectHost(ctx, cfg, host)
+		if err != nil {
+			return err
+		}
+		defer sess.Close()
 		var out protocol.GUIObserveResult
 		if err := sess.Call(ctx, "gui.observe", protocol.GUIObserveParams{
 			UsageID:         *usageID,
@@ -716,7 +931,7 @@ func cmdGUI(cfg globalConfig, args []string) error {
 		fs := flag.NewFlagSet("gui act", flag.ContinueOnError)
 		snap := fs.String("snapshot", "", "snapshot_id")
 		epoch := fs.String("epoch", "", "session_epoch")
-		act := fs.String("action", "click", "action name, such as click, invoke, type, restore, or maximize")
+		act := fs.String("action", "click", "action name, such as click, invoke, type, set_text, restore, or maximize")
 		ctrl := fs.String("control", "", "control ref")
 		x := fs.Int("x", -1, "image x")
 		y := fs.Int("y", -1, "image y")
@@ -724,7 +939,9 @@ func cmdGUI(cfg globalConfig, args []string) error {
 		keys := fs.String("keys", "", "key name")
 		leaseMs := fs.Int64("lease-ms", 0, "keep the action lease for a follow-up step, up to 3000 ms")
 		reqID := fs.String("request-id", "", "idempotency request_id")
-		_ = fs.Parse(rest)
+		if err := parseFlagsNoExtraArgs(fs, rest); err != nil {
+			return err
+		}
 		if *reqID == "" {
 			*reqID = "req-" + uuid.NewString()
 		}
@@ -738,11 +955,21 @@ func cmdGUI(cfg globalConfig, args []string) error {
 			Keys:            *keys,
 			LeaseDurationMs: *leaseMs,
 		}
-		if *x >= 0 && *y >= 0 {
-			xv, yv := *x, *y
+		if *x >= 0 {
+			xv := *x
 			p.X = &xv
+		}
+		if *y >= 0 {
+			yv := *y
 			p.Y = &yv
 		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		sess, err := connectHost(ctx, cfg, host)
+		if err != nil {
+			return err
+		}
+		defer sess.Close()
 		var out protocol.GUIActResult
 		if err := sess.Call(ctx, "gui.act", p, &out); err != nil {
 			return err
@@ -757,6 +984,9 @@ func cmdGUI(cfg globalConfig, args []string) error {
 		if out.TextVerification != "" {
 			display += fmt.Sprintf(" text_verification=%s", out.TextVerification)
 		}
+		if out.FocusRestoreFailed {
+			display += " focus_restore_failed=true"
+		}
 		return outputData(cfg, out, display)
 	case "wait":
 		fs := flag.NewFlagSet("gui wait", flag.ContinueOnError)
@@ -764,9 +994,16 @@ func cmdGUI(cfg globalConfig, args []string) error {
 		control := fs.String("control", "", "control name substring")
 		timeout := fs.Int64("timeout-ms", 10000, "condition wait in milliseconds")
 		usageID := fs.String("usage-id", "", "continue a specific desktop use")
-		if err := fs.Parse(rest); err != nil {
+		if err := parseFlagsNoExtraArgs(fs, rest); err != nil {
 			return err
 		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		sess, err := connectHost(ctx, cfg, host)
+		if err != nil {
+			return err
+		}
+		defer sess.Close()
 		var out protocol.GUIWaitResult
 		if err := sess.Call(ctx, "gui.wait", protocol.GUIWaitParams{
 			UsageID: *usageID, WindowTitle: *window, ControlName: *control, TimeoutMs: *timeout,
@@ -778,18 +1015,40 @@ func cmdGUI(cfg globalConfig, args []string) error {
 		}
 		return outputData(cfg, out, fmt.Sprintf("matched=true snapshot=%s epoch=%s usage=%s", out.Snapshot.SnapshotID, out.Snapshot.SessionEpoch, out.Snapshot.UsageID))
 	case "lease-acquire":
+		fs := flag.NewFlagSet("gui lease-acquire", flag.ContinueOnError)
+		if err := parseFlagsNoExtraArgs(fs, rest); err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		sess, err := connectHost(ctx, cfg, host)
+		if err != nil {
+			return err
+		}
+		defer sess.Close()
 		var out protocol.GUILeaseStatus
 		if err := sess.Call(ctx, "gui.lease_acquire", protocol.GUILeaseParams{}, &out); err != nil {
 			return err
 		}
 		return outputData(cfg, out, fmt.Sprintf("[OK] lease active=%v epoch=%s", out.Active, out.SessionEpoch))
 	case "lease-release":
+		fs := flag.NewFlagSet("gui lease-release", flag.ContinueOnError)
+		if err := parseFlagsNoExtraArgs(fs, rest); err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		sess, err := connectHost(ctx, cfg, host)
+		if err != nil {
+			return err
+		}
+		defer sess.Close()
 		var out protocol.GUILeaseStatus
 		if err := sess.Call(ctx, "gui.lease_release", nil, &out); err != nil {
 			return err
 		}
 		return outputData(cfg, out, fmt.Sprintf("[OK] lease released active=%v", out.Active))
 	default:
-		return fmt.Errorf("unknown gui action: %s", action)
+		return invalidParamsError(fmt.Sprintf("unknown gui action: %s", action), "Use rw gui <status|begin|end|observe|act|wait|lease-acquire|lease-release> <host> ...")
 	}
 }

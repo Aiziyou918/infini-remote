@@ -36,18 +36,20 @@ func desktopInputHeld() bool {
 }
 
 type desktopLease struct {
-	input            *desktopInputMonitor
-	expires          time.Time
-	onYield          func(string)
-	yieldReason      atomic.Pointer[string]
-	activated        atomic.Uintptr
-	previousWindow   atomic.Uintptr
-	protectedControl atomic.Bool
-	pointerUsed      atomic.Bool
-	initialWindow    uintptr
-	initialPointer   winPoint
-	pointerKnown     bool
-	initialInput     uint32
+	input              *desktopInputMonitor
+	expires            time.Time
+	onYield            func(string)
+	yieldReason        atomic.Pointer[string]
+	activated          atomic.Uintptr
+	previousWindow     atomic.Uintptr
+	protectedControl   atomic.Bool
+	pointerUsed        atomic.Bool
+	focusRestoreFailed atomic.Bool
+	existingRelated    map[uintptr]struct{}
+	initialWindow      uintptr
+	initialPointer     winPoint
+	pointerKnown       bool
+	initialInput       uint32
 }
 
 func (l *desktopLease) yield(reason string) {
@@ -56,10 +58,14 @@ func (l *desktopLease) yield(reason string) {
 	}
 }
 
+const workerInputTickSkew = 36 // milliseconds; covers 2 Windows 15.625ms timer ticks plus rounding
+
 type desktopInputState struct {
 	initialized  atomic.Bool
 	lastSeen     atomic.Uint32
 	lastPhysical atomic.Uint32
+	lastWorker   atomic.Uint32
+	hasWorker    atomic.Bool
 }
 
 func desktopLastInput() (uint32, bool) {
@@ -84,12 +90,31 @@ func recordLatestInput(dst *atomic.Uint32, tick uint32) {
 	}
 }
 
+func (s *desktopInputState) withinWorkerSkew(systemTick uint32) bool {
+	if !s.hasWorker.Load() {
+		return false
+	}
+	worker := s.lastWorker.Load()
+	if inputAfter(s.lastPhysical.Load(), worker) {
+		return false
+	}
+	skew := int32(systemTick - worker)
+	return skew >= 0 && skew <= workerInputTickSkew
+}
+
 func (s *desktopInputState) physicalIdle() time.Duration {
 	system, ok := desktopLastInput()
 	if !ok {
 		return 0
 	}
-	if !s.initialized.Load() || inputAfter(system, s.lastSeen.Load()) {
+	if !s.initialized.Load() {
+		return desktopIdleSince(system)
+	}
+	if inputAfter(system, s.lastSeen.Load()) {
+		if s.withinWorkerSkew(system) {
+			recordLatestInput(&s.lastSeen, system)
+			return desktopIdleSince(s.lastPhysical.Load())
+		}
 		return desktopIdleSince(system)
 	}
 	return desktopIdleSince(s.lastPhysical.Load())
@@ -100,16 +125,58 @@ type desktopInputMonitor struct {
 	stopped chan struct{}
 	state   *desktopInputState
 	lease   atomic.Pointer[desktopLease]
+
+	controlMu          sync.Mutex
+	controlInFlight    bool
+	controlSettling    bool
+	controlStartTick   uint32
+	controlSettleJumps int
+	controlAnchorTick  uint32
+	hasControlAnchor   bool
 }
 
 func (m *desktopInputMonitor) observe(tick uint32, injected bool, reason string) {
 	recordLatestInput(&m.state.lastSeen, tick)
-	if !injected {
-		recordLatestInput(&m.state.lastPhysical, tick)
-		if lease := m.lease.Load(); lease != nil {
-			lease.yield(reason)
-		}
+	if injected {
+		recordLatestInput(&m.state.lastWorker, tick)
+		m.state.hasWorker.Store(true)
+		return
 	}
+	recordLatestInput(&m.state.lastPhysical, tick)
+	if lease := m.lease.Load(); lease != nil {
+		lease.yield(reason)
+	}
+}
+
+func (m *desktopInputMonitor) beginControlAction() {
+	now, _, _ := procGetTickCount.Call()
+	m.controlMu.Lock()
+	m.controlInFlight = true
+	m.controlSettling = false
+	m.controlStartTick = uint32(now)
+	m.controlSettleJumps = 0
+	m.hasControlAnchor = false
+	m.controlMu.Unlock()
+}
+
+func (m *desktopInputMonitor) enterControlSettle() {
+	now, _, _ := procGetTickCount.Call()
+	m.controlMu.Lock()
+	m.controlInFlight = false
+	m.controlSettling = true
+	m.controlAnchorTick = uint32(now)
+	m.hasControlAnchor = true
+	m.controlMu.Unlock()
+}
+
+func (m *desktopInputMonitor) endControlAction() {
+	now, _, _ := procGetTickCount.Call()
+	m.controlMu.Lock()
+	m.controlInFlight = false
+	m.controlSettling = false
+	m.controlAnchorTick = uint32(now)
+	m.hasControlAnchor = true
+	m.controlMu.Unlock()
 }
 
 func observedInputTick(tick uint32, worker bool) uint32 {
@@ -149,7 +216,56 @@ func (m *desktopInputMonitor) check() bool {
 }
 
 func (m *desktopInputMonitor) confirms(systemTick uint32, readOK bool) bool {
-	return readOK && !inputAfter(systemTick, m.state.lastSeen.Load())
+	if !readOK {
+		return false
+	}
+	if !inputAfter(systemTick, m.state.lastSeen.Load()) {
+		return true
+	}
+	if m.state.withinWorkerSkew(systemTick) {
+		recordLatestInput(&m.state.lastSeen, systemTick)
+		return true
+	}
+	if m.confirmsControlTick(systemTick) {
+		recordLatestInput(&m.state.lastSeen, systemTick)
+		return true
+	}
+	return false
+}
+
+func (m *desktopInputMonitor) confirmsControlTick(systemTick uint32) bool {
+	m.controlMu.Lock()
+	defer m.controlMu.Unlock()
+	if !m.controlInFlight && !m.controlSettling && !m.hasControlAnchor {
+		return false
+	}
+	if lease := m.lease.Load(); lease != nil && lease.initialInput != m.state.lastPhysical.Load() {
+		return false
+	}
+	if m.controlInFlight {
+		if int32(systemTick-m.controlStartTick) >= -workerInputTickSkew {
+			m.controlAnchorTick = systemTick
+			m.hasControlAnchor = true
+			return true
+		}
+		return false
+	}
+	if m.hasControlAnchor {
+		skew := int32(systemTick - m.controlAnchorTick)
+		if skew >= 0 && skew <= workerInputTickSkew {
+			return true
+		}
+	}
+	if m.controlSettling {
+		const maxControlSettleJumps = 2
+		if m.controlSettleJumps < maxControlSettleJumps {
+			m.controlSettleJumps++
+			m.controlAnchorTick = systemTick
+			m.hasControlAnchor = true
+			return true
+		}
+	}
+	return false
 }
 
 var monitorThreads sync.Map
@@ -233,9 +349,13 @@ func (b *windowsBackend) startInputMonitor() (*desktopInputMonitor, error) {
 		b.inputState.lastPhysical.Store(tick)
 		b.inputState.initialized.Store(true)
 	} else if inputAfter(tick, b.inputState.lastSeen.Load()) {
-		// While detached, input whose origin cannot be established is treated as user activity.
-		b.inputState.lastSeen.Store(tick)
-		b.inputState.lastPhysical.Store(tick)
+		if b.inputState.withinWorkerSkew(tick) {
+			recordLatestInput(&b.inputState.lastSeen, tick)
+		} else {
+			// While detached, input whose origin cannot be established is treated as user activity.
+			b.inputState.lastSeen.Store(tick)
+			b.inputState.lastPhysical.Store(tick)
+		}
 	}
 	m := &desktopInputMonitor{stopped: make(chan struct{}), state: &b.inputState}
 	ready := make(chan error, 1)
@@ -330,7 +450,7 @@ func (b *windowsBackend) StartLeaseMonitor(onYield func(string), expires time.Ti
 	return nil
 }
 
-func (b *windowsBackend) StopLeaseMonitor() string {
+func (b *windowsBackend) StopLeaseMonitor() (string, bool) {
 	b.monitorMu.Lock()
 	defer b.monitorMu.Unlock()
 	defer b.stopInputMonitor()
@@ -339,7 +459,7 @@ func (b *windowsBackend) StopLeaseMonitor() string {
 	b.hookState = nil
 	b.mu.Unlock()
 	if lease == nil {
-		return ""
+		return "", false
 	}
 	quiet := func() bool {
 		return lease.input.check() && lease.yieldReason.Load() == nil &&
@@ -351,12 +471,15 @@ func (b *windowsBackend) StopLeaseMonitor() string {
 			_ = sendMouseAbsolute(int(lease.initialPointer.X), int(lease.initialPointer.Y), 0, 0)
 		}
 	}
+	if tick, ok := desktopLastInput(); ok {
+		lease.input.confirms(tick, ok)
+	}
 	lease.input.lease.Store(nil)
 	_ = b.updateUsageOverlay(time.Time{})
 	if reason := lease.yieldReason.Load(); reason != nil {
-		return *reason
+		return *reason, false
 	}
-	return ""
+	return "", lease.focusRestoreFailed.Load()
 }
 
 func (b *windowsBackend) Close() {

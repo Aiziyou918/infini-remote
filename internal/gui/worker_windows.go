@@ -643,10 +643,21 @@ func (b *windowsBackend) ActCoordinate(snap *StoredSnapshot, screenX, screenY in
 	}
 
 	target := snapshotTarget(snap)
+	pointed := params.X != nil && params.Y != nil && params.Action != "key"
 	var activated bool
+	var directVisible bool
 	if snap.Captured.WindowHandle != 0 {
+		var canDirect func() bool
+		if pointed {
+			canDirect = func() bool {
+				if _, err := b.validatePoint(snap.Captured.WindowHandle, screenX, screenY); err != nil {
+					return false
+				}
+				return b.verifyPointImage(snap, *params.X, *params.Y) == nil
+			}
+		}
 		var err error
-		activated, err = b.activateDesktopTarget(target, lease, guard)
+		activated, directVisible, err = b.activateDesktopTargetForAction(target, lease, guard, canDirect)
 		if err != nil {
 			return err
 		}
@@ -660,7 +671,6 @@ func (b *windowsBackend) ActCoordinate(snap *StoredSnapshot, screenX, screenY in
 		}
 		return err
 	}
-	pointed := params.X != nil && params.Y != nil && params.Action != "key"
 	if pointed {
 		checkPoint := func() (uintptr, error) { return b.validatePoint(snap.Captured.WindowHandle, screenX, screenY) }
 		var hit uintptr
@@ -695,14 +705,32 @@ func (b *windowsBackend) ActCoordinate(snap *StoredSnapshot, screenX, screenY in
 	if err := guard(); err != nil {
 		return partial(err)
 	}
+	matchesTarget := func() bool {
+		fg, _, _ := procGetForegroundWindow.Call()
+		return fg != 0 && rootWindow(fg) == rootWindow(target)
+	}
 	switch params.Action {
 	case "move":
+		if directVisible {
+			lease.activated.Store(0)
+		}
 		lease.pointerUsed.Store(true)
 		return partial(sendMouseAbsolute(screenX, screenY, 0, 0))
 	case "click", "double_click", "right_click":
 		lease.pointerUsed.Store(true)
-		return partial(sendClick(screenX, screenY, params.Action))
+		if err := sendClick(screenX, screenY, params.Action); err != nil {
+			return partial(err)
+		}
+		if directVisible || (snap.Captured.WindowHandle == 0 && rootWindow(target) != rootWindow(lease.initialWindow)) {
+			// Give Windows a brief moment to process activation from the click so
+			// StopLeaseMonitor restores the previous foreground window reliably.
+			_ = waitForActivation(matchesTarget, guard, 150*time.Millisecond)
+		}
+		return nil
 	case "scroll":
+		if directVisible {
+			lease.activated.Store(0)
+		}
 		lease.pointerUsed.Store(true)
 		delta := params.ScrollDelta
 		if delta == 0 {
@@ -714,6 +742,11 @@ func (b *windowsBackend) ActCoordinate(snap *StoredSnapshot, screenX, screenY in
 			lease.pointerUsed.Store(true)
 			if err := sendClick(screenX, screenY, "click"); err != nil {
 				return partial(err)
+			}
+			if directVisible {
+				if err := waitForActivation(matchesTarget, guard, 350*time.Millisecond); err != nil {
+					return partial(partialGUIError(err, "the target was clicked to focus before typing", map[string]any{"clicked_to_focus": true}))
+				}
 			}
 			time.Sleep(25 * time.Millisecond)
 		}
@@ -1124,37 +1157,24 @@ func sendInputs(inputs []winInput) error {
 	return nil
 }
 
-func sendUnicodeText(units []uint16, progress *textInputProgress, check func() error) error {
-	unitsDelivered := 0
-	defer func() { progress.injected = completedTextRunes(units[:unitsDelivered]) }()
-	for unitsDelivered < len(units) {
-		if err := check(); err != nil {
-			return err
-		}
-		end := min(len(units), unitsDelivered+8)
-		if end < len(units) && units[end-1] >= 0xd800 && units[end-1] <= 0xdbff {
-			end++
-		}
-		inputs := make([]winInput, 0, 2*(end-unitsDelivered))
-		for _, unit := range units[unitsDelivered:end] {
-			inputs = append(inputs, keyboardInput(0, unit, keyEventUnicode), keyboardInput(0, unit, keyEventUnicode|keyEventKeyUp))
-		}
-		nextBatch := time.Now().Add(time.Duration(end-unitsDelivered) * 2 * time.Millisecond)
-		if err := sendInputs(inputs); err != nil {
-			var rpcErr *protocol.RPCError
-			if errors.As(err, &rpcErr) {
-				if events, ok := rpcErr.Details["events_delivered"].(uintptr); ok {
-					unitsDelivered += (int(events) + 1) / 2
-				}
-			}
-			return err
-		}
-		unitsDelivered = end
-		if unitsDelivered < len(units) {
-			time.Sleep(time.Until(nextBatch))
-		}
+func sendUnicodeBatch(units []uint16) (int, error) {
+	if len(units) == 0 {
+		return 0, nil
 	}
-	return nil
+	inputs := make([]winInput, 0, 2*len(units))
+	for _, unit := range units {
+		inputs = append(inputs, keyboardInput(0, unit, keyEventUnicode), keyboardInput(0, unit, keyEventUnicode|keyEventKeyUp))
+	}
+	if err := sendInputs(inputs); err != nil {
+		var rpcErr *protocol.RPCError
+		if errors.As(err, &rpcErr) {
+			if events, ok := rpcErr.Details["events_delivered"].(uintptr); ok {
+				return (int(events) + 1) / 2, err
+			}
+		}
+		return 0, err
+	}
+	return len(units), nil
 }
 
 func completedTextRunes(units []uint16) int {

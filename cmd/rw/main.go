@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"os"
 	"strings"
@@ -76,10 +77,13 @@ func main() {
 		printUsage()
 		return
 	default:
-		err = fmt.Errorf("unknown command %q", sub)
+		err = invalidParamsError(fmt.Sprintf("unknown command %q", sub), "Run rw --help to list supported commands.")
 	}
 
 	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return
+		}
 		emitError(cfg, err)
 		os.Exit(1)
 	}

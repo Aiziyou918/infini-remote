@@ -145,6 +145,9 @@ func cmdGUIWorker(args []string) error {
 	if *install || *uninstall {
 		return gui.ConfigureWorkerTask(ctx, sd, *install)
 	}
+	if exe, eerr := os.Executable(); eerr == nil {
+		platform.CleanupOldBootstrappedBinaries(exe)
+	}
 	ep, err := platform.GUIWorkerEndpoint(sd)
 	if err != nil {
 		return err

@@ -293,3 +293,80 @@ func TestManagedProcessPTY(t *testing.T) {
 		t.Fatalf("expected PTY_OK in output, got %q", out.String())
 	}
 }
+
+func TestCleanupOldBootstrappedBinaries(t *testing.T) {
+	// Windows-style .infini-remote/bin
+	winDir := filepath.Join(t.TempDir(), ".infini-remote", "bin")
+	if err := os.MkdirAll(winDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	currentWin := filepath.Join(winDir, "rwd-abcdef012345.exe")
+	oldWin1 := filepath.Join(winDir, "rwd-111111111111.exe")
+	oldWin2 := filepath.Join(winDir, "rwd-222222222222.exe")
+	keepNamed := filepath.Join(winDir, "rwd-windows-amd64.exe")
+	keepPlain := filepath.Join(winDir, "rwd.exe")
+	keepNote := filepath.Join(winDir, "notes.txt")
+	for _, f := range []string{currentWin, oldWin1, oldWin2, keepNamed, keepPlain, keepNote} {
+		if err := os.WriteFile(f, []byte("bin"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if removed := CleanupOldBootstrappedBinaries(currentWin); removed != 2 {
+		t.Fatalf("expected 2 old Windows rwd binaries removed, got %d", removed)
+	}
+	for _, gone := range []string{oldWin1, oldWin2} {
+		if _, err := os.Stat(gone); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to be removed, err=%v", gone, err)
+		}
+	}
+	for _, kept := range []string{currentWin, keepNamed, keepPlain, keepNote} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Fatalf("expected %s to remain, err=%v", kept, err)
+		}
+	}
+
+	// Unix-style .local/share/infini-remote/bin
+	unixDir := filepath.Join(t.TempDir(), ".local", "share", "infini-remote", "bin")
+	if err := os.MkdirAll(unixDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	currentUnix := filepath.Join(unixDir, "rwd-fedcba987654")
+	oldUnix := filepath.Join(unixDir, "rwd-000000000000")
+	keepUnix := filepath.Join(unixDir, "rwd-linux-amd64")
+	for _, f := range []string{currentUnix, oldUnix, keepUnix} {
+		if err := os.WriteFile(f, []byte("bin"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if removed := CleanupOldBootstrappedBinaries(currentUnix); removed != 1 {
+		t.Fatalf("expected 1 old Unix rwd binary removed, got %d", removed)
+	}
+	if _, err := os.Stat(oldUnix); !os.IsNotExist(err) {
+		t.Fatalf("expected %s to be removed", oldUnix)
+	}
+	if _, err := os.Stat(currentUnix); err != nil {
+		t.Fatalf("expected %s to remain", currentUnix)
+	}
+	if _, err := os.Stat(keepUnix); err != nil {
+		t.Fatalf("expected %s to remain", keepUnix)
+	}
+
+	// Unrelated directory must never be touched.
+	otherDir := filepath.Join(t.TempDir(), "custom", "bin")
+	if err := os.MkdirAll(otherDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	curOther := filepath.Join(otherDir, "rwd-abcdef012345.exe")
+	oldOther := filepath.Join(otherDir, "rwd-111111111111.exe")
+	for _, f := range []string{curOther, oldOther} {
+		if err := os.WriteFile(f, []byte("bin"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if removed := CleanupOldBootstrappedBinaries(curOther); removed != 0 {
+		t.Fatalf("expected 0 removed outside bootstrapped dir, got %d", removed)
+	}
+	if _, err := os.Stat(oldOther); err != nil {
+		t.Fatalf("file outside bootstrapped dir was removed")
+	}
+}

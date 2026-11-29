@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"runtime"
 	"sync"
 	"time"
@@ -301,6 +302,9 @@ func (m *Manager) dialWorkerForObserve(ctx context.Context, endpoint string) (ne
 	}
 	status, err = m.pingWorker(ctx, endpoint)
 	if err == nil && isCurrent(status) {
+		if exe, eerr := os.Executable(); eerr == nil {
+			platform.CleanupOldBootstrappedBinaries(exe)
+		}
 		return conn, nil
 	}
 	_ = conn.Close()

@@ -61,6 +61,6 @@ func (s *stubBackend) StartLeaseMonitor(onHumanYield func(reason string), expire
 	return fmt.Errorf("lease monitor unsupported on %s", runtime.GOOS)
 }
 
-func (s *stubBackend) StopLeaseMonitor() string { return "" }
+func (s *stubBackend) StopLeaseMonitor() (string, bool) { return "", false }
 
 func (s *stubBackend) Close() {}
