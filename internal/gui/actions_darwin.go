@@ -262,6 +262,14 @@ func (b *darwinBackend) ActControl(snap *StoredSnapshot, ctrl *StoredControl, pa
 	if params.Action == "restore" || params.Action == "maximize" {
 		return "window_api", err
 	}
+	if err == nil {
+		settle := 200 * time.Millisecond
+		if params.Action == "type" || params.Action == "set_text" {
+			settle = 50 * time.Millisecond
+		}
+		_, err = waitForMacInput(checkLease, nil, settle)
+		err = partialGUIError(err, "the macOS control action was submitted before the desktop was interrupted", nil)
+	}
 	return "control_api", err
 }
 
@@ -427,7 +435,7 @@ func macPointUnchanged(before, after image.Image, x, y int) bool {
 	return changed*10 < region.Dx()*region.Dy()*3
 }
 
-func (b *darwinBackend) ActCoordinate(snap *StoredSnapshot, x, y int, params protocol.GUIActParams, progress *textInputProgress, checkLease func() error) error {
+func (b *darwinBackend) ActCoordinate(snap *StoredSnapshot, x, y int, params protocol.GUIActParams, progress *textInputProgress, checkLease func() error) (err error) {
 	if err := b.ValidateInput(snap, x, y, params); err != nil {
 		return err
 	}
@@ -440,20 +448,22 @@ func (b *darwinBackend) ActCoordinate(snap *StoredSnapshot, x, y int, params pro
 	text := normalizeControlText(params.Text)
 	multiline := strings.ContainsRune(text, '\n')
 	var textArea unsafe.Pointer
-	if params.X != nil && params.Y != nil {
-		hitsWindow := func() bool {
-			return C.ir_window_at(target, title, C.int(x), C.int(y)) != 0 && C.ir_usage_button_at(C.int(x), C.int(y)) == 0
+	pointed := params.X != nil && params.Y != nil
+	hitsWindow := func() bool {
+		return C.ir_window_at(target, title, C.int(x), C.int(y)) != 0 && C.ir_usage_button_at(C.int(x), C.int(y)) == 0
+	}
+	activated := false
+	defer func() {
+		if activated && err != nil {
+			err = partialGUIError(err, "the macOS target was brought forward before the action was interrupted", map[string]any{"activated": true})
 		}
+	}()
+	if pointed {
 		if !hitsWindow() && snap.Captured.WindowHandle != 0 && C.ir_keyboard_target(target, title) == 0 {
-			if err := macInputGuard(checkLease); err != nil {
+			if err := b.focusMacTarget(target, title, checkLease); err != nil {
 				return err
 			}
-			if err := b.macActionError(C.ir_focus_target(target, title)); err != nil {
-				return err
-			}
-			if err := awaitMacFocus(target, title, checkLease); err != nil {
-				return err
-			}
+			activated = true
 		}
 		if !hitsWindow() {
 			return protocol.StaleGUIRefError("the input point is covered or no longer belongs to the observed window", nil)
@@ -477,14 +487,13 @@ func (b *darwinBackend) ActCoordinate(snap *StoredSnapshot, x, y int, params pro
 	}
 
 	if action, ok := macMouseActions[params.Action]; ok {
-		delta := params.ScrollDelta
-		if delta == 0 {
-			delta = 120
+		if action == C.IR_MOUSE_SCROLL {
+			return macScroll(x, y, params.ScrollDelta, hitsWindow, checkLease)
 		}
-		if params.Action == "click" || params.Action == "double_click" || params.Action == "right_click" {
+		if action != C.IR_MOUSE_MOVE {
 			C.ir_note_activation(target.pid)
 		}
-		posted := C.ir_emit_mouse(action, C.int(x), C.int(y), C.int(max(-10000, min(delta, 10000))))
+		posted := C.ir_emit_mouse(action, C.int(x), C.int(y), 0)
 		if posted < 0 {
 			return protocol.OutcomeUnknownError("only part of the macOS mouse action was posted", nil)
 		}
@@ -494,16 +503,26 @@ func (b *darwinBackend) ActCoordinate(snap *StoredSnapshot, x, y int, params pro
 			}
 			return macBusy()
 		}
+		if action != C.IR_MOUSE_MOVE {
+			_, err := waitForMacInput(checkLease, nil, 150*time.Millisecond)
+			return partialGUIError(err, "the macOS click was submitted before the desktop was interrupted", nil)
+		}
 		return nil
 	}
 
 	if params.Action == "focus" {
-		if err := b.macActionError(C.ir_focus_target(target, title)); err != nil {
+		return b.focusMacTarget(target, title, checkLease)
+	}
+	if (params.Action == "key" || !pointed) && snap.Captured.WindowHandle != 0 && C.ir_keyboard_target(target, title) == 0 {
+		if err := b.focusMacTarget(target, title, checkLease); err != nil {
 			return err
 		}
-		return awaitMacFocus(target, title, checkLease)
+		activated = true
+		if pointed && !hitsWindow() {
+			return protocol.StaleGUIRefError("the observed macOS window no longer owns the point after activation", nil)
+		}
 	}
-	if params.Action == "type" && params.X != nil {
+	if params.Action == "type" && pointed {
 		C.ir_note_activation(target.pid)
 		posted := C.ir_emit_mouse(C.IR_MOUSE_CLICK, C.int(x), C.int(y), 0)
 		if posted < 0 {
@@ -516,7 +535,7 @@ func (b *darwinBackend) ActCoordinate(snap *StoredSnapshot, x, y int, params pro
 			return macTypeMultiline(target, title, text, textArea, progress, checkLease)
 		}
 		if err := awaitMacFocus(target, title, checkLease); err != nil {
-			return protocol.OutcomeUnknownError("the Mac click was posted but keyboard focus could not be confirmed", nil)
+			return partialGUIError(err, "the macOS click was submitted before keyboard focus could be confirmed", nil)
 		}
 	}
 	if C.ir_keyboard_target(target, title) == 0 {
@@ -527,13 +546,17 @@ func (b *darwinBackend) ActCoordinate(snap *StoredSnapshot, x, y int, params pro
 		if err != nil {
 			return err
 		}
+		if err := macInputGuard(checkLease); err != nil {
+			return err
+		}
 		if C.ir_emit_key(C.uint16_t(key), C.uint64_t(flags), nil, 0) == 0 {
 			if err := macInputGuard(checkLease); err != nil {
 				return err
 			}
 			return macBusy()
 		}
-		return nil
+		_, err = waitForMacInput(checkLease, nil, 200*time.Millisecond)
+		return partialGUIError(err, "the macOS shortcut was submitted before the desktop was interrupted", nil)
 	}
 
 	progress.verification = protocol.GUITextUnavailable
@@ -541,6 +564,72 @@ func (b *darwinBackend) ActCoordinate(snap *StoredSnapshot, x, y int, params pro
 		return macTypeSegment(target, title, text, nil, false, progress, checkLease)
 	}
 	return macTypeMultiline(target, title, text, nil, progress, checkLease)
+}
+
+func (b *darwinBackend) focusMacTarget(target C.struct_ir_target_window, title *C.char, checkLease func() error) error {
+	if err := macInputGuard(checkLease); err != nil {
+		return err
+	}
+	if C.ir_keyboard_target(target, title) != 0 {
+		return nil
+	}
+	if err := b.macActionError(C.ir_focus_target(target, title)); err != nil {
+		return err
+	}
+	return partialGUIError(awaitMacFocus(target, title, checkLease), "macOS accepted a request to focus the target window", nil)
+}
+
+func macScroll(x, y, delta int, hitsWindow func() bool, checkLease func() error) (err error) {
+	xpos, ypos := C.int(x), C.int(y)
+	pointerAt := func() bool { return C.ir_pointer_at(xpos, ypos) != 0 }
+	if !pointerAt() {
+		if C.ir_emit_mouse(C.IR_MOUSE_MOVE, xpos, ypos, 0) == 0 {
+			if err := macInputGuard(checkLease); err != nil {
+				return err
+			}
+			return macBusy()
+		}
+		defer func() {
+			err = partialGUIError(err, "the macOS pointer was moved before scrolling completed", nil)
+		}()
+		positioned, err := waitForMacInput(checkLease, pointerAt, 120*time.Millisecond)
+		if err != nil {
+			return err
+		}
+		if !positioned {
+			return protocol.OutcomeUnknownError("macOS did not confirm the pointer position for scrolling", nil)
+		}
+	}
+	if !hitsWindow() || !pointerAt() {
+		return protocol.StaleGUIRefError("the macOS scroll point is no longer on the observed window", nil)
+	}
+	if err := macInputGuard(checkLease); err != nil {
+		return err
+	}
+	if C.ir_emit_mouse(C.IR_MOUSE_SCROLL, xpos, ypos, C.int(macScrollLines(delta))) == 0 {
+		if err := macInputGuard(checkLease); err != nil {
+			return err
+		}
+		return macBusy()
+	}
+	_, err = waitForMacInput(checkLease, nil, 100*time.Millisecond)
+	return partialGUIError(err, "the macOS scroll event was submitted before the desktop was interrupted", nil)
+}
+
+func macScrollLines(delta int) int {
+	// The protocol uses Windows wheel deltas. One detent (120) is three lines.
+	if delta == 0 {
+		return -3
+	}
+	const deltaPerLine = 40
+	lines := min(250, max(-250, delta/deltaPerLine))
+	if lines == 0 && delta < 0 {
+		return -1
+	}
+	if lines == 0 {
+		return 1
+	}
+	return lines
 }
 
 func macTextExpectation(target C.struct_ir_target_window, title *C.char, text string, multiline bool, previous unsafe.Pointer) unsafe.Pointer {
@@ -681,17 +770,28 @@ func macPartialText(err error, progress *textInputProgress) error {
 }
 
 func awaitMacFocus(target C.struct_ir_target_window, title *C.char, checkLease func() error) error {
-	deadline := time.Now().Add(500 * time.Millisecond)
-	for time.Now().Before(deadline) {
-		if err := macInputGuard(checkLease); err != nil {
-			return err
-		}
-		if C.ir_keyboard_target(target, title) != 0 {
-			return nil
-		}
-		time.Sleep(20 * time.Millisecond)
+	focused, err := waitForMacInput(checkLease, func() bool { return C.ir_keyboard_target(target, title) != 0 }, 500*time.Millisecond)
+	if err != nil || focused {
+		return err
 	}
 	return protocol.OutcomeUnknownError("macOS did not focus the observed window", nil)
+}
+
+func waitForMacInput(checkLease func() error, ready func() bool, duration time.Duration) (bool, error) {
+	deadline := time.Now().Add(duration)
+	for {
+		if err := macInputGuard(checkLease); err != nil {
+			return false, err
+		}
+		if ready != nil && ready() {
+			return true, nil
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return false, nil
+		}
+		time.Sleep(min(remaining, 15*time.Millisecond))
+	}
 }
 
 var macKeys = map[string]uint16{

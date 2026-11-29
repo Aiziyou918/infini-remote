@@ -2,6 +2,7 @@
 
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
+#include <math.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <time.h>
@@ -63,7 +64,8 @@ int ir_input_idle(void) {
 
 static CGEventRef observeEvent(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *context) {
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
-        if (atomic_exchange(&monitorState, IR_MONITOR_FAILED) == IR_MONITOR_ACTIVE && yieldHandle != 0) {
+        int previous = atomic_exchange(&monitorState, IR_MONITOR_FAILED);
+        if ((previous == IR_MONITOR_ACTIVE || previous == IR_MONITOR_RESTORING) && yieldHandle != 0) {
             irDarwinInputYield(yieldHandle, IR_MONITOR_FAILED);
         }
         return event;
@@ -73,9 +75,12 @@ static CGEventRef observeEvent(CGEventTapProxy proxy, CGEventType type, CGEventR
         return event;
     }
     atomic_store(&lastInput, uptimeNanos());
-    int active = IR_MONITOR_ACTIVE;
-    if (atomic_compare_exchange_strong(&monitorState, &active, IR_MONITOR_HUMAN) && yieldHandle != 0) {
-        irDarwinInputYield(yieldHandle, IR_MONITOR_HUMAN);
+    int state = atomic_load(&monitorState);
+    while (state == IR_MONITOR_ACTIVE || state == IR_MONITOR_RESTORING) {
+        if (atomic_compare_exchange_strong(&monitorState, &state, IR_MONITOR_HUMAN)) {
+            if (yieldHandle != 0) irDarwinInputYield(yieldHandle, IR_MONITOR_HUMAN);
+            break;
+        }
     }
     return event;
 }
@@ -152,28 +157,55 @@ void ir_note_activation(int pid) {
     atomic_store(&activatedPID, pid);
 }
 
+static BOOL inputStillQuiet(void) {
+    return ir_get_monitor_state() == IR_MONITOR_RESTORING && ir_input_idle();
+}
+
+static BOOL restoreInputFocus(pid_t original, id window, pid_t activated) {
+    pid_t front = ir_frontmost_pid();
+    // An unrelated app may already have taken focus. Leave it alone.
+    if (front != original && front != activated) return NO;
+    if (!inputStillQuiet()) return NO;
+    if (front != original && !ir_activate_input_app(original, IR_MONITOR_RESTORING)) return NO;
+    for (int attempt = 0; attempt < 10 && inputStillQuiet(); attempt++) {
+        if (ir_frontmost_pid() == original) break;
+        usleep(15000);
+    }
+    if (!inputStillQuiet() || ir_frontmost_pid() != original) return NO;
+    if (window == nil) return YES;
+    id focused = focusedWindow(original);
+    if (focused != nil && CFEqual((__bridge CFTypeRef)focused, (__bridge CFTypeRef)window)) return YES;
+    if (!inputStillQuiet() || ir_frontmost_pid() != original ||
+        AXUIElementPerformAction((__bridge AXUIElementRef)window, kAXRaiseAction) != kAXErrorSuccess) return NO;
+    for (int attempt = 0; attempt < 10 && inputStillQuiet(); attempt++) {
+        if (ir_frontmost_pid() != original) return NO;
+        focused = focusedWindow(original);
+        if (focused != nil && CFEqual((__bridge CFTypeRef)focused, (__bridge CFTypeRef)window)) return YES;
+        usleep(15000);
+    }
+    return NO;
+}
+
 enum ir_monitor_state ir_stop_input_monitor(int *focus_failed) {
+    int active = IR_MONITOR_ACTIVE;
+    atomic_compare_exchange_strong(&monitorState, &active, IR_MONITOR_RESTORING);
     __block enum ir_monitor_state previous;
-    __block BOOL restoreFailed = NO;
+    __block pid_t original = 0;
+    __block id window = nil;
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        original = initialApp == nil ? 0 : initialApp.processIdentifier;
+        window = initialWindow;
+    });
+    pid_t activated = atomic_load(&activatedPID);
+    BOOL restoreFailed = original > 0 && activated > 0 && inputStillQuiet() &&
+                         !restoreInputFocus(original, window, activated);
     dispatch_sync(dispatch_get_main_queue(), ^{
         previous = atomic_exchange(&monitorState, IR_MONITOR_OFF);
-        if (previous == IR_MONITOR_ACTIVE && ir_input_idle()) {
-            pid_t active = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
-            if (initialApp != nil && active == atomic_load(&activatedPID)) {
-                if (active != initialApp.processIdentifier) {
-                    restoreFailed = ![initialApp activateWithOptions:0];
-                }
-                id focused = focusedWindow(initialApp.processIdentifier);
-                if (!restoreFailed && initialWindow != nil &&
-                    (focused == nil || !CFEqual((__bridge CFTypeRef)focused, (__bridge CFTypeRef)initialWindow)) &&
-                    ir_input_idle()) {
-                    restoreFailed = AXUIElementPerformAction((__bridge AXUIElementRef)initialWindow, kAXRaiseAction) != kAXErrorSuccess;
-                }
-            }
-            if (atomic_load(&movedPointer) && ir_input_idle()) {
+        if (previous == IR_MONITOR_RESTORING && ir_input_idle()) {
+            if (atomic_load(&movedPointer)) {
                 CGWarpMouseCursorPosition(initialPointer);
             }
-        } else if (previous == IR_MONITOR_ACTIVE) {
+        } else if (previous == IR_MONITOR_RESTORING) {
             previous = IR_MONITOR_HUMAN;
         }
         initialApp = nil;
@@ -222,7 +254,7 @@ int ir_emit_mouse(enum ir_mouse_action action, int x, int y, int scroll) {
     int delivered = 0;
     if (action == IR_MOUSE_SCROLL || action == IR_MOUSE_MOVE) {
         CGEventRef event = action == IR_MOUSE_SCROLL ?
-            CGEventCreateScrollWheelEvent(source, kCGScrollEventUnitPixel, 1, scroll) :
+            CGEventCreateScrollWheelEvent(source, kCGScrollEventUnitLine, 1, scroll) :
             CGEventCreateMouseEvent(source, kCGEventMouseMoved, point, kCGMouseButtonLeft);
         if (event != NULL) {
             CGEventSetLocation(event, point);
@@ -257,6 +289,14 @@ int ir_emit_mouse(enum ir_mouse_action action, int x, int y, int scroll) {
     }
     CFRelease(source);
     return delivered;
+}
+
+int ir_pointer_at(int x, int y) {
+    CGEventRef event = CGEventCreate(NULL);
+    if (event == NULL) return 0;
+    CGPoint pointer = CGEventGetLocation(event);
+    CFRelease(event);
+    return fabs(pointer.x - x) <= 1 && fabs(pointer.y - y) <= 1;
 }
 
 int ir_emit_key(uint16_t key, uint64_t flags, const uint16_t *text, size_t length) {

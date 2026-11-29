@@ -720,6 +720,28 @@ func (w *Worker) Act(params protocol.GUIActParams) (*protocol.GUIActResult, []by
 	return w.finishAct(snap, params, mechanism, true, usageID, progress, focusRestoreFailed)
 }
 
+func partialGUIError(err error, description string, details map[string]any) error {
+	if err == nil {
+		return nil
+	}
+	if details == nil {
+		details = make(map[string]any)
+	}
+	var rpcErr *protocol.RPCError
+	details["partial"] = true
+	if errors.As(err, &rpcErr) {
+		for key, value := range rpcErr.Details {
+			details[key] = value
+		}
+		state := rpcErr.SideEffectState
+		if state == protocol.SideEffectNone {
+			state = protocol.SideEffectApplied
+		}
+		return protocol.NewError(rpcErr.Code, false, state, description+": "+rpcErr.Message, rpcErr.RecoveryHint, details)
+	}
+	return protocol.OutcomeUnknownError(description+": "+err.Error(), details)
+}
+
 func (w *Worker) startActionLease(snap *StoredSnapshot, usageID string, duration int64, validate func() error) (uint64, bool, func() error, error) {
 	generation, acquired, err := w.acquireLease(protocol.GUILeaseParams{DurationMs: duration, UsageID: usageID}, func() error {
 		if w.SessionEpoch() != snap.SessionEpoch {

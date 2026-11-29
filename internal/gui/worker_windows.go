@@ -794,28 +794,6 @@ func (b *windowsBackend) ActCoordinate(snap *StoredSnapshot, screenX, screenY in
 	return nil
 }
 
-func partialGUIError(err error, description string, details map[string]any) error {
-	if err == nil {
-		return nil
-	}
-	if details == nil {
-		details = make(map[string]any)
-	}
-	var rpcErr *protocol.RPCError
-	details["partial"] = true
-	if errors.As(err, &rpcErr) {
-		for key, value := range rpcErr.Details {
-			details[key] = value
-		}
-		state := rpcErr.SideEffectState
-		if state == protocol.SideEffectNone {
-			state = protocol.SideEffectApplied
-		}
-		return protocol.NewError(rpcErr.Code, false, state, description+": "+rpcErr.Message, rpcErr.RecoveryHint, details)
-	}
-	return protocol.OutcomeUnknownError(description+": "+err.Error(), details)
-}
-
 func (b *windowsBackend) checkUIPI(hwnd uintptr) error {
 	if b.selfElevated || hwnd == 0 {
 		return nil

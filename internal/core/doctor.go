@@ -73,6 +73,15 @@ func buildDoctorReport(ctx context.Context, stateDir string, startedAt time.Time
 		Status:  guiStatus,
 		Message: fmt.Sprintf("[%s] %s", guiObs.State, guiObs.Reason),
 	})
+	inputStatus := "OK"
+	if guiInp.State != protocol.CapAvailable {
+		inputStatus = "WARN"
+	}
+	checks = append(checks, protocol.DoctorCheck{
+		Name:    "gui_input",
+		Status:  inputStatus,
+		Message: fmt.Sprintf("[%s] %s", guiInp.State, guiInp.Reason),
+	})
 	if includeGUITask && gui.SupportsOnDemandWorker() {
 		checks = append(checks, protocol.DoctorCheck{Name: "gui_worker_task", Status: "INFO", Message: guiMgr.LaunchStatus(ctx)})
 	}

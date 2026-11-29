@@ -39,3 +39,13 @@ func TestMacKeyChord(t *testing.T) {
 		}
 	}
 }
+
+func TestMacScrollLines(t *testing.T) {
+	for _, tc := range []struct{ delta, lines int }{
+		{0, -3}, {-120, -3}, {120, 3}, {-240, -6}, {1, 1}, {-1, -1}, {20000, 250}, {-20000, -250},
+	} {
+		if got := macScrollLines(tc.delta); got != tc.lines {
+			t.Errorf("macScrollLines(%d) = %d, want %d", tc.delta, got, tc.lines)
+		}
+	}
+}

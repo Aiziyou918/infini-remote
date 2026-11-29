@@ -259,10 +259,37 @@ int ir_find_minimized_window(const char *title, int exact_only, struct ir_captur
     }
 }
 
+int ir_frontmost_pid(void) {
+    __block pid_t pid = 0;
+    void (^read)(void) = ^{ pid = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier; };
+    if (NSThread.isMainThread) read();
+    else dispatch_sync(dispatch_get_main_queue(), read);
+    return pid;
+}
+
+int ir_activate_input_app(int pid, enum ir_monitor_state required_state) {
+    @autoreleasepool {
+        if (ir_get_monitor_state() != required_state) return 0;
+        if (ir_frontmost_pid() == pid) return 1;
+        id application = axApplication(pid);
+        if (ir_get_monitor_state() != required_state) return 0;
+        if (AXUIElementSetAttributeValue((__bridge AXUIElementRef)application, kAXFrontmostAttribute, kCFBooleanTrue) == kAXErrorSuccess) {
+            return 1;
+        }
+        __block BOOL accepted = NO;
+        dispatch_sync(dispatch_get_main_queue(), ^{
+            if (ir_get_monitor_state() == required_state) {
+                NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+                accepted = [app activateWithOptions:0];
+            }
+        });
+        return accepted;
+    }
+}
+
 int ir_keyboard_target(struct ir_target_window target, const char *title) {
     @autoreleasepool {
-        if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != target.pid ||
-            !ir_window_valid(target)) {
+        if (ir_frontmost_pid() != target.pid || !ir_window_valid(target)) {
             return 0;
         }
         id application = axApplication(target.pid);
@@ -280,12 +307,8 @@ enum ir_action_status ir_focus_target(struct ir_target_window target, const char
         if (ir_get_monitor_state() != IR_MONITOR_ACTIVE) {
             return IR_ACTION_BUSY;
         }
-        NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:target.pid];
-        if (app == nil) {
-            return IR_ACTION_STALE;
-        }
         ir_note_activation(target.pid);
-        if (![app activateWithOptions:0]) {
+        if (!ir_activate_input_app(target.pid, IR_MONITOR_ACTIVE)) {
             return IR_ACTION_UNVERIFIED;
         }
         if (ir_get_monitor_state() != IR_MONITOR_ACTIVE) {

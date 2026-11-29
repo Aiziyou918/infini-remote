@@ -75,6 +75,7 @@ int ir_window_minimized(struct ir_target_window target, const char *title);
 int ir_find_minimized_window(const char *title, int exact_only, struct ir_capture_result *capture);
 int ir_window_at(struct ir_target_window target, const char *title, int x, int y);
 int ir_keyboard_target(struct ir_target_window target, const char *title);
+int ir_frontmost_pid(void);
 enum ir_action_status ir_focus_target(struct ir_target_window target, const char *title);
 void *ir_ax_text_area_at(struct ir_target_window target, const char *title, int x, int y);
 void *ir_ax_expected_text(struct ir_target_window target, const char *title, const char *text, int multiline, void *previous);
@@ -99,6 +100,7 @@ enum ir_monitor_state {
     IR_MONITOR_OFF,
     IR_MONITOR_WAITING,
     IR_MONITOR_ACTIVE,
+    IR_MONITOR_RESTORING,
     IR_MONITOR_HUMAN,
     IR_MONITOR_FAILED,
 };
@@ -108,7 +110,9 @@ int ir_input_idle(void);
 int ir_start_input_monitor(void);
 int ir_arm_input_monitor(uintptr_t handle);
 enum ir_monitor_state ir_get_monitor_state(void);
+int ir_activate_input_app(int pid, enum ir_monitor_state required_state);
 enum ir_monitor_state ir_stop_input_monitor(int *focus_failed);
 int ir_emit_mouse(enum ir_mouse_action action, int x, int y, int scroll);
+int ir_pointer_at(int x, int y);
 int ir_emit_key(uint16_t key, uint64_t flags, const uint16_t *text, size_t length);
 void ir_note_activation(int pid);
