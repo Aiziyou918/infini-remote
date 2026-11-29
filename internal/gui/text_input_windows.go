@@ -19,7 +19,6 @@ const (
 	textInputDrain          = 200 * time.Millisecond
 	textBackpressureDrain   = 350 * time.Millisecond
 	textRestoreHeadroom     = 300 * time.Millisecond
-	textMaxInFlightRunes    = 24
 	textReadbackTimeout     = 2500 * time.Millisecond
 	textReadbackQuiet       = 300 * time.Millisecond
 	textNewlineAckTimeout   = 350 * time.Millisecond

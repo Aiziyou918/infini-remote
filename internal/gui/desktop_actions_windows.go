@@ -6,10 +6,7 @@ import (
 	"bytes"
 	"errors"
 	"image"
-	"os"
 	"runtime"
-	"strconv"
-	"sync"
 	"time"
 	"unsafe"
 
@@ -59,13 +56,6 @@ func windowRect(hwnd uintptr) (winRect, bool) {
 	r, _, _ := procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&bounds)))
 	return bounds, r != 0 && bounds.Right > bounds.Left && bounds.Bottom > bounds.Top
 }
-
-var fullscreenIdleThreshold = sync.OnceValue(func() time.Duration {
-	if seconds, err := strconv.Atoi(os.Getenv("RW_GUI_FULLSCREEN_IDLE_SECONDS")); err == nil && seconds > 0 && seconds <= 86400 {
-		return time.Duration(seconds) * time.Second
-	}
-	return 5 * time.Minute
-})
 
 const (
 	notificationNotPresent = 1

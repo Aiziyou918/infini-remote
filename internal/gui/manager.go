@@ -136,7 +136,7 @@ func (m *Manager) LaunchStatus(ctx context.Context) string {
 	if err != nil {
 		return err.Error()
 	}
-	return workerLaunchStatus(ctx, endpoint)
+	return workerLaunchStatus(ctx, endpoint, m.stateDir)
 }
 
 func (m *Manager) Observe(ctx context.Context, params protocol.GUIObserveParams) (*protocol.GUIObserveResult, error) {
@@ -337,6 +337,9 @@ func (m *Manager) dialWorkerForObserve(ctx context.Context, endpoint string) (ne
 	}
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
+	}
+	if err := validateWorkerRefresh(ctx, m.stateDir); err != nil {
+		return nil, err
 	}
 	if err == nil && status.Managed {
 		if err := m.shutdownManagedWorker(ctx, endpoint); err != nil {

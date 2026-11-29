@@ -49,4 +49,8 @@ macOS 14 或更新版本可使用原生 worker。用 macOS SDK 和 `MACOSX_DEPLO
 
 首次 `rw gui observe <host>` 会显示桌面使用提示。可以用 `rw gui begin <host>` 显式开始，用 `rw gui end <host> --usage-id <id>` 结束。真人从桌面提示上结束使用后，需要重新执行 `begin` 才能继续观察。
 
+macOS 锁屏时暂停截图和输入。安全输入开启时暂停远程键鼠输入。切换离开全屏前台窗口需要桌面空闲至少五分钟，可通过桌面工作进程的 `RW_GUI_FULLSCREEN_IDLE_SECONDS` 调整。前台应用请求保持显示器唤醒时，远程桌面操作会暂停。
+
+使用 launchd 用户服务托管 macOS 的 `rwd serve` 时，可在服务环境里把 `RWD_LAUNCHD_LABEL` 设为该服务的标签。`rw doctor` 核对服务的 PID 与当前服务器一致后，才会报告该托管模式支持 SSH 断线后的任务存活。macOS SSH 回归可通过 `RW_SSH_MACOS`、`RW_SSH_MACOS_RWD` 和 `RW_SSH_MACOS_STATE_DIR` 指定测试实例。设置 `RW_SSH_MACOS_WINDOW` 可额外测试指定窗口的截图。
+
 Linux → Windows 的桌面工具调用流程、截图坐标约定和首轮实机验收见[桌面控制可行性评估](docs/desktop-feasibility.md)。

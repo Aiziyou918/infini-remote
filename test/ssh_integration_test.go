@@ -20,6 +20,72 @@ import (
 	"github.com/infini-remote/infini-remote/pkg/transport"
 )
 
+// Use a separate state directory, or a deliberately registered launchd test service.
+func TestMacSSHJobSurvivalAndGUI(t *testing.T) {
+	host, binary, state := os.Getenv("RW_SSH_MACOS"), os.Getenv("RW_SSH_MACOS_RWD"), os.Getenv("RW_SSH_MACOS_STATE_DIR")
+	if host == "" || binary == "" || state == "" {
+		t.Skip("set RW_SSH_MACOS, RW_SSH_MACOS_RWD and RW_SSH_MACOS_STATE_DIR for a macOS test instance")
+	}
+	args := []string{"-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=yes"}
+	if cfg := os.Getenv("RW_SSH_CONFIG"); cfg != "" {
+		args = append(args, "-F", cfg)
+	}
+	opts := transport.DialOptions{Host: host, SSHArgs: args, RemoteRWDBin: binary, StateDir: state}
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+	sess, err := transport.Dial(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	var doctor protocol.DoctorReport
+	if err := sess.Call(ctx, "system.doctor", nil, &doctor); err != nil || doctor.Info.OS != "darwin" {
+		t.Fatalf("doctor did not reach macOS: %s, %v", doctor.Info.OS, err)
+	}
+	if mode := os.Getenv("RW_SSH_MACOS_EXPECT_MODE"); mode != "" {
+		if doctor.Info.RunMode != mode || doctor.Info.Capabilities.JobSurvival.State != protocol.CapAvailable {
+			t.Fatalf("expected verified service mode %q, got %q: %+v", mode, doctor.Info.RunMode, doctor.Info.Capabilities.JobSurvival)
+		}
+	}
+	var started protocol.JobStartResult
+	if err := sess.Call(ctx, "job.start", protocol.JobStartParams{
+		RequestID: uuid.NewString(), Command: "printf BEFORE_DISCONNECT; /bin/sleep 3; printf AFTER_DISCONNECT",
+	}, &started); err != nil || started.Job.State != protocol.JobStateRunning {
+		t.Fatalf("start background job: %+v, %v", started, err)
+	}
+	_ = sess.Close()
+	sess, err = transport.Dial(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	var finished protocol.JobStartResult
+	if err := sess.Call(ctx, "job.wait", protocol.JobWaitParams{JobID: started.Job.JobID, WaitTimeoutMs: 12000}, &finished); err != nil ||
+		finished.Job.State != protocol.JobStateSucceeded || finished.Job.PID <= 0 || (started.Job.PID != 0 && finished.Job.PID != started.Job.PID) ||
+		!strings.Contains(finished.StdoutTail, "BEFORE_DISCONNECTAFTER_DISCONNECT") {
+		t.Fatalf("macOS job did not survive SSH disconnect: %+v, %v", finished, err)
+	}
+	if title := os.Getenv("RW_SSH_MACOS_WINDOW"); title != "" {
+		var usage protocol.GUILeaseStatus
+		if err := sess.Call(ctx, "gui.use_begin", protocol.GUILeaseParams{}, &usage); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := sess.Call(ctx, "gui.use_end", protocol.GUILeaseParams{UsageID: usage.UsageID}, nil); err != nil {
+				t.Errorf("end macOS desktop use: %v", err)
+			}
+		}()
+		var obs protocol.GUIObserveResult
+		if err := sess.Call(ctx, "gui.observe", protocol.GUIObserveParams{UsageID: usage.UsageID, WindowTitle: title, Format: "png"}, &obs); err != nil {
+			t.Fatalf("observe the macOS test window: %v", err)
+		}
+		image, hash, err := transport.DownloadGUIImage(sess, obs.ImageToken)
+		if err != nil || len(image) == 0 || hash != obs.ImageSHA256 || obs.WindowBounds == nil || obs.DPIScale <= 0 || obs.ScreenBounds.W < obs.WindowBounds.W {
+			t.Fatalf("invalid window capture or metadata: %+v, %v", obs, err)
+		}
+	}
+}
+
 // The aliases must use key authentication and a Windows account suitable for integration tests.
 func TestWindowsSSHBootstrapAndJobSurvival(t *testing.T) {
 	for _, tc := range []struct {

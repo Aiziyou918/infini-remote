@@ -10,9 +10,12 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/infini-remote/infini-remote/pkg/protocol"
 )
@@ -260,19 +263,32 @@ func CleanupOldBootstrappedBinaries(selfExe string) int {
 		return 0
 	}
 	removed := 0
+	ctx, cancel := context.WithTimeout(context.Background(), 750*time.Millisecond)
+	defer cancel()
 	for _, entry := range entries {
-		if entry.IsDir() {
+		if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
 			continue
 		}
 		name := entry.Name()
 		if strings.EqualFold(name, selfBase) || !isBootstrappedRWDBinary(name, windowsExt) {
 			continue
 		}
-		if err := os.Remove(filepath.Join(dir, name)); err == nil {
+		path := filepath.Join(dir, name)
+		if runtime.GOOS == "darwin" && !unusedMacBootstrapBinary(ctx, path) {
+			continue
+		}
+		if err := os.Remove(path); err == nil {
 			removed++
 		}
 	}
 	return removed
+}
+
+func unusedMacBootstrapBinary(ctx context.Context, path string) bool {
+	out, err := exec.CommandContext(ctx, "/usr/sbin/lsof", "-nP", "-t", path).CombinedOutput()
+	var exit *exec.ExitError
+	// lsof exits 1 without output when the path has no open files.
+	return errors.As(err, &exit) && exit.ExitCode() == 1 && len(bytes.TrimSpace(out)) == 0
 }
 
 func isBootstrappedRWDBinary(name string, windowsExt bool) bool {

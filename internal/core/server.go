@@ -162,7 +162,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	if err := s.RecoverOnStartup(ctx); err != nil {
 		return err
 	}
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
 		platform.CleanupOldBootstrappedBinaries(s.SelfBin)
 	}
 

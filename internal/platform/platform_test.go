@@ -370,3 +370,34 @@ func TestCleanupOldBootstrappedBinaries(t *testing.T) {
 		t.Fatalf("file outside bootstrapped dir was removed")
 	}
 }
+
+func TestMacBootstrapCleanupKeepsOpenBinary(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS lsof-based cleanup")
+	}
+	dir := filepath.Join(t.TempDir(), "infini-remote", "bin")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	old := filepath.Join(dir, "rwd-111111111111")
+	current := filepath.Join(dir, "rwd-222222222222")
+	for _, path := range []string{old, current} {
+		if err := os.WriteFile(path, []byte("fixture"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	open, err := os.Open(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if removed := CleanupOldBootstrappedBinaries(current); removed != 0 {
+		_ = open.Close()
+		t.Fatalf("cleanup removed %d files while the previous binary was open", removed)
+	}
+	if err := open.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if removed := CleanupOldBootstrappedBinaries(current); removed != 1 {
+		t.Fatalf("cleanup removed %d files after the previous binary closed, want 1", removed)
+	}
+}

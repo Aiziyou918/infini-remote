@@ -211,6 +211,36 @@ static id axWindow(struct ir_target_window target, NSString *title, BOOL allowMi
     return axWindowFromInfo(current, target, title, allowMinimized);
 }
 
+NSArray *ir_ordered_ax_windows(int pid) {
+    @autoreleasepool {
+        id application = axApplication(pid);
+        NSArray *accessible = axArray((__bridge AXUIElementRef)application, kAXWindowsAttribute);
+        if (accessible.count == 0) return @[];
+        NSArray<NSDictionary *> *visible = CFBridgingRelease(CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+        NSMutableArray *ordered = [NSMutableArray array];
+        for (NSDictionary *info in visible) {
+            if ([info[(__bridge NSString *)kCGWindowOwnerPID] intValue] != pid ||
+                [info[(__bridge NSString *)kCGWindowLayer] intValue] != 0) continue;
+            CGRect frame;
+            if (!windowFrame(info, &frame)) continue;
+            id match = nil;
+            for (id window in accessible) {
+                CGRect candidate;
+                if (!axFrame((__bridge AXUIElementRef)window, &candidate) || !framesMatch(frame, candidate)) continue;
+                if (match != nil) {
+                    match = nil;
+                    break;
+                }
+                match = window;
+            }
+            if (match != nil && ![ordered containsObject:match]) [ordered addObject:match];
+            if (ordered.count == 8) break;
+        }
+        return ordered;
+    }
+}
+
 int ir_window_minimized(struct ir_target_window target, const char *title) {
     @autoreleasepool {
         if (!AXIsProcessTrusted()) {
@@ -377,9 +407,11 @@ static void enumerate(AXUIElementRef element, NSArray<NSNumber *> *path, CGRect 
             id enabled = axRead(element, kAXEnabledAttribute);
             NSString *value = editableRole(role) && !secureControl(identity) ?
                 textValue(axRead(element, kAXValueAttribute)) : @"";
-            BOOL truncated = value.length > 512;
+            const NSUInteger valueLimit = 4096;
+            BOOL truncated = value.length > valueLimit;
             if (truncated) {
-                value = [value substringToIndex:NSMaxRange([value rangeOfComposedCharacterSequenceAtIndex:511])];
+                NSRange boundary = [value rangeOfComposedCharacterSequenceAtIndex:valueLimit];
+                value = [value substringToIndex:boundary.location];
             }
             [controls addObject:@{@"identity": identity, @"path": path,
                                   @"enabled": enabled == nil || [enabled boolValue] ? @YES : @NO,
@@ -642,31 +674,62 @@ void *ir_ax_expected_text(struct ir_target_window target, const char *title, con
         }
         NSString *expected = [value stringByReplacingCharactersInRange:NSMakeRange(range.location, range.length) withString:typed];
         return (void *)CFBridgingRetain(@{@"element":item, @"value":expected, @"multiline":@(multiline),
+                                        @"before":[value substringToIndex:range.location],
+                                        @"after":[value substringFromIndex:range.location + range.length], @"typed":typed,
                                         @"caret":@(range.location + typed.length)});
     }
 }
 
 int ir_ax_text_target(struct ir_target_window target, const char *title, void *expected) {
     @autoreleasepool {
+        if (!ir_keyboard_target(target, title)) return 0;
         NSDictionary *prediction = (__bridge NSDictionary *)expected;
-        id item = focusedEditable(target, title);
+        id app = axApplication(target.pid);
+        id item = axRead((__bridge AXUIElementRef)app, kAXFocusedUIElementAttribute);
         return item != nil && CFEqual((__bridge CFTypeRef)item, (__bridge CFTypeRef)prediction[@"element"]);
     }
 }
 
-int ir_ax_verify_text(struct ir_target_window target, const char *title, void *expected) {
+static int matchingInsertedRunes(NSString *value, NSDictionary *prediction) {
+    NSString *before = prediction[@"before"], *after = prediction[@"after"], *typed = prediction[@"typed"];
+    if (value.length < before.length + after.length ||
+        (before.length > 0 && ![value hasPrefix:before]) ||
+        (after.length > 0 && ![value hasSuffix:after])) return -1;
+    NSUInteger length = MIN(typed.length, value.length - before.length - after.length);
+    int runes = 0;
+    for (NSUInteger i = 0; i < length; i++) {
+        unichar unit = [typed characterAtIndex:i];
+        if (unit != [value characterAtIndex:before.length + i]) break;
+        if (CFStringIsSurrogateHighCharacter(unit)) {
+            i++;
+            if (i == length || [typed characterAtIndex:i] != [value characterAtIndex:before.length + i]) break;
+        }
+        runes++;
+    }
+    return runes;
+}
+
+int ir_ax_verify_text(struct ir_target_window target, const char *title, void *expected, int *matching) {
     @autoreleasepool {
+        *matching = -1;
         NSDictionary *prediction = (__bridge NSDictionary *)expected;
         id item = focusedEditable(target, title);
         if (item == nil || !CFEqual((__bridge CFTypeRef)item, (__bridge CFTypeRef)prediction[@"element"])) {
             return 0;
         }
         AXUIElementRef element = (__bridge AXUIElementRef)item;
-        if (![axRead(element, kAXValueAttribute) isEqual:prediction[@"value"]]) return 0;
+        id value = axRead(element, kAXValueAttribute);
+        if (![value isKindOfClass:NSString.class]) return 0;
+        if (![value isEqual:prediction[@"value"]]) {
+            *matching = matchingInsertedRunes(value, prediction);
+            return 0;
+        }
         if (![prediction[@"multiline"] boolValue]) return 1;
         CFRange selection;
-        return axGeometryValue(axRead(element, kAXSelectedTextRangeAttribute), kAXValueCFRangeType, &selection) &&
-               selection.length == 0 && selection.location == [prediction[@"caret"] longLongValue];
+        BOOL settled = axGeometryValue(axRead(element, kAXSelectedTextRangeAttribute), kAXValueCFRangeType, &selection) &&
+                       selection.length == 0 && selection.location == [prediction[@"caret"] longLongValue];
+        if (!settled) *matching = matchingInsertedRunes(value, prediction);
+        return settled;
     }
 }
 

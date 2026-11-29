@@ -30,6 +30,9 @@ func (b *darwinBackend) inputCapability() protocol.CapabilityStatus {
 	if capture := b.captureCapability(); capture.State != protocol.CapAvailable {
 		return capture
 	}
+	if C.ir_secure_input_enabled() != 0 {
+		return protocol.CapabilityStatus{State: protocol.CapSessionUnavailable, Reason: "macOS Secure Event Input is active"}
+	}
 	var needed []string
 	permissions := C.ir_input_permissions()
 	if C.ir_ax_trusted() == 0 || permissions&C.IR_POST_PERMISSION == 0 {
@@ -121,8 +124,6 @@ func macControls(snap *CapturedSnapshot) []StoredControl {
 		switch role {
 		case "textfield", "textarea":
 			role = "edit"
-		case "checkbox":
-			role = "check_box"
 		}
 		result = append(result, StoredControl{axRef: string(reference), Public: protocol.GUIControl{
 			Ref: fmt.Sprintf("c%d", len(result)+1), Name: control.Identity.Name, Role: role,
@@ -186,8 +187,8 @@ func (b *darwinBackend) ValidateSnapshotStillValid(snap *StoredSnapshot) error {
 }
 
 func (b *darwinBackend) ValidateControl(snap *StoredSnapshot, params protocol.GUIActParams) error {
-	if C.ir_desktop_fullscreen() != 0 {
-		return macUnsupported("the foreground macOS window is full screen")
+	if err := macDesktopInputAllowed(macTarget(snap.Captured), snap.Captured.WindowTitle); err != nil {
+		return err
 	}
 	var control *StoredControl
 	for i := range snap.Captured.Controls {
@@ -293,15 +294,16 @@ func (b *darwinBackend) ActControl(snap *StoredSnapshot, ctrl *StoredControl, pa
 }
 
 func (b *darwinBackend) WaitForIdle(checkUse func() error) error {
-	if C.ir_desktop_fullscreen() != 0 {
-		return macUnsupported("the foreground macOS window is full screen")
-	}
 	if C.ir_start_input_monitor() == 0 {
 		return macBusy()
 	}
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		if err := checkUse(); err != nil {
+			b.StopLeaseMonitor()
+			return err
+		}
+		if err := macSessionInputAllowed(); err != nil {
 			b.StopLeaseMonitor()
 			return err
 		}
@@ -379,9 +381,6 @@ func (b *darwinBackend) ValidateInput(snap *StoredSnapshot, x, y int, params pro
 	if err := b.ValidateSnapshotStillValid(snap); err != nil {
 		return err
 	}
-	if C.ir_desktop_fullscreen() != 0 {
-		return macUnsupported("the foreground macOS window is full screen")
-	}
 	switch params.Action {
 	case "key":
 		if _, _, err := macKeyChord(params.Keys); err != nil {
@@ -400,7 +399,7 @@ func (b *darwinBackend) ValidateInput(snap *StoredSnapshot, x, y int, params pro
 		return macUnsupported("unsupported macOS input action")
 	}
 	pointed := params.X != nil && params.Y != nil
-	target, _ := macInputTarget(snap.Captured, x, y, pointed)
+	target, title := macInputTarget(snap.Captured, x, y, pointed)
 	if target.id == 0 && (!pointed || params.Action != "move") {
 		return macUnsupported("the macOS snapshot has no target window at the requested point or keyboard focus")
 	}
@@ -410,7 +409,45 @@ func (b *darwinBackend) ValidateInput(snap *StoredSnapshot, x, y int, params pro
 			return protocol.StaleGUIRefError("the input point is outside the observed window or on the desktop notice", nil)
 		}
 	}
-	return nil
+	return macDesktopInputAllowed(target, title)
+}
+
+func macSessionInputAllowed() error {
+	var reason string
+	switch {
+	case C.ir_desktop_session_active() == 0:
+		reason = "the macOS desktop is locked or inactive"
+	case C.ir_secure_input_enabled() != 0:
+		reason = "macOS Secure Event Input is active"
+	}
+	if reason == "" {
+		return nil
+	}
+	return protocol.CapabilityUnavailableError("gui_input", protocol.CapabilityStatus{State: protocol.CapSessionUnavailable, Reason: reason})
+}
+
+func macDesktopInputAllowed(target C.struct_ir_target_window, title string) error {
+	if err := macSessionInputAllowed(); err != nil {
+		return err
+	}
+	if C.ir_foreground_keeps_display_awake() != 0 {
+		return macUnsupported("the foreground macOS application is keeping the display awake, possibly for playback or a presentation")
+	}
+	if C.ir_desktop_fullscreen() == 0 || C.ir_input_idle_for(C.double(fullscreenIdleThreshold().Seconds())) != 0 {
+		return nil
+	}
+	if target.id != 0 {
+		name := C.CString(title)
+		defer C.free(unsafe.Pointer(name))
+		if C.ir_keyboard_target(target, name) != 0 {
+			return nil
+		}
+	}
+	return macUnsupported("the foreground macOS window is full screen and the user was recently active")
+}
+
+func (b *darwinBackend) ValidateStandaloneLease() error {
+	return macDesktopInputAllowed(C.struct_ir_target_window{}, "")
 }
 
 func (b *darwinBackend) verifyMacInputPoint(snap *CapturedSnapshot, screenX, screenY, imageX, imageY int) error {
@@ -738,15 +775,70 @@ func macTypeMultiline(target C.struct_ir_target_window, title *C.char, text stri
 }
 
 func macTypeSegment(target C.struct_ir_target_window, title *C.char, text string, field unsafe.Pointer, multiline bool, progress *textInputProgress, checkLease func() error) error {
-	expected := macTextExpectation(target, title, text, multiline, field)
-	defer C.ir_ax_free_text(expected)
-	if expected == nil && multiline {
-		return macPartialText(macUnsupported("the macOS text area changed before typing"), progress)
+	runes := []rune(text)
+	if len(runes) == 0 {
+		count := progress.injected
+		progress.confirmed = &count
+		progress.verification = protocol.GUITextSettled
+		return nil
 	}
-	if expected == nil && utf8.RuneCountInString(text) > textMaxUnreadableRunes {
-		return macUnreadableText(utf8.RuneCountInString(text))
+	for offset := 0; offset < len(runes); {
+		end := min(offset+textMaxInFlightRunes, len(runes))
+		chunk := runes[offset:end]
+		expected := macTextExpectation(target, title, string(chunk), multiline, field)
+		if expected == nil && (multiline || field != nil) {
+			return macPartialText(macUnsupported("the macOS editor could not be verified before typing"), progress)
+		}
+		if expected == nil && len(runes) > textMaxUnreadableRunes {
+			return macUnreadableText(len(runes))
+		}
+		keep := field == nil && expected != nil
+		if keep {
+			field = expected
+			defer C.ir_ax_free_text(field)
+		}
+		err := macTypeChunk(target, title, chunk, field, expected, progress, checkLease)
+		if !keep {
+			C.ir_ax_free_text(expected)
+		}
+		if err != nil {
+			return err
+		}
+		offset = end
 	}
-	for _, r := range text {
+	return nil
+}
+
+func macTypeChunk(target C.struct_ir_target_window, title *C.char, runes []rune, field, expected unsafe.Pointer, progress *textInputProgress, checkLease func() error) error {
+	started := progress.injected
+	if expected != nil {
+		progress.verification = protocol.GUITextPending
+	}
+	readback := func() bool {
+		var matching C.int
+		if C.ir_ax_verify_text(target, title, expected, &matching) != 0 {
+			count := progress.injected
+			progress.confirmed = &count
+			progress.verification = protocol.GUITextSettled
+			return true
+		}
+		if matching >= 0 {
+			count := started + min(int(matching), progress.injected-started)
+			progress.confirmed = &count
+		}
+		return false
+	}
+	for _, r := range runes {
+		if err := macInputGuard(checkLease); err != nil {
+			return macPartialText(err, progress)
+		}
+		if !progress.leaseExpires.IsZero() && time.Until(progress.leaseExpires) <= 150*time.Millisecond {
+			if expected != nil && progress.injected > started {
+				readback()
+			}
+			return macPartialText(protocol.NewError(protocol.ErrCapabilityUnavailable, false, protocol.SideEffectNone,
+				"the macOS input lease reached its text time limit", "Re-observe the editor, or use set_text for longer input.", nil), progress)
+		}
 		valid := C.int(0)
 		if field != nil {
 			valid = C.ir_ax_text_target(target, title, field)
@@ -755,9 +847,6 @@ func macTypeSegment(target C.struct_ir_target_window, title *C.char, text string
 		}
 		if valid == 0 {
 			return macPartialText(protocol.StaleGUIRefError("the macOS keyboard target changed while typing", nil), progress)
-		}
-		if err := macInputGuard(checkLease); err != nil {
-			return macPartialText(err, progress)
 		}
 		key := C.uint16_t(0)
 		var characters []uint16
@@ -778,30 +867,22 @@ func macTypeSegment(target C.struct_ir_target_window, title *C.char, text string
 		}
 		progress.injected++
 	}
-	if expected != nil {
-		progress.verification = protocol.GUITextPending
-		deadline := time.Now().Add(250 * time.Millisecond)
-		for time.Now().Before(deadline) {
-			if err := macInputGuard(checkLease); err != nil {
-				return macPartialText(err, progress)
-			}
-			if C.ir_ax_verify_text(target, title, expected) != 0 {
-				progress.verification = protocol.GUITextSettled
-				count := progress.injected
-				progress.confirmed = &count
-				return nil
-			}
-			time.Sleep(20 * time.Millisecond)
-		}
+	if expected == nil {
+		_, err := waitForMacInput(checkLease, nil, 75*time.Millisecond)
+		return macPartialText(err, progress)
 	}
-	if multiline {
-		reason := "the latest text could not be verified in the macOS text area"
-		if text == "\n" {
-			reason = "the newline could not be verified in the macOS text area"
-		}
-		return macPartialText(protocol.OutcomeUnknownError(reason, nil), progress)
+	settled, err := waitForMacInput(checkLease, readback, 250*time.Millisecond)
+	if err != nil {
+		return macPartialText(err, progress)
 	}
-	return nil
+	if settled {
+		return nil
+	}
+	reason := "the latest text could not be verified in the macOS editor"
+	if len(runes) == 1 && runes[0] == '\n' {
+		reason = "the newline could not be verified in the macOS text area"
+	}
+	return macPartialText(protocol.OutcomeUnknownError(reason, nil), progress)
 }
 
 func macUnreadableText(runes int) error {
@@ -811,10 +892,10 @@ func macUnreadableText(runes int) error {
 }
 
 func macPartialText(err error, progress *textInputProgress) error {
-	if progress.injected == 0 {
+	if err == nil || progress.injected == 0 {
 		return err
 	}
-	details := map[string]any{"text_runes_injected": progress.injected}
+	details := map[string]any{"text_runes_injected": progress.injected, "text_verification": progress.verification}
 	if progress.confirmed != nil {
 		details["text_runes_confirmed"] = *progress.confirmed
 	}

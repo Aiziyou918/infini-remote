@@ -2,6 +2,8 @@
 
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <Carbon/Carbon.h>
+#import <IOKit/pwr_mgt/IOPMLib.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -21,6 +23,7 @@ static uintptr_t yieldHandle;
 static CGPoint initialPointer;
 static NSRunningApplication *initialApp;
 static id initialWindow;
+static NSArray *initialWindowOrder;
 static atomic_int activatedPID;
 
 static uint64_t uptimeNanos(void) {
@@ -42,13 +45,13 @@ static const CGEventType inputTypes[] = {
     kCGEventKeyUp, kCGEventFlagsChanged,
 };
 
-int ir_input_idle(void) {
+int ir_input_idle_for(double seconds) {
     uint64_t last = atomic_load(&lastInput);
-    if (last != 0 && uptimeNanos() - last < UINT64_C(2000000000)) {
+    if (last != 0 && (double)(uptimeNanos() - last) < seconds * NSEC_PER_SEC) {
         return 0;
     }
     for (size_t i = 0; i < sizeof(inputTypes)/sizeof(inputTypes[0]); i++) {
-        if (CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, inputTypes[i]) < 2) {
+        if (CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, inputTypes[i]) < seconds) {
             return 0;
         }
     }
@@ -60,6 +63,28 @@ int ir_input_idle(void) {
     CGEventFlags flags = CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState);
     return (flags & (kCGEventFlagMaskShift | kCGEventFlagMaskControl |
                      kCGEventFlagMaskAlternate | kCGEventFlagMaskCommand)) == 0;
+}
+
+int ir_input_idle(void) { return ir_input_idle_for(2); }
+
+int ir_secure_input_enabled(void) { return IsSecureEventInputEnabled(); }
+
+int ir_foreground_keeps_display_awake(void) {
+    @autoreleasepool {
+        pid_t foreground = ir_frontmost_pid();
+        if (foreground <= 0) return 0;
+        CFDictionaryRef byProcess = NULL;
+        if (IOPMCopyAssertionsByProcess(&byProcess) != kIOReturnSuccess || byProcess == NULL) return 0;
+        NSDictionary *groups = CFBridgingRelease(byProcess);
+        NSArray *assertions = groups[@(foreground)] ?: groups[[@(foreground) stringValue]];
+        for (NSDictionary *assertion in assertions) {
+            NSString *type = assertion[(__bridge NSString *)kIOPMAssertionTypeKey];
+            if ([assertion[(__bridge NSString *)kIOPMAssertionLevelKey] intValue] == kIOPMAssertionLevelOn &&
+                ([type isEqualToString:(__bridge NSString *)kIOPMAssertionTypePreventUserIdleDisplaySleep] ||
+                 [type isEqualToString:(__bridge NSString *)kIOPMAssertionTypeNoDisplaySleep])) return 1;
+        }
+        return 0;
+    }
 }
 
 static CGEventRef observeEvent(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *context) {
@@ -125,8 +150,10 @@ static id focusedWindow(pid_t pid) {
 
 int ir_arm_input_monitor(uintptr_t handle) {
     __block BOOL armed = NO;
+    __block pid_t original = 0;
     dispatch_sync(dispatch_get_main_queue(), ^{
-        if (atomic_load(&monitorState) != IR_MONITOR_WAITING || !ir_input_idle() || !ir_usage_visible()) {
+        if (atomic_load(&monitorState) != IR_MONITOR_WAITING || !ir_input_idle() || !ir_usage_visible() ||
+            !ir_desktop_session_active() || ir_secure_input_enabled()) {
             return;
         }
         CGEventRef event = CGEventCreate(NULL);
@@ -136,7 +163,8 @@ int ir_arm_input_monitor(uintptr_t handle) {
         initialPointer = CGEventGetLocation(event);
         CFRelease(event);
         initialApp = NSWorkspace.sharedWorkspace.frontmostApplication;
-        initialWindow = initialApp == nil ? nil : focusedWindow(initialApp.processIdentifier);
+        original = initialApp.processIdentifier;
+        initialWindow = original <= 0 ? nil : focusedWindow(original);
         if (!ir_input_idle()) {
             return;
         }
@@ -146,11 +174,15 @@ int ir_arm_input_monitor(uintptr_t handle) {
         atomic_store(&monitorState, IR_MONITOR_ACTIVE);
         armed = YES;
     });
+    if (armed && original > 0) initialWindowOrder = ir_ordered_ax_windows(original);
     return armed;
 }
 
 enum ir_monitor_state ir_get_monitor_state(void) {
-    return atomic_load(&monitorState);
+    enum ir_monitor_state state = atomic_load(&monitorState);
+    if ((state == IR_MONITOR_ACTIVE || state == IR_MONITOR_RESTORING) &&
+        (!ir_desktop_session_active() || ir_secure_input_enabled())) return IR_MONITOR_FAILED;
+    return state;
 }
 
 void ir_note_activation(int pid) {
@@ -161,7 +193,27 @@ static BOOL inputStillQuiet(void) {
     return ir_get_monitor_state() == IR_MONITOR_RESTORING && ir_input_idle();
 }
 
-static BOOL restoreInputFocus(pid_t original, id window, pid_t activated) {
+static BOOL restoreWindowOrder(pid_t pid, NSArray *initial) {
+    if (initial.count == 0) return YES;
+    NSArray *current = ir_ordered_ax_windows(pid);
+    NSMutableArray *surviving = [NSMutableArray array];
+    for (id window in initial) {
+        if ([current containsObject:window]) [surviving addObject:window];
+    }
+    if (surviving.count == 0 || [[current subarrayWithRange:NSMakeRange(0, surviving.count)] isEqual:surviving]) return YES;
+    for (id window in surviving.reverseObjectEnumerator) {
+        if (!inputStillQuiet() || ir_frontmost_pid() != pid ||
+            AXUIElementPerformAction((__bridge AXUIElementRef)window, kAXRaiseAction) != kAXErrorSuccess) return NO;
+    }
+    for (int attempt = 0; attempt < 5 && inputStillQuiet() && ir_frontmost_pid() == pid; attempt++) {
+        current = ir_ordered_ax_windows(pid);
+        if (current.count >= surviving.count && [[current subarrayWithRange:NSMakeRange(0, surviving.count)] isEqual:surviving]) return YES;
+        usleep(15000);
+    }
+    return NO;
+}
+
+static BOOL restoreInputFocus(pid_t original, id window, NSArray *order, pid_t activated) {
     pid_t front = ir_frontmost_pid();
     // An unrelated app may already have taken focus. Leave it alone.
     if (front != original && front != activated) return NO;
@@ -172,15 +224,17 @@ static BOOL restoreInputFocus(pid_t original, id window, pid_t activated) {
         usleep(15000);
     }
     if (!inputStillQuiet() || ir_frontmost_pid() != original) return NO;
-    if (window == nil) return YES;
+    BOOL orderRestored = restoreWindowOrder(original, order);
+    if (!inputStillQuiet() || ir_frontmost_pid() != original) return NO;
+    if (window == nil) return orderRestored;
     id focused = focusedWindow(original);
-    if (focused != nil && CFEqual((__bridge CFTypeRef)focused, (__bridge CFTypeRef)window)) return YES;
+    if (focused != nil && CFEqual((__bridge CFTypeRef)focused, (__bridge CFTypeRef)window)) return orderRestored;
     if (!inputStillQuiet() || ir_frontmost_pid() != original ||
         AXUIElementPerformAction((__bridge AXUIElementRef)window, kAXRaiseAction) != kAXErrorSuccess) return NO;
     for (int attempt = 0; attempt < 10 && inputStillQuiet(); attempt++) {
         if (ir_frontmost_pid() != original) return NO;
         focused = focusedWindow(original);
-        if (focused != nil && CFEqual((__bridge CFTypeRef)focused, (__bridge CFTypeRef)window)) return YES;
+        if (focused != nil && CFEqual((__bridge CFTypeRef)focused, (__bridge CFTypeRef)window)) return orderRestored;
         usleep(15000);
     }
     return NO;
@@ -198,10 +252,12 @@ enum ir_monitor_state ir_stop_input_monitor(int *focus_failed) {
     });
     pid_t activated = atomic_load(&activatedPID);
     BOOL restoreFailed = original > 0 && activated > 0 && inputStillQuiet() &&
-                         !restoreInputFocus(original, window, activated);
+                         !restoreInputFocus(original, window, initialWindowOrder, activated);
     dispatch_sync(dispatch_get_main_queue(), ^{
         previous = atomic_exchange(&monitorState, IR_MONITOR_OFF);
-        if (previous == IR_MONITOR_RESTORING && ir_input_idle()) {
+        if (previous == IR_MONITOR_RESTORING && (!ir_desktop_session_active() || ir_secure_input_enabled())) {
+            previous = IR_MONITOR_FAILED;
+        } else if (previous == IR_MONITOR_RESTORING && ir_input_idle()) {
             if (atomic_load(&movedPointer)) {
                 CGWarpMouseCursorPosition(initialPointer);
             }
@@ -210,6 +266,7 @@ enum ir_monitor_state ir_stop_input_monitor(int *focus_failed) {
         }
         initialApp = nil;
         initialWindow = nil;
+        initialWindowOrder = nil;
         yieldHandle = 0;
         if (tapSource != NULL) {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), tapSource, kCFRunLoopCommonModes);

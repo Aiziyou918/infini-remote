@@ -11,17 +11,22 @@
 #include <unistd.h>
 #include "desktop_darwin.h"
 
+int ir_desktop_session_active(void) {
+    @autoreleasepool {
+        NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+        NSNumber *uid = session[(__bridge NSString *)kCGSessionUserIDKey];
+        NSNumber *onConsole = session[(__bridge NSString *)kCGSessionOnConsoleKey];
+        NSNumber *loginDone = session[(__bridge NSString *)kCGSessionLoginDoneKey];
+        NSNumber *locked = session[@"CGSSessionScreenIsLocked"];
+        return uid != nil && uid.unsignedIntValue == geteuid() && onConsole.boolValue && loginDone.boolValue &&
+               !locked.boolValue && CGMainDisplayID() != kCGNullDirectDisplay;
+    }
+}
+
 enum ir_capture_status ir_screen_status(void) {
     @autoreleasepool {
         if (@available(macOS 14.0, *)) {
-            NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
-            NSNumber *uid = session[(__bridge NSString *)kCGSessionUserIDKey];
-            NSNumber *onConsole = session[(__bridge NSString *)kCGSessionOnConsoleKey];
-            NSNumber *loginDone = session[(__bridge NSString *)kCGSessionLoginDoneKey];
-            if (uid == nil || uid.unsignedIntValue != geteuid() || !onConsole.boolValue ||
-                !loginDone.boolValue || CGMainDisplayID() == kCGNullDirectDisplay) {
-                return IR_CAPTURE_NO_SESSION;
-            }
+            if (!ir_desktop_session_active()) return IR_CAPTURE_NO_SESSION;
             return CGPreflightScreenCaptureAccess() ? IR_CAPTURE_OK : IR_CAPTURE_PERMISSION;
         }
         return IR_CAPTURE_UNSUPPORTED;
@@ -44,6 +49,39 @@ static struct ir_target_window targetWindow(SCWindow *window) {
         .x = (int)frame.origin.x, .y = (int)frame.origin.y,
         .width = (int)frame.size.width, .height = (int)frame.size.height,
     };
+}
+
+API_AVAILABLE(macos(14.0))
+static void setDesktopBounds(struct ir_capture_result *capture, NSArray<SCDisplay *> *displays) {
+    CGRect desktop = CGRectNull;
+    for (SCDisplay *display in displays) {
+        if (!CGRectIsEmpty(display.frame)) desktop = CGRectUnion(desktop, CGRectIntegral(display.frame));
+    }
+    if (CGRectIsEmpty(desktop)) return;
+    capture->x = (int)desktop.origin.x;
+    capture->y = (int)desktop.origin.y;
+    capture->width = (int)desktop.size.width;
+    capture->height = (int)desktop.size.height;
+}
+
+static double minimizedWindowScale(struct ir_capture_result capture) {
+    __block double scale = 1.0;
+    CGRect window = CGRectMake(capture.window_x, capture.window_y, capture.window_width, capture.window_height);
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        double largest = 0;
+        for (NSScreen *screen in NSScreen.screens) {
+            NSNumber *number = screen.deviceDescription[@"NSScreenNumber"];
+            if (number == nil) continue;
+            CGRect display = CGDisplayBounds(number.unsignedIntValue);
+            CGRect overlap = CGRectIntersection(display, window);
+            double area = CGRectIsEmpty(overlap) ? 0 : overlap.size.width * overlap.size.height;
+            if (area > largest || (largest == 0 && number.unsignedIntValue == CGMainDisplayID())) {
+                largest = area;
+                scale = screen.backingScaleFactor;
+            }
+        }
+    });
+    return scale;
 }
 
 API_AVAILABLE(macos(14.0))
@@ -229,6 +267,8 @@ static struct ir_capture_result captureImage(NSString *title, int maxWidth, BOOL
                     ir_capture_free(minimized);
                     return (struct ir_capture_result){.status = IR_CAPTURE_NO_SESSION};
                 }
+                setDesktopBounds(&minimized, content.displays);
+                minimized.scale = minimizedWindowScale(minimized);
                 return minimized;
             }
         }
@@ -324,7 +364,7 @@ static struct ir_capture_result captureImage(NSString *title, int maxWidth, BOOL
         targetTitle = desktop[i].title;
         break;
     }
-    return (struct ir_capture_result){
+    struct ir_capture_result result = {
         .status = IR_CAPTURE_OK, .data = data, .size = encoded.length,
         .x = (int)bounds.origin.x, .y = (int)bounds.origin.y,
         .width = (int)bounds.size.width, .height = (int)bounds.size.height,
@@ -334,6 +374,8 @@ static struct ir_capture_result captureImage(NSString *title, int maxWidth, BOOL
         .title = targetTitle == NULL ? NULL : strdup(targetTitle),
         .desktop_windows = desktop, .desktop_window_count = windowCount,
     };
+    if (window != nil) setDesktopBounds(&result, content.displays);
+    return result;
 }
 
 struct ir_capture_result ir_capture(const char *title, int max_width, int jpeg) {

@@ -244,7 +244,7 @@ func workerTaskBinary(action workerTaskAction) string {
 	return args[4]
 }
 
-func workerLaunchStatus(ctx context.Context, endpoint string) string {
+func workerLaunchStatus(ctx context.Context, endpoint, _ string) string {
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
 	if action, err := queryWorkerTask(ctx, workerTaskName(endpoint)); err == nil {
@@ -261,6 +261,8 @@ func workerLaunchStatus(ctx context.Context, endpoint string) string {
 	}
 	return "run rwd gui-worker --install to enable on-demand launch, or start rwd gui-worker from the desktop"
 }
+
+func validateWorkerRefresh(context.Context, string) error { return nil }
 
 func launchAndDialWorker(ctx context.Context, ipc platform.LocalIPC, endpoint, stateDir string, staleWorker bool) (net.Conn, error) {
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)

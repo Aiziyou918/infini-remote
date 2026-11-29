@@ -39,11 +39,17 @@ void ir_hide_usage(void);
 int ir_usage_visible(void);
 int ir_usage_active(void);
 int ir_desktop_fullscreen(void);
+int ir_desktop_session_active(void);
+int ir_secure_input_enabled(void);
+int ir_foreground_keeps_display_awake(void);
+int ir_input_idle_for(double seconds);
 int ir_usage_button_at(int x, int y);
 int ir_set_usage_deadline(double unix_time);
 #ifdef __OBJC__
 @class NSSet;
+@class NSArray;
 NSSet *ir_usage_window_ids(void);
+NSArray *ir_ordered_ax_windows(int pid);
 #endif
 
 enum ir_action_status {
@@ -91,7 +97,7 @@ enum ir_action_status ir_focus_target(struct ir_target_window target, const char
 void *ir_ax_editable_at(struct ir_target_window target, const char *title, int x, int y, int multiline);
 void *ir_ax_expected_text(struct ir_target_window target, const char *title, const char *text, int multiline, void *previous);
 int ir_ax_text_target(struct ir_target_window target, const char *title, void *expected);
-int ir_ax_verify_text(struct ir_target_window target, const char *title, void *expected);
+int ir_ax_verify_text(struct ir_target_window target, const char *title, void *expected, int *matching);
 void ir_ax_free_text(void *expected);
 
 enum ir_input_permission {

@@ -27,6 +27,61 @@ func macWorkerPlist(stateDir string) string {
 	return filepath.Join(stateDir, "gui-worker.plist")
 }
 
+func macWorkerExecutable() (string, error) {
+	executable, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	return filepath.EvalSymlinks(executable)
+}
+
+func registeredMacWorkerExecutable(ctx context.Context, path string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "/usr/libexec/PlistBuddy", "-c", "Print :ProgramArguments:0", path).Output()
+	if err != nil {
+		return "", err
+	}
+	executable := strings.TrimRight(string(out), "\r\n")
+	if !filepath.IsAbs(executable) {
+		return "", fmt.Errorf("invalid registered macOS GUI worker path %q", executable)
+	}
+	return filepath.Clean(executable), nil
+}
+
+func macWorkerIsAppExecutable(executable string) bool {
+	macOS := filepath.Dir(executable)
+	contents := filepath.Dir(macOS)
+	return filepath.Base(macOS) == "MacOS" && filepath.Base(contents) == "Contents" &&
+		strings.EqualFold(filepath.Ext(filepath.Dir(contents)), ".app")
+}
+
+func validateWorkerRefresh(ctx context.Context, stateDir string) error {
+	path := macWorkerPlist(stateDir)
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	_, _, err := macWorkerUpdatePaths(ctx, path)
+	return err
+}
+
+func macWorkerUpdatePaths(ctx context.Context, path string) (string, string, error) {
+	registered, err := registeredMacWorkerExecutable(ctx, path)
+	if err != nil {
+		return "", "", fmt.Errorf("read macOS GUI worker registration: %w", err)
+	}
+	desired, err := macWorkerExecutable()
+	if err != nil {
+		return "", "", fmt.Errorf("resolve macOS GUI worker executable: %w", err)
+	}
+	if registered != desired && macWorkerIsAppExecutable(registered) {
+		return "", "", fmt.Errorf("the macOS GUI worker is registered for %s; update and connect through that App to keep its desktop permissions", registered)
+	}
+	return registered, desired, nil
+}
+
 func macLaunchctl(ctx context.Context, args ...string) error {
 	out, err := exec.CommandContext(ctx, "/bin/launchctl", args...).CombinedOutput()
 	if err != nil {
@@ -95,11 +150,7 @@ func ConfigureWorkerTask(ctx context.Context, stateDir string, install bool) err
 		return nil
 	}
 
-	executable, err := os.Executable()
-	if err != nil {
-		return err
-	}
-	executable, err = filepath.EvalSymlinks(executable)
+	executable, err := macWorkerExecutable()
 	if err != nil {
 		return fmt.Errorf("resolve GUI worker executable: %w", err)
 	}
@@ -127,10 +178,14 @@ func ConfigureWorkerTask(ctx context.Context, stateDir string, install bool) err
 	return bootstrapMacWorker(ctx, domain, target, path)
 }
 
-func workerLaunchStatus(ctx context.Context, endpoint string) string {
+func workerLaunchStatus(ctx context.Context, endpoint, stateDir string) string {
 	domain, label := macWorkerService(endpoint)
-	if macLaunchctl(ctx, "print", domain+"/"+label) == nil {
-		return "on-demand macOS GUI worker is registered in the user's Aqua session"
+	path := macWorkerPlist(stateDir)
+	if executable, err := registeredMacWorkerExecutable(ctx, path); err == nil {
+		if macLaunchctl(ctx, "print", domain+"/"+label) == nil {
+			return "on-demand macOS GUI worker is registered in the user's Aqua session for " + executable
+		}
+		return "on-demand macOS GUI worker is configured for " + executable + " and will load in the user's Aqua session"
 	}
 	return "run rwd gui-worker --install with the same state directory while the Mac user is logged into the desktop"
 }
@@ -141,9 +196,19 @@ func launchAndDialWorker(ctx context.Context, ipc platform.LocalIPC, endpoint, s
 	path := macWorkerPlist(stateDir)
 	if _, err := os.Stat(path); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, errors.New(workerLaunchStatus(ctx, endpoint))
+			return nil, errors.New(workerLaunchStatus(ctx, endpoint, stateDir))
 		}
 		return nil, err
+	}
+	registered, desired, err := macWorkerUpdatePaths(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	if registered != desired {
+		if err := ConfigureWorkerTask(ctx, stateDir, true); err != nil {
+			return nil, fmt.Errorf("update macOS GUI worker registration: %w", err)
+		}
+		refresh = false
 	}
 	if macLaunchctl(ctx, "print", target) != nil {
 		if err := bootstrapMacWorker(ctx, domain, target, path); err != nil {

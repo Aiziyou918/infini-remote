@@ -4,7 +4,7 @@ package gui
 
 /*
 #cgo CFLAGS: -fobjc-arc -fblocks
-#cgo LDFLAGS: -framework AppKit -framework ApplicationServices -framework Foundation -framework CoreGraphics -framework ImageIO -framework QuartzCore -framework ScreenCaptureKit -framework UniformTypeIdentifiers
+#cgo LDFLAGS: -framework AppKit -framework ApplicationServices -framework Carbon -framework Foundation -framework CoreGraphics -framework ImageIO -framework IOKit -framework QuartzCore -framework ScreenCaptureKit -framework UniformTypeIdentifiers
 #include <stdlib.h>
 #include "desktop_darwin.h"
 */

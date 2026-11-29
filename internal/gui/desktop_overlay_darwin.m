@@ -55,8 +55,8 @@ static BOOL foregroundCoversDisplay(void) {
 }
 
 static void refreshUsage(void) {
-    BOOL visible = !foregroundCoversDisplay();
     BOOL operating = usageDeadline > 0;
+    BOOL visible = ir_desktop_session_active() && (operating || !foregroundCoversDisplay());
     NSInteger seconds = MAX(0, (NSInteger)ceil(usageDeadline - NSDate.date.timeIntervalSince1970));
     NSString *title = operating ? @"AI 正在操作桌面" : @"AI 正在使用桌面";
     NSString *hint = operating ? [NSString stringWithFormat:@"移动鼠标或按键停止 · %ld 秒", (long)seconds] :

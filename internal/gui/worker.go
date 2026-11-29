@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -112,6 +114,7 @@ func (w *Worker) checkInputCapability() error {
 }
 
 type textInputProgress struct {
+	leaseExpires time.Time
 	injected     int
 	confirmed    *int
 	verification protocol.GUITextVerification
@@ -179,6 +182,15 @@ const humanInputCooldown = 2 * time.Second
 
 const maxDesktopLeaseMs = 3000
 const textMaxUnreadableRunes = 24
+const textMaxInFlightRunes = 24
+
+var fullscreenIdleThreshold = sync.OnceValue(func() time.Duration {
+	if seconds, err := strconv.Atoi(os.Getenv("RW_GUI_FULLSCREEN_IDLE_SECONDS")); err == nil && seconds > 0 && seconds <= 86400 {
+		return time.Duration(seconds) * time.Second
+	}
+	return 5 * time.Minute
+})
+
 const focusRestoreWarning = "The desktop did not return keyboard focus to the previous foreground window after the action"
 
 func normalizeControlText(text string) string {
@@ -395,7 +407,14 @@ func (w *Worker) AcquireLease(params protocol.GUILeaseParams) (*protocol.GUILeas
 		return nil, err
 	}
 	params.UsageID = id
-	_, _, err = w.acquireLease(params, nil)
+	var validate func() error
+	if backend, ok := w.backend.(interface{ ValidateStandaloneLease() error }); ok {
+		validate = backend.ValidateStandaloneLease
+		if err := validate(); err != nil {
+			return nil, err
+		}
+	}
+	_, _, err = w.acquireLease(params, validate)
 	if err != nil {
 		return nil, err
 	}
@@ -700,6 +719,9 @@ func (w *Worker) Act(params protocol.GUIActParams) (*protocol.GUIActResult, []by
 		return nil, nil, err
 	}
 	var progress textInputProgress
+	w.mu.Lock()
+	progress.leaseExpires = w.leaseExpiresAt
+	w.mu.Unlock()
 	var focusRestoreFailed bool
 	if input.Action == "type" && acquired && duration <= 0 {
 		progress.release = func() {
