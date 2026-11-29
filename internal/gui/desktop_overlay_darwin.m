@@ -132,7 +132,9 @@ static NSPanel *noticePanel(NSRect frame, BOOL ignoresMouse) {
     panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
                                NSWindowCollectionBehaviorFullScreenAuxiliary |
                                NSWindowCollectionBehaviorIgnoresCycle;
-    panel.sharingType = NSWindowSharingNone;
+    // Other screen-sharing apps should show the notice. Our own desktop captures
+    // exclude the worker's windows through their ScreenCaptureKit filters.
+    panel.sharingType = NSWindowSharingReadOnly;
     return panel;
 }
 
