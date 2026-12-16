@@ -103,6 +103,15 @@ static void stopUsage(void) {
     hidePanels();
 }
 
+// Invalidate in-flight observations and input even when a display disappears
+// and returns before the next client request.
+static void loseDesktop(void) {
+    ir_desktop_changed();
+    uintptr_t handle = usageHandle;
+    stopUsage();
+    if (handle != 0) irDarwinEndUsage(handle);
+}
+
 @interface IRUsageButton : NSButton
 @end
 
@@ -250,8 +259,17 @@ void ir_run_app(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        NSNotificationCenter *sessions = NSWorkspace.sharedWorkspace.notificationCenter;
+        id resigned = [sessions addObserverForName:NSWorkspaceSessionDidResignActiveNotification
+            object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+                loseDesktop();
+            }];
         id observer = [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidChangeScreenParametersNotification
             object:NSApp queue:nil usingBlock:^(NSNotification *note) {
+                if (ir_desktop_is_isolated()) {
+                    loseDesktop();
+                    return;
+                }
                 if (!atomic_load(&usageActive)) {
                     return;
                 }
@@ -265,6 +283,7 @@ void ir_run_app(void) {
                 }
             }];
         [NSApp run];
+        [sessions removeObserver:resigned];
         [NSNotificationCenter.defaultCenter removeObserver:observer];
     }
 }
@@ -282,12 +301,18 @@ void ir_stop_app(void) {
 int ir_show_usage(uintptr_t handle) {
     __block BOOL shown = NO;
     dispatch_sync(dispatch_get_main_queue(), ^{
-        if (!createPanels()) {
+        if (!ir_desktop_session_active() || !createPanels()) {
             return;
         }
         usageHandle = handle;
         atomic_store(&usageActive, true);
-        usageTimer = [NSTimer timerWithTimeInterval:0.2 repeats:YES block:^(NSTimer *timer) { refreshUsage(); }];
+        usageTimer = [NSTimer timerWithTimeInterval:0.2 repeats:YES block:^(NSTimer *timer) {
+            if (ir_desktop_is_isolated() && !ir_desktop_session_active()) {
+                loseDesktop();
+                return;
+            }
+            refreshUsage();
+        }];
         [NSRunLoop.mainRunLoop addTimer:usageTimer forMode:NSRunLoopCommonModes];
         shown = YES;
     });

@@ -37,6 +37,7 @@ type CapturedSnapshot struct {
 	WindowProcessID   uint32
 	DPIScale          float64
 	Controls          []StoredControl
+	macGeneration     uint64
 	macWindowBounds   *protocol.Rect
 	macDesktopWindows []macDesktopWindow
 }
@@ -81,6 +82,13 @@ type captureBackend interface {
 
 type inputBackend interface {
 	inputCapability() protocol.CapabilityStatus
+}
+
+func (w *Worker) desktopMode() string {
+	if b, ok := w.backend.(interface{ desktopMode() string }); ok {
+		return b.desktopMode()
+	}
+	return ""
 }
 
 func (w *Worker) captureCapability() protocol.CapabilityStatus {
@@ -303,7 +311,8 @@ func (w *Worker) dispatch(ctx context.Context, method string, raw json.RawMessag
 	case "worker.ping":
 		capture := w.captureCapability()
 		status := workerStatus{
-			Available: capture.State == protocol.CapAvailable, Reason: capture.Reason, Backend: w.backend.Name(), SessionEpoch: w.SessionEpoch(),
+			DesktopMode: w.desktopMode(),
+			Available:   capture.State == protocol.CapAvailable, Reason: capture.Reason, Backend: w.backend.Name(), SessionEpoch: w.SessionEpoch(),
 			Version: protocol.BuildVersion, Hash: platform.SelfBinaryHash(), Managed: managed,
 		}
 		if _, ok := w.backend.(captureBackend); ok {
@@ -381,6 +390,7 @@ func (w *Worker) Status() *protocol.GUILeaseStatus {
 		exp = &t
 	}
 	status := &protocol.GUILeaseStatus{
+		DesktopMode:        w.desktopMode(),
 		UsageID:            w.usageID,
 		UsageEndedByUser:   w.usageBlocked,
 		Active:             w.leaseActive,
@@ -391,6 +401,9 @@ func (w *Worker) Status() *protocol.GUILeaseStatus {
 		EmergencyKey:       "Move the physical mouse or press any physical key",
 		OverlayVisible:     w.backend.OverlayVisible(),
 		FocusRestoreFailed: w.focusRestoreFailed,
+	}
+	if status.DesktopMode == "isolated" {
+		status.EmergencyKey = "Use the separate desktop's End button or send input in that session"
 	}
 	if status.FocusRestoreFailed {
 		status.Warning = focusRestoreWarning
@@ -581,6 +594,7 @@ func (w *Worker) captureForUsage(params protocol.GUIObserveParams, usageID strin
 	}
 
 	res := &protocol.GUIObserveResult{
+		DesktopMode:     w.desktopMode(),
 		UsageID:         usageID,
 		SnapshotID:      snapID,
 		SessionEpoch:    epoch,

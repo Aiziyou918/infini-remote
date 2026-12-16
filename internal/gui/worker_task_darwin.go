@@ -122,7 +122,7 @@ func macWorkerPlistData(label, executable, stateDir string) string {
 	writeString(label)
 	plist.WriteString("<key>LimitLoadToSessionType</key><string>Aqua</string>\n")
 	plist.WriteString("<key>ProgramArguments</key><array>\n")
-	for _, arg := range []string{executable, "gui-worker", "--state-dir", stateDir, "--background"} {
+	for _, arg := range []string{executable, "gui-worker", "--state-dir", stateDir, "--desktop-mode", macDesktopMode(), "--background"} {
 		writeString(arg)
 	}
 	plist.WriteString("</array>\n</dict>\n</plist>\n")

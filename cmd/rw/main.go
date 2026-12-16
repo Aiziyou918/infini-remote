@@ -71,6 +71,8 @@ func main() {
 		err = cmdForward(cfg, args)
 	case "gui":
 		err = cmdGUI(cfg, args)
+	case "mac-session":
+		err = cmdMacSession(args)
 	case "mcp-serve":
 		err = cmdMCPServe(cfg, args)
 	case "mcp-http":
@@ -201,6 +203,7 @@ Commands:
   upload / download / artifact ...
   forward <host> <local_addr> <remote_addr>
   gui ...                Desktop observe, act, wait, lease management
+  mac-session --user NAME  Hold a separate local macOS Screen Sharing login (requires agent-desktop)
   mcp-serve              Start multi-host MCP server on stdio
   mcp-http               Serve one project over OAuth-protected Streamable HTTP
   mcp-pair               Issue a local Gemini pairing code or revoke access

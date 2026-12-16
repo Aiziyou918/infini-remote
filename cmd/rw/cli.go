@@ -894,7 +894,11 @@ func cmdGUI(cfg globalConfig, args []string) error {
 		if err := sess.Call(ctx, "gui.status", nil, &out); err != nil {
 			return err
 		}
-		return outputData(cfg, out, fmt.Sprintf("epoch=%s usage=%s lease=%v human_yielded=%v", out.SessionEpoch, out.UsageID, out.Active, out.HumanYielded))
+		display := fmt.Sprintf("epoch=%s usage=%s lease=%v human_yielded=%v", out.SessionEpoch, out.UsageID, out.Active, out.HumanYielded)
+		if out.DesktopMode != "" {
+			display += " desktop_mode=" + out.DesktopMode
+		}
+		return outputData(cfg, out, display)
 	case "begin", "end":
 		fs := flag.NewFlagSet("gui "+action, flag.ContinueOnError)
 		id := fs.String("usage-id", "", "end only the matching desktop use")
@@ -958,6 +962,9 @@ func cmdGUI(cfg globalConfig, args []string) error {
 			}
 		}
 		display := fmt.Sprintf("snapshot=%s epoch=%s usage=%s", out.SnapshotID, out.SessionEpoch, out.UsageID)
+		if out.DesktopMode != "" {
+			display += " desktop_mode=" + out.DesktopMode
+		}
 		if out.WindowMinimized {
 			display += " window_minimized=true"
 		} else {

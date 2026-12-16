@@ -40,6 +40,7 @@ Operate one or more remote SSH hosts from a single agent thread while keeping so
 
 ## Remote Desktop (GUI) Rules
 
+- For isolated macOS work, connect as the dedicated user for both GUI and shell commands. Require `desktop_mode: "isolated"` on the observation and stop if the session is unavailable. Never switch to the personal account to complete an isolated task.
 - Start with `remote_gui_observe` (set `window_title` for a specific window; set `include_controls: true` to obtain `control_ref` values).
 - **Prefer non-invasive controls** (`control_ref` with `set_text` or `invoke`) before falling back to `allow_real_input: true`.
 - `restore` and `maximize` require a window-scoped snapshot (without `control_ref` or `x`/`y`).

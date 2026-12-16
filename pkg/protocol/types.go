@@ -368,6 +368,7 @@ type GUIObserveParams struct {
 }
 
 type GUIObserveResult struct {
+	DesktopMode     string       `json:"desktop_mode,omitempty"`
 	UsageID         string       `json:"usage_id,omitempty"`
 	SnapshotID      string       `json:"snapshot_id"`
 	SessionEpoch    string       `json:"session_epoch"`
@@ -448,6 +449,7 @@ type GUILeaseParams struct {
 }
 
 type GUILeaseStatus struct {
+	DesktopMode        string     `json:"desktop_mode,omitempty"`
 	UsageID            string     `json:"usage_id,omitempty"`
 	UsageEndedByUser   bool       `json:"usage_ended_by_user,omitempty"`
 	Active             bool       `json:"active"`

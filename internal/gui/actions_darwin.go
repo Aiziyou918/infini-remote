@@ -164,6 +164,9 @@ func (b *darwinBackend) macActionError(status C.enum_ir_action_status) error {
 }
 
 func (b *darwinBackend) ValidateSnapshotStillValid(snap *StoredSnapshot) error {
+	if C.ir_desktop_session_active() == 0 || snap.Captured.macGeneration != uint64(C.ir_desktop_generation()) {
+		return protocol.StaleGUIRefError("the macOS desktop session or display changed", nil)
+	}
 	if snap.Captured.WindowHandle == 0 {
 		// Desktop coordinate actions validate their own window at the observed point.
 		return nil
@@ -187,6 +190,9 @@ func (b *darwinBackend) ValidateSnapshotStillValid(snap *StoredSnapshot) error {
 }
 
 func (b *darwinBackend) ValidateControl(snap *StoredSnapshot, params protocol.GUIActParams) error {
+	if err := b.ValidateSnapshotStillValid(snap); err != nil {
+		return err
+	}
 	if err := macDesktopInputAllowed(macTarget(snap.Captured), snap.Captured.WindowTitle); err != nil {
 		return err
 	}

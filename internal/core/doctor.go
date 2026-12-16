@@ -82,6 +82,16 @@ func buildDoctorReport(ctx context.Context, stateDir string, startedAt time.Time
 		Status:  inputStatus,
 		Message: fmt.Sprintf("[%s] %s", guiInp.State, guiInp.Reason),
 	})
+	if runtime.GOOS == "darwin" {
+		level := "WARN"
+		if guiIso.State == protocol.CapAvailable {
+			level = "OK"
+		}
+		checks = append(checks, protocol.DoctorCheck{
+			Name: "gui_isolated_input", Status: level,
+			Message: fmt.Sprintf("[%s] %s", guiIso.State, guiIso.Reason),
+		})
+	}
 	if includeGUITask && gui.SupportsOnDemandWorker() {
 		checks = append(checks, protocol.DoctorCheck{Name: "gui_worker_task", Status: "INFO", Message: guiMgr.LaunchStatus(ctx)})
 	}

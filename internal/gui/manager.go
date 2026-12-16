@@ -39,6 +39,7 @@ type workerWaitResult struct {
 }
 
 type workerStatus struct {
+	DesktopMode  string                     `json:"desktop_mode,omitempty"`
 	Available    bool                       `json:"available"`
 	SessionEpoch string                     `json:"session_epoch"`
 	Reason       string                     `json:"reason"`
@@ -72,10 +73,14 @@ func NewManager(stateDir string, ipc platform.LocalIPC) *Manager {
 
 // ProbeCapabilities queries the live GUI worker (if running) and reports honest desktop capabilities.
 func (m *Manager) ProbeCapabilities(ctx context.Context) (observe, input, isolated protocol.CapabilityStatus, epoch string) {
+	isolated = protocol.CapabilityStatus{State: protocol.CapUnsupported, Reason: "isolated desktop input is not enabled"}
 	ep, err := platform.GUIWorkerEndpoint(m.stateDir)
 	if err != nil {
 		st := protocol.CapabilityStatus{State: protocol.CapSessionUnavailable, Reason: err.Error()}
-		return st, st, protocol.CapabilityStatus{State: protocol.CapUnsupported, Reason: "isolated desktop input not configured"}, ""
+		if nativeDarwinDesktop {
+			isolated = st
+		}
+		return st, st, isolated, ""
 	}
 	pctx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
 	defer cancel()
@@ -90,44 +95,49 @@ func (m *Manager) ProbeCapabilities(ctx context.Context) (observe, input, isolat
 			State:  protocol.CapSessionUnavailable,
 			Reason: "no interactive gui-worker connected; see the GUI worker task check in doctor",
 		}
-		return unavail, unavail, protocol.CapabilityStatus{
-			State:  protocol.CapUnsupported,
-			Reason: "isolated virtual desktop input is not enabled",
-		}, ""
+		if nativeDarwinDesktop {
+			isolated = unavail
+		}
+		return unavail, unavail, isolated, ""
 	}
-	if !status.Available {
-		st := protocol.CapabilityStatus{State: protocol.CapSessionUnavailable, Reason: status.Reason}
-		if status.CaptureState != "" {
-			st.State = status.CaptureState
-		}
-		if status.CaptureOnly {
-			return st, captureOnlyInput, captureOnlyInput, status.SessionEpoch
-		}
-		if status.Input != nil {
-			return st, *status.Input, protocol.CapabilityStatus{State: protocol.CapUnsupported, Reason: "isolated input unsupported"}, status.SessionEpoch
-		}
-		return st, st, protocol.CapabilityStatus{State: protocol.CapUnsupported, Reason: "isolated input unsupported"}, status.SessionEpoch
-	}
-	if status.Hash != platform.SelfBinaryHash() || status.Version != protocol.BuildVersion {
+	if (status.Available || nativeDarwinDesktop) && (status.Hash != platform.SelfBinaryHash() || status.Version != protocol.BuildVersion) {
 		st := protocol.CapabilityStatus{State: protocol.CapSessionUnavailable, Reason: "gui-worker version differs from rwd serve; gui.observe can refresh a registered worker"}
-		return st, st, protocol.CapabilityStatus{State: protocol.CapUnsupported, Reason: "isolated input unsupported"}, ""
+		if nativeDarwinDesktop {
+			isolated = st
+		}
+		return st, st, isolated, ""
 	}
-	avail := protocol.CapabilityStatus{
+	observe = protocol.CapabilityStatus{
 		State:   protocol.CapAvailable,
 		Reason:  fmt.Sprintf("gui-worker connected (%s)", status.Backend),
 		Details: map[string]any{"session_epoch": status.SessionEpoch, "rwd_version": status.Version, "rwd_hash": status.Hash},
 	}
-	if status.CaptureOnly {
-		return avail, captureOnlyInput, captureOnlyInput, status.SessionEpoch
+	if status.DesktopMode != "" {
+		observe.Details["desktop_mode"] = status.DesktopMode
 	}
-	input = avail
-	if status.Input != nil {
+	if !status.Available {
+		observe.State, observe.Reason = status.CaptureState, status.Reason
+		if observe.State == "" || observe.State == protocol.CapAvailable {
+			observe.State = protocol.CapSessionUnavailable
+		}
+	}
+	if status.CaptureOnly {
+		return observe, captureOnlyInput, captureOnlyInput, status.SessionEpoch
+	}
+	input = observe
+	if status.Input != nil && (status.Available || !nativeDarwinDesktop) {
 		input = *status.Input
 	}
-	return avail, input, protocol.CapabilityStatus{
-		State:  protocol.CapUnsupported,
-		Reason: "isolated virtual desktop input requires dedicated display session (future stage)",
-	}, status.SessionEpoch
+	switch status.DesktopMode {
+	case "isolated":
+		isolated = input
+		if input.State == protocol.CapAvailable {
+			isolated.Reason = "separate macOS console verified for this worker account"
+		}
+	case "shared":
+		isolated = protocol.CapabilityStatus{State: protocol.CapUnsupportedInCurrentMode, Reason: "worker explicitly configured for shared desktop access"}
+	}
+	return observe, input, isolated, status.SessionEpoch
 }
 
 // LaunchStatus reports the registered executable independently of the live worker.
@@ -267,6 +277,17 @@ func (m *Manager) GetImage(token string) ([]byte, string, string, bool) {
 }
 
 func (m *Manager) callWorker(ctx context.Context, endpoint, method string, params any, out any) error {
+	// Observe/begin/wait already check the binary on launch. Do not let an
+	// old, shared-only Mac worker execute an action during a rolling upgrade.
+	if nativeDarwinDesktop && (method == "gui.act" || method == "gui.lease_acquire") {
+		status, err := m.pingWorker(ctx, endpoint)
+		if err != nil {
+			return err
+		}
+		if status.Hash != platform.SelfBinaryHash() || status.Version != protocol.BuildVersion {
+			return protocol.StaleGUIRefError("macOS worker changed; re-observe the desktop", nil)
+		}
+	}
 	var conn net.Conn
 	var err error
 	if (method == "gui.observe" || method == "gui.use_begin" || method == "gui.wait") && SupportsOnDemandWorker() {

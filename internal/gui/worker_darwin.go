@@ -4,7 +4,7 @@ package gui
 
 /*
 #cgo CFLAGS: -fobjc-arc -fblocks
-#cgo LDFLAGS: -framework AppKit -framework ApplicationServices -framework Carbon -framework Foundation -framework CoreGraphics -framework ImageIO -framework IOKit -framework QuartzCore -framework ScreenCaptureKit -framework UniformTypeIdentifiers
+#cgo LDFLAGS: -framework AppKit -framework ApplicationServices -framework Carbon -framework Foundation -framework CoreGraphics -framework ImageIO -framework IOKit -framework QuartzCore -framework ScreenCaptureKit -framework SystemConfiguration -framework UniformTypeIdentifiers
 #include <stdlib.h>
 #include "desktop_darwin.h"
 */
@@ -22,6 +22,28 @@ import (
 )
 
 const nativeDarwinDesktop = true
+
+// SetMacDesktopMode is a process startup option. Never take it from a GUI RPC.
+func SetMacDesktopMode(mode string) error {
+	switch mode {
+	case "isolated":
+		C.ir_set_shared_desktop(0)
+	case "shared":
+		C.ir_set_shared_desktop(1)
+	default:
+		return fmt.Errorf("choose --desktop-mode isolated or shared")
+	}
+	return nil
+}
+
+func macDesktopMode() string {
+	if C.ir_desktop_is_isolated() != 0 {
+		return "isolated"
+	}
+	return "shared"
+}
+
+func (*darwinBackend) desktopMode() string { return macDesktopMode() }
 
 func init() {
 	// AppKit must run on the initial OS thread.
@@ -59,11 +81,15 @@ func macCaptureCapability(status C.enum_ir_capture_status) protocol.CapabilitySt
 	case C.IR_CAPTURE_PERMISSION:
 		return protocol.CapabilityStatus{State: protocol.CapPermissionRequired, Reason: "allow rwd in System Settings > Privacy & Security > Screen & System Audio Recording, then restart the desktop worker"}
 	default:
+		if macDesktopMode() == "isolated" {
+			return protocol.CapabilityStatus{State: protocol.CapSessionUnavailable, Reason: "no verified separate macOS desktop for this account; sign in as the dedicated user via Screen Sharing while a different user owns the primary console"}
+		}
 		return protocol.CapabilityStatus{State: protocol.CapSessionUnavailable, Reason: "the worker needs the active macOS desktop session for its user"}
 	}
 }
 
 func (b *darwinBackend) Observe(params protocol.GUIObserveParams) (*CapturedSnapshot, error) {
+	generation := C.ir_desktop_generation()
 	if !b.captureMu.TryLock() {
 		return nil, protocol.NewError(protocol.ErrInternal, true, protocol.SideEffectNone, "another macOS screenshot is in progress", "Retry the observation.", nil)
 	}
@@ -101,6 +127,7 @@ func (b *darwinBackend) Observe(params protocol.GUIObserveParams) (*CapturedSnap
 
 	bounds := protocol.Rect{X: int(result.x), Y: int(result.y), W: int(result.width), H: int(result.height)}
 	snapshot := &CapturedSnapshot{
+		macGeneration:   uint64(generation),
 		ImageBytes:      C.GoBytes(result.data, C.int(result.size)),
 		ImageMime:       mime,
 		ImageWidth:      int(result.image_width),
@@ -132,6 +159,11 @@ func (b *darwinBackend) Observe(params protocol.GUIObserveParams) (*CapturedSnap
 		if params.IncludeControls && !snapshot.WindowMinimized {
 			snapshot.Controls = macControls(snapshot)
 		}
+	}
+	// ScreenCaptureKit and AX calls can span a user switch. Never publish
+	// pixels or controls after the verified desktop has gone away.
+	if C.ir_desktop_session_active() == 0 || C.ir_desktop_generation() != generation {
+		return nil, protocol.StaleGUIRefError("macOS desktop changed during capture", nil)
 	}
 	return snapshot, nil
 }

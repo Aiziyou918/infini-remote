@@ -15,6 +15,7 @@ extern void irDarwinInputYield(uintptr_t handle, int state);
 
 static const int64_t eventMarker = INT64_C(0x494E46494E495257);
 static atomic_int monitorState;
+static atomic_uint_fast64_t monitorGeneration;
 static atomic_uint_fast64_t lastInput;
 static atomic_bool movedPointer;
 static CFMachPortRef eventTap;
@@ -50,17 +51,21 @@ int ir_input_idle_for(double seconds) {
     if (last != 0 && (double)(uptimeNanos() - last) < seconds * NSEC_PER_SEC) {
         return 0;
     }
+    // Physical HID activity belongs to the person at the Mac. Only the
+    // virtual login's own keyboard and pointer should block its worker.
+    CGEventSourceStateID source = ir_desktop_is_isolated() ?
+        kCGEventSourceStateCombinedSessionState : kCGEventSourceStateHIDSystemState;
     for (size_t i = 0; i < sizeof(inputTypes)/sizeof(inputTypes[0]); i++) {
-        if (CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, inputTypes[i]) < seconds) {
+        if (CGEventSourceSecondsSinceLastEventType(source, inputTypes[i]) < seconds) {
             return 0;
         }
     }
     for (CGMouseButton button = 0; button < 5; button++) {
-        if (CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, button)) {
+        if (CGEventSourceButtonState(source, button)) {
             return 0;
         }
     }
-    CGEventFlags flags = CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState);
+    CGEventFlags flags = CGEventSourceFlagsState(source);
     return (flags & (kCGEventFlagMaskShift | kCGEventFlagMaskControl |
                      kCGEventFlagMaskAlternate | kCGEventFlagMaskCommand)) == 0;
 }
@@ -113,9 +118,10 @@ static CGEventRef observeEvent(CGEventTapProxy proxy, CGEventType type, CGEventR
 int ir_start_input_monitor(void) {
     __block BOOL started = NO;
     dispatch_sync(dispatch_get_main_queue(), ^{
-        if (eventTap != NULL) {
+        if (eventTap != NULL || !ir_desktop_session_active()) {
             return;
         }
+        atomic_store(&monitorGeneration, ir_desktop_generation());
         CGEventMask mask = 0;
         for (size_t i = 0; i < sizeof(inputTypes)/sizeof(inputTypes[0]); i++) {
             mask |= CGEventMaskBit(inputTypes[i]);
@@ -152,8 +158,7 @@ int ir_arm_input_monitor(uintptr_t handle) {
     __block BOOL armed = NO;
     __block pid_t original = 0;
     dispatch_sync(dispatch_get_main_queue(), ^{
-        if (atomic_load(&monitorState) != IR_MONITOR_WAITING || !ir_input_idle() || !ir_usage_visible() ||
-            !ir_desktop_session_active() || ir_secure_input_enabled()) {
+        if (ir_get_monitor_state() != IR_MONITOR_WAITING || !ir_input_idle() || !ir_usage_visible()) {
             return;
         }
         CGEventRef event = CGEventCreate(NULL);
@@ -162,7 +167,7 @@ int ir_arm_input_monitor(uintptr_t handle) {
         }
         initialPointer = CGEventGetLocation(event);
         CFRelease(event);
-        initialApp = NSWorkspace.sharedWorkspace.frontmostApplication;
+        initialApp = ir_desktop_is_isolated() ? nil : NSWorkspace.sharedWorkspace.frontmostApplication;
         original = initialApp.processIdentifier;
         initialWindow = original <= 0 ? nil : focusedWindow(original);
         if (!ir_input_idle()) {
@@ -180,8 +185,9 @@ int ir_arm_input_monitor(uintptr_t handle) {
 
 enum ir_monitor_state ir_get_monitor_state(void) {
     enum ir_monitor_state state = atomic_load(&monitorState);
-    if ((state == IR_MONITOR_ACTIVE || state == IR_MONITOR_RESTORING) &&
-        (!ir_desktop_session_active() || ir_secure_input_enabled())) return IR_MONITOR_FAILED;
+    if ((state == IR_MONITOR_WAITING || state == IR_MONITOR_ACTIVE || state == IR_MONITOR_RESTORING) &&
+        (atomic_load(&monitorGeneration) != ir_desktop_generation() ||
+         !ir_desktop_session_active() || ir_secure_input_enabled())) return IR_MONITOR_FAILED;
     return state;
 }
 
@@ -251,18 +257,20 @@ enum ir_monitor_state ir_stop_input_monitor(int *focus_failed) {
         window = initialWindow;
     });
     pid_t activated = atomic_load(&activatedPID);
-    BOOL restoreFailed = original > 0 && activated > 0 && inputStillQuiet() &&
+    BOOL restoreFailed = !ir_desktop_is_isolated() && original > 0 && activated > 0 && inputStillQuiet() &&
                          !restoreInputFocus(original, window, initialWindowOrder, activated);
     dispatch_sync(dispatch_get_main_queue(), ^{
         previous = atomic_exchange(&monitorState, IR_MONITOR_OFF);
-        if (previous == IR_MONITOR_RESTORING && (!ir_desktop_session_active() || ir_secure_input_enabled())) {
+        if (previous == IR_MONITOR_RESTORING && (atomic_load(&monitorGeneration) != ir_desktop_generation() ||
+            !ir_desktop_session_active() || ir_secure_input_enabled())) {
             previous = IR_MONITOR_FAILED;
-        } else if (previous == IR_MONITOR_RESTORING && ir_input_idle()) {
-            if (atomic_load(&movedPointer)) {
+        } else if (previous == IR_MONITOR_RESTORING && !ir_desktop_is_isolated()) {
+            // Never warp the system cursor from a separate login.
+            if (!ir_input_idle()) {
+                previous = IR_MONITOR_HUMAN;
+            } else if (atomic_load(&movedPointer)) {
                 CGWarpMouseCursorPosition(initialPointer);
             }
-        } else if (previous == IR_MONITOR_RESTORING) {
-            previous = IR_MONITOR_HUMAN;
         }
         initialApp = nil;
         initialWindow = nil;
@@ -302,6 +310,13 @@ static BOOL postEvent(CGEventRef event) {
     return YES;
 }
 
+// Pair a down event even if a human intervened, but only in the same login.
+static void postRelease(CGEventRef event) {
+    if (ir_desktop_session_active() && atomic_load(&monitorGeneration) == ir_desktop_generation()) {
+        CGEventPost(kCGSessionEventTap, event);
+    }
+}
+
 int ir_emit_mouse(enum ir_mouse_action action, int x, int y, int scroll) {
     CGEventSourceRef source = inputSource();
     if (source == NULL) {
@@ -329,8 +344,7 @@ int ir_emit_mouse(enum ir_mouse_action action, int x, int y, int scroll) {
                 CGEventSetIntegerValueField(down, kCGMouseEventClickState, click);
                 CGEventSetIntegerValueField(up, kCGMouseEventClickState, click);
                 if (postEvent(down)) {
-                    // Release a button already pressed even if the person moved during the click.
-                    CGEventPost(kCGSessionEventTap, up);
+                    postRelease(up);
                     delivered++;
                 }
             }
@@ -372,7 +386,7 @@ int ir_emit_key(uint16_t key, uint64_t flags, const uint16_t *text, size_t lengt
             CGEventKeyboardSetUnicodeString(up, length, text);
         }
         if (postEvent(down)) {
-            CGEventPost(kCGSessionEventTap, up);
+            postRelease(up);
             posted = YES;
         }
     }

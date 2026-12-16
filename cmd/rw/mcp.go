@@ -1286,7 +1286,7 @@ func mcpToolDefinitions() []map[string]any {
 			"remote_addr": prop("string", "Target loopback host:port (required for open)"),
 			"forward_id":  prop("string", "Forward id from open (required for close)"),
 		}, "action")},
-		{"name": "remote_gui_observe", "description": "Capture a desktop or window and show the desktop-use notice. Pass usage_id to continue a specific use.", "inputSchema": obj(map[string]any{
+		{"name": "remote_gui_observe", "description": "Capture a desktop or window and show the desktop-use notice. On macOS, desktop_mode identifies isolated or shared access. Pass usage_id to continue a specific use.", "inputSchema": obj(map[string]any{
 			"host":             hostProp,
 			"usage_id":         str,
 			"window_title":     prop("string", "Window title substring; omit for full desktop"),
@@ -1294,7 +1294,7 @@ func mcpToolDefinitions() []map[string]any {
 			"max_width":        num,
 			"format":           prop("string", "Screenshot image format", "png", "jpeg"),
 		}, "host")},
-		{"name": "remote_gui_act", "description": "Perform GUI actions on a snapshot from remote_gui_observe with shared-desktop protection. Prefer control_ref actions before allow_real_input=true. Restore or maximize require a window-scoped snapshot. Re-observe before resuming partial or unverified text input.", "inputSchema": obj(map[string]any{
+		{"name": "remote_gui_act", "description": "Perform GUI actions on the same desktop as the snapshot from remote_gui_observe. Prefer control_ref actions before allow_real_input=true. Restore or maximize require a window-scoped snapshot. Re-observe before resuming partial or unverified text input.", "inputSchema": obj(map[string]any{
 			"host":              hostProp,
 			"request_id":        str,
 			"snapshot_id":       prop("string", "Snapshot id from remote_gui_observe"),

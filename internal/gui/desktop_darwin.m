@@ -4,12 +4,38 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <ImageIO/ImageIO.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
+#import <SystemConfiguration/SystemConfiguration.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <math.h>
+#include <stdatomic.h>
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include "desktop_darwin.h"
+
+// Each worker belongs to one Aqua login. A Space, a second monitor, or a
+// background user with no active console must never qualify for isolation.
+static atomic_bool allowShared;
+static atomic_uint_fast64_t desktopGeneration;
+
+void ir_set_shared_desktop(int enabled) { atomic_store(&allowShared, enabled != 0); }
+int ir_desktop_is_isolated(void) { return !atomic_load(&allowShared); }
+uint64_t ir_desktop_generation(void) { return atomic_load(&desktopGeneration); }
+void ir_desktop_changed(void) { atomic_fetch_add(&desktopGeneration, 1); }
+
+static BOOL separateConsole(uid_t worker) {
+    // SystemConfiguration reports the primary console only. Check its device
+    // owner too: during a login transition the two sources may disagree.
+    uid_t primary = (uid_t)-1;
+    CFStringRef name = SCDynamicStoreCopyConsoleUser(NULL, &primary, NULL);
+    if (!name) return NO;
+    CFRelease(name);
+    struct stat console;
+    return worker >= 501 && worker != (uid_t)-1 && primary >= 501 && primary != (uid_t)-1 &&
+           worker != primary && stat("/dev/console", &console) == 0 && console.st_uid == primary;
+}
 
 int ir_desktop_session_active(void) {
     @autoreleasepool {
@@ -18,8 +44,12 @@ int ir_desktop_session_active(void) {
         NSNumber *onConsole = session[(__bridge NSString *)kCGSessionOnConsoleKey];
         NSNumber *loginDone = session[(__bridge NSString *)kCGSessionLoginDoneKey];
         NSNumber *locked = session[@"CGSSessionScreenIsLocked"];
-        return uid != nil && uid.unsignedIntValue == geteuid() && onConsole.boolValue && loginDone.boolValue &&
-               !locked.boolValue && CGMainDisplayID() != kCGNullDirectDisplay;
+        uid_t worker = geteuid();
+        CGDirectDisplayID display = CGMainDisplayID();
+        if (!uid || uid.unsignedIntValue != worker || !onConsole.boolValue || !loginDone.boolValue ||
+            locked.boolValue || display == kCGNullDirectDisplay) return NO;
+        if (!ir_desktop_is_isolated()) return YES;
+        return getuid() == worker && CGDisplayIsActive(display) && separateConsole(worker);
     }
 }
 

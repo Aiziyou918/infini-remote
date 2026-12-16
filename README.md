@@ -43,7 +43,7 @@ Gemini 网页版和手机端可按[远程 MCP 接入指南](docs/gemini.md)连�
 
 `rw doctor` 显示 Windows 计划任务指向的 `rwd`，后台 worker 日志写入状态目录的 `gui-worker.log`。
 
-macOS 14 或更新版本可使用原生 worker。用 macOS SDK 和 `MACOSX_DEPLOYMENT_TARGET=14.0 CGO_ENABLED=1 go build -a -o bin/rwd ./cmd/rwd` 构建，在 SSH 使用的同一用户已登录桌面时运行 `bin/rwd gui-worker --install`。在系统设置的「隐私与安全」中给实际启动的 `rwd` 授权。截图需要「录屏与系统录音」，读取控件需要「设备控制和数据访问」（部分版本显示为「无障碍」或「辅助功能」），远程操作还需要「输入监控」。授权后重新运行安装命令以重启 worker。使用自定义目录时，注册和连接都要指定同一个 `--state-dir`。用 `rw doctor <host>` 查看权限状态。
+macOS 14 或更新版本的原生 worker 默认使用独立桌面（`isolated`）。让专用标准用户通过屏幕共享登录虚拟显示器，在该账户下运行 `rwd gui-worker --install`，SSH 和 MCP 也连接该账户。如果无法确认独立会话，worker 会拒绝截图和输入，不会自动改用主桌面。单机可用 `rw mac-session` 配合 Agent Desktop 保持登录。详见[独立桌面的配置、授权和构建说明](docs/mac-desktop.md)。
 
 调用 `rw gui observe <host> --window '<窗口标题>' --out <local_path>` 获取窗口截图和可访问控件。省略 `--window` 会按桌面排列合成所有显示器的截图。macOS 和 Windows 使用相同的桌面提示文案、租约倒计时和「结束」按钮。操作前等待桌面空闲，租约期间检测到真人输入会终止操作并使旧快照失效。macOS 键盘快捷键可用 `Command+S` 等组合，坐标操作会重新核对目标窗口和附近像素。多行键盘输入需要可验证的多行文本区，逐次确认输入的文字和换行。`maximize` 填满窗口所在显示器的可用区域，`restore` 可还原最小化的窗口或恢复本次桌面工作进程记录的最大化前位置和大小。
 

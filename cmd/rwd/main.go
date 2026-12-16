@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -125,10 +126,22 @@ func cmdGUIWorker(args []string) error {
 	stateDir := fs.String("state-dir", "", "state directory")
 	encodedStateDir := fs.String("state-dir-base64", "", "state directory encoded as URL-safe base64")
 	install := fs.Bool("install", false, "register on-demand launch for the current desktop user")
-	uninstall := fs.Bool("uninstall", false, "remove on-demand launch for the current Windows desktop user")
+	uninstall := fs.Bool("uninstall", false, "remove on-demand launch for the current desktop user")
 	background := fs.Bool("background", false, "write worker logs to the state directory")
+	var mode string
+	if runtime.GOOS == "darwin" {
+		fs.StringVar(&mode, "desktop-mode", "isolated", "isolated (separate Apple Screen Sharing account) or shared (allow the current desktop)")
+	}
 	_ = fs.Parse(args)
 
+	if runtime.GOOS == "darwin" {
+		if fs.NArg() != 0 {
+			return fmt.Errorf("unexpected gui-worker arguments")
+		}
+		if err := gui.SetMacDesktopMode(mode); err != nil {
+			return err
+		}
+	}
 	if *install && *uninstall {
 		return fmt.Errorf("choose one of --install or --uninstall")
 	}
