@@ -31,7 +31,7 @@
 | `remote_transfer` | 上传、下载文件和管理产物。`local_path` 相对于网关的 `<auth-dir>/transfers` 目录，手机本地文件需要先传到网关 |
 | `remote_forward` | 打开、列出和关闭 TCP 转发。两端只允许回环地址 |
 
-Windows 默认以 `background` 模式观察和填值。先用 `remote_gui_observe` 观察目标窗口。需要真实键鼠时，先连接 Windows 子会话并用 `desktop=child` 重新观察，再按需指定 `allow_real_input=true`。检测到真人接管时停止操作，恢复前重新观察。完成后用 `remote_gui_lease` 传入 `action=end_use` 和 `usage_id`。用户也可在本机桌面提示中结束使用。参阅 [Windows 后台操作](windows-background.md)。
+Windows 主桌面默认允许 Agent 自动选择操作方式。优先用文件接口、Chrome 后台页和控件填值。主桌面已有程序必须使用键鼠时，先用 `remote_gui_observe` 观察目标窗口，确认返回 `main_control_allowed=true` 后再用 `allow_real_input=true` 操作，无需逐次确认。用户切换到「仅后台」时应停止键鼠操作。只有目标应用运行在独立桌面中时才使用 `desktop=child`。检测到真人接管时停止操作，恢复前重新观察。完成后用 `remote_gui_lease` 传入 `action=end_use` 和 `usage_id`。参阅 [Windows 桌面和浏览器操作](windows-background.md)。
 
 ## 在 Windows 上运行
 

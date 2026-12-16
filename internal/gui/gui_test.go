@@ -342,7 +342,7 @@ func TestGUIWorkerObserveActStaleOcclusionAndHumanYield(t *testing.T) {
 	var route protocol.GUILeaseParams
 	wantIsolated := protocol.CapUnsupported
 	if runtime.GOOS == "windows" {
-		// Coordinate actions only belong to a Windows child session.
+		// Exercise child routing independently of the main desktop notice.
 		start(&mockDesktop{&mockGUIBackend{}, "background"}, ep)
 		if got := mgr.checkChild(ctx, ep); got.State != protocol.CapSessionUnavailable {
 			t.Fatalf("unexpected child: %+v", got)

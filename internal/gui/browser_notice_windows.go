@@ -144,6 +144,15 @@ func (b *BrowserNotice) Begin(p protocol.BrowserParams) (func(BrowserReply) Brow
 					b.pages[data.PageID] = browserPage{site: n.state.site}
 				}
 			case "read":
+				var data struct {
+					Origin string `json:"origin"`
+				}
+				if json.Unmarshal(reply.Data, &data) == nil && data.Origin != "" {
+					if u, err := url.Parse(data.Origin); err == nil && u.Hostname() != "" {
+						page.site = u.Hostname()
+						n.state.site = page.site
+					}
+				}
 				page.fresh = true
 				page.generation = gen
 				b.pages[p.PageID] = page

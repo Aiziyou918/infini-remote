@@ -883,7 +883,7 @@ func cmdGUI(cfg globalConfig, args []string) error {
 		fs := flag.NewFlagSet("gui browser", flag.ContinueOnError)
 		var p protocol.BrowserParams
 		fs.StringVar(&p.Action, "action", "status", "status, open, read, click, fill, close")
-		fs.StringVar(&p.URL, "url", "", "approved HTTPS URL")
+		fs.StringVar(&p.URL, "url", "", "approved HTTP or HTTPS URL")
 		fs.StringVar(&p.PageID, "page-id", "", "page_id returned by open")
 		fs.StringVar(&p.Ref, "ref", "", "control reference from read")
 		fs.StringVar(&p.Text, "text", "", "non-sensitive text to fill")
@@ -922,6 +922,9 @@ func cmdGUI(cfg globalConfig, args []string) error {
 		display := fmt.Sprintf("epoch=%s usage=%s lease=%v human_yielded=%v", out.SessionEpoch, out.UsageID, out.Active, out.HumanYielded)
 		if out.NoticeMode != "" {
 			display += " notice=" + out.NoticeMode
+		}
+		if out.MainControlAllowed {
+			display += " main_control_allowed=true"
 		}
 		if out.DesktopMode != "" {
 			display += " desktop_mode=" + out.DesktopMode
@@ -993,6 +996,9 @@ func cmdGUI(cfg globalConfig, args []string) error {
 			}
 		}
 		display := fmt.Sprintf("snapshot=%s epoch=%s usage=%s", out.SnapshotID, out.SessionEpoch, out.UsageID)
+		if out.MainControlAllowed {
+			display += " main_control_allowed=true"
+		}
 		if out.DesktopMode != "" {
 			display += " desktop_mode=" + out.DesktopMode
 		}
@@ -1012,6 +1018,7 @@ func cmdGUI(cfg globalConfig, args []string) error {
 		y := fs.Int("y", -1, "image y")
 		text := fs.String("text", "", "text to type/set")
 		keys := fs.String("keys", "", "key name")
+		allowReal := fs.Bool("allow-real-input", false, "request keyboard or mouse input if the local desktop allows it")
 		leaseMs := fs.Int64("lease-ms", 0, "keep the action lease for a follow-up step, up to 3000 ms")
 		reqID := fs.String("request-id", "", "idempotency request_id")
 		if err := parseFlagsNoExtraArgs(fs, rest); err != nil {
@@ -1028,6 +1035,7 @@ func cmdGUI(cfg globalConfig, args []string) error {
 			ControlRef:      *ctrl,
 			Text:            *text,
 			Keys:            *keys,
+			AllowRealInput:  *allowReal,
 			LeaseDurationMs: *leaseMs,
 		}
 		if *x >= 0 {
@@ -1094,6 +1102,7 @@ func cmdGUI(cfg globalConfig, args []string) error {
 	case "lease-acquire":
 		fs := flag.NewFlagSet("gui lease-acquire", flag.ContinueOnError)
 		desktop := fs.String("desktop", "", "Windows only: background or child")
+		usageID := fs.String("usage-id", "", "current desktop use, required for Windows main desktop control")
 		if err := parseFlagsNoExtraArgs(fs, rest); err != nil {
 			return err
 		}
@@ -1105,7 +1114,7 @@ func cmdGUI(cfg globalConfig, args []string) error {
 		}
 		defer sess.Close()
 		var out protocol.GUILeaseStatus
-		if err := sess.Call(ctx, "gui.lease_acquire", protocol.GUILeaseParams{Desktop: *desktop}, &out); err != nil {
+		if err := sess.Call(ctx, "gui.lease_acquire", protocol.GUILeaseParams{Desktop: *desktop, UsageID: *usageID}, &out); err != nil {
 			return err
 		}
 		return outputData(cfg, out, fmt.Sprintf("[OK] lease active=%v epoch=%s", out.Active, out.SessionEpoch))

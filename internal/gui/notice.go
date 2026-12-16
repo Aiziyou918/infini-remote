@@ -23,6 +23,8 @@ type noticeView struct {
 	markerX, markerY float64
 	markedUntil      time.Time
 	browser          bool
+	mainDesktop      bool
+	mainControl      bool
 	site             string
 	holdGeneration   uint64
 }
@@ -38,13 +40,14 @@ func (v noticeView) mode() string {
 }
 
 type usageNotice struct {
-	mu     sync.Mutex
-	state  noticeView
-	target *StoredSnapshot
-	closed bool
-	done   chan struct{}
-	onHold func(string)
-	onEnd  func()
+	mu            sync.Mutex
+	state         noticeView
+	target        *StoredSnapshot
+	closed        bool
+	done          chan struct{}
+	onHold        func(string)
+	onMainControl func(bool)
+	onEnd         func()
 }
 
 func newNotice(end func()) *usageNotice {
@@ -100,6 +103,7 @@ func (n *usageNotice) toggleHold(mode string) {
 		mode = ""
 	}
 	n.state.hold = mode
+	n.state.mainControl = false
 	n.state.holdGeneration++
 	n.state.version++
 	n.state.markedUntil = time.Time{}
@@ -229,6 +233,48 @@ func (n *usageNotice) publish(version uint64, data []byte) {
 	}
 	n.state.image = data
 	n.state.version++
+}
+
+// Called only from the local desktop notice. Change the authorization and
+// invalidate all previous snapshots atomically, including captures in flight.
+func (w *Worker) setMainControl(id string, allow bool) {
+	w.mu.Lock()
+	n := w.notice
+	if n == nil || w.usageID != id || w.usageBlocked || w.desktopMode() != "background" {
+		w.mu.Unlock()
+		return
+	}
+	n.mu.Lock()
+	if n.closed || n.state.hold != "" || n.state.mainControl == allow {
+		n.mu.Unlock()
+		w.mu.Unlock()
+		return
+	}
+	n.state.mainControl = allow
+	w.backgroundOnly = !allow
+	n.state.activity = "等待重新观察"
+	n.state.markedUntil = time.Time{}
+	n.state.image, n.target = nil, nil
+	n.state.version++
+	w.sessionEpoch = uuid.NewString()
+	clear(w.snapshots)
+	active, generation := w.leaseActive, w.leaseGeneration
+	n.mu.Unlock()
+	w.mu.Unlock()
+	if active {
+		go w.endLease(generation, "")
+	}
+}
+
+// Caller holds w.mu. Only the live main desktop notice can enable input.
+func (w *Worker) mainControlLocked() bool {
+	n := w.notice
+	if n == nil || w.usageBlocked || w.usageID == "" {
+		return false
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return !n.closed && n.state.mainDesktop && n.state.mainControl && n.state.hold == ""
 }
 
 // Called under w.mu. Never wait for UI or for the lease monitor here.

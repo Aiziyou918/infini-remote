@@ -11,6 +11,7 @@
   #state { color:#395961; overflow-wrap:anywhere; }
   button { font:inherit; font-weight:600; width:100%; margin-top:8px; padding:8px; border-radius:8px; border:none; color:white; background:#076959; cursor:pointer; }
   button:disabled { opacity:.5; cursor:default; }
+  #allow { background:#e5f2ef; color:#075d50; }
   #stop { background:#fff0eb; color:#932e10; }
 </style>
 </head>
@@ -18,7 +19,8 @@
 <h1>Infini Remote</h1>
 <p id="state" role="status">正在读取连接状态…</p>
 <strong id="site"></strong>
-<p>允许后，Agent 能以你的登录身份在此网站的新后台标签页读取和操作内容。选中该标签页即可接管。</p>
+<p>允许所有网站后，Agent 可使用你的登录身份读取和操作普通 HTTP 和 HTTPS 网页，包括内网网站。只操作新建的后台标签页，选中标签页即可接管。</p>
+<button id="all" disabled>允许所有网站并连接</button>
 <button id="allow" disabled>允许当前网站并连接</button>
 <button id="stop">停止全部操作并撤销网站授权</button>
 <script src="popup.js"></script>

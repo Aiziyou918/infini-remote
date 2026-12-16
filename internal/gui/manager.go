@@ -76,7 +76,7 @@ const childPrefix = "child-"
 func backgroundInputDenied() error {
 	return protocol.CapabilityUnavailableError("gui_input", protocol.CapabilityStatus{
 		State:  protocol.CapUnsupportedInCurrentMode,
-		Reason: "background mode only allows set_text on an inactive window's UI Automation control. Use desktop=child for clicks, keyboard or window actions",
+		Reason: "background input is limited to UIA set_text on an inactive window. Main desktop actions require a fresh snapshot with main_control_allowed=true and an explicit allow_real_input=true. Respect local background-only mode. Never switch desktops or use shell input to bypass a refusal",
 	})
 }
 
@@ -180,7 +180,7 @@ func (m *Manager) ProbeCapabilities(ctx context.Context) (observe, input, isolat
 	switch status.DesktopMode {
 	case "background":
 		if status.Available {
-			input.Reason = "background UI Automation set_text only; keyboard and pointer require desktop=child"
+			input.Reason = "background UI Automation plus optional main desktop input when the local notice is in automatic mode"
 		}
 	case "isolated":
 		isolated = input

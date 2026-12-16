@@ -1,7 +1,9 @@
 // No permission for cookies, history, debugger, or a list of the user's tabs.
-// The popup grants one exact origin at a time, only for this native connection.
+// The popup selects either specific origins or all web sites for this connection.
 const sites = new Map();
 const pages = new Map();
+const allWeb = ["http://*/*", "https://*/*"];
+let allWindow = null;
 let port = null;
 let message = "";
 
@@ -9,12 +11,13 @@ function ensure(ok, reason) {
   if (!ok) throw new Error(reason);
 }
 function notify() {
-  chrome.action.setBadgeText({text: sites.size ? "ON" : ""});
+  chrome.action.setBadgeText({text: allWindow !== null ? "ALL" : sites.size ? "ON" : ""});
   chrome.runtime.sendMessage({kind: "changed"}).catch(() => {});
 }
 function stop(reason) {
   const old = port;
   port = null;
+  allWindow = null;
   pages.clear();
   sites.clear();
   message = reason;
@@ -29,20 +32,25 @@ chrome.tabs.onRemoved.addListener(forget);
 chrome.tabs.onDetached.addListener(forget);
 chrome.tabs.onReplaced.addListener((added, removed) => forget(removed));
 chrome.windows.onRemoved.addListener(id => {
+  if (allWindow === id) allWindow = null;
   for (const [origin, win] of sites) if (win === id) sites.delete(origin);
-  if (!sites.size && port) stop("授权窗口已关闭");
+  if (allWindow === null && !sites.size && port) stop("授权窗口已关闭");
   else notify();
 });
 chrome.permissions.onRemoved.addListener(() => stop("网站授权已撤销"));
 
 async function approve(m) {
-  const url = new URL(m.origin);
-  ensure(url.protocol === "https:" && url.origin === m.origin, "仅支持 HTTPS 网站");
+  const wide = m.kind === "allowAll";
   const tab = await chrome.tabs.get(m.tabId);
   const win = await chrome.windows.get(m.windowId);
-  ensure(tab.active && tab.windowId === win.id && !win.incognito && win.type === "normal" &&
-    new URL(tab.url).origin === m.origin, "请从该网站的普通标签页授权");
-  ensure(await allowed(url), "请先授予网站权限");
+  ensure(tab.active && tab.windowId === win.id && !win.incognito && win.type === "normal",
+    "请从普通窗口的当前标签页授权");
+  if (wide) {
+    ensure(await chrome.permissions.contains({origins: allWeb}), "请先在 Chrome 允许所有普通网站");
+  } else {
+    const url = new URL(tab.url);
+    ensure(url.origin === m.origin && await allowed(url), "请先授予当前网站权限");
+  }
   if (!port) {
     const channel = chrome.runtime.connectNative("com.infini_remote.browser");
     port = channel;
@@ -61,43 +69,48 @@ async function approve(m) {
       if (port === channel) channel.postMessage({id: request.id, ...reply});
     });
   }
-  sites.set(m.origin, win.id);
+  if (wide) allWindow = win.id;
+  else sites.set(m.origin, win.id);
   notify();
 }
 
 chrome.runtime.onMessage.addListener((m, sender, respond) => {
   if (sender.url !== chrome.runtime.getURL("popup.html")) return;
   if (m.kind === "stop") stop("已停止");
-  if (m.kind === "allow") {
+  if (m.kind === "allow" || m.kind === "allowAll") {
     approve(m).then(() => respond({}), e => respond({error: e.message}));
     return true;
   }
-  respond({sites: [...sites.keys()], message});
+  respond({sites: [...sites.keys()], all: allWindow !== null, message});
 });
 
 function allowed(url) {
-  return chrome.permissions.contains({origins: ["https://" + url.hostname + "/*"]});
+  if (!["https:", "http:"].includes(url.protocol) || url.username || url.password) return false;
+  return chrome.permissions.contains({origins: [url.protocol + "//" + url.hostname + "/*"]});
 }
 async function inactive(id, page, channel) {
   const tab = await chrome.tabs.get(page.tabId);
   if (tab.active || tab.incognito || tab.windowId !== page.windowId) pages.delete(id);
-  ensure(port === channel && pages.get(id) === page && sites.get(page.origin) === page.windowId,
+  const owner = page.wide ? allWindow : sites.get(page.origin);
+  ensure(port === channel && pages.get(id) === page && owner === page.windowId,
     "Page released or taken over. Do not interact with the user's tab.");
   return tab;
 }
 async function dispatch(req, channel) {
   const action = req.action;
-  if (action === "status") return {connected: true, pages: [...pages.keys()]};
+  if (action === "status") return {connected: true, pages: [...pages.keys()],
+    scope: allWindow === null ? "sites" : "all_web", version: chrome.runtime.getManifest().version};
   if (action === "open") {
     const url = new URL(req.url);
-    const windowId = sites.get(url.origin);
-    ensure(url.protocol === "https:" && !url.username && !url.password && windowId !== undefined &&
-      await allowed(url) && port === channel, "Approve this exact HTTPS site in the Chrome extension first.");
+    const wide = allWindow !== null;
+    const windowId = wide ? allWindow : sites.get(url.origin);
+    ensure(windowId !== undefined && await allowed(url) && port === channel,
+      "Approve this HTTP(S) site or all websites in the Chrome extension first.");
     ensure(pages.size < 8, "Close an agent page first.");
     const tab = await chrome.tabs.create({windowId, active: false, url: "about:blank"});
     ensure(port === channel && !tab.active && !tab.incognito, "The background page is unavailable.");
     const id = crypto.randomUUID();
-    const page = {tabId: tab.id, windowId, origin: url.origin};
+    const page = {tabId: tab.id, windowId, origin: url.origin, wide};
     pages.set(id, page);
     try {
       await inactive(id, page, channel);
@@ -121,9 +134,10 @@ async function dispatch(req, channel) {
   }
   ensure(["read", "fill", "click"].includes(action), "Unsupported action.");
   ensure(tab.status === "complete" && !tab.pendingUrl, "Page loading. Read again after it settles.");
-  ensure(tab.url && new URL(tab.url).origin === page.origin && await allowed(new URL(tab.url)),
-    "Navigation left the approved site. No page content returned.");
   const read = action === "read";
+  const url = tab.url && new URL(tab.url);
+  ensure(url && (url.origin === page.origin || (read && page.wide)) && await allowed(url),
+    "Navigation left the approved site or changed origin. Read an approved page before acting.");
   ensure(read || (page.documentId && page.url === tab.url && req.ref), "Read the current document first.");
   const target = {tabId: tab.id};
   if (!read) target.documentIds = [page.documentId];
@@ -132,17 +146,20 @@ async function dispatch(req, channel) {
   try {
     const [injection] = await chrome.scripting.executeScript({
       target, world: "ISOLATED", func: pageAction,
-      args: [tab.url, action, req.ref || "", req.text || ""]
+      args: [tab.url, action, req.ref || "", req.text || "", page.wide]
     });
     const result = injection?.result;
     ensure(result, "Document changed or scripting is unavailable.");
-    await inactive(id, page, channel);
+    const after = await inactive(id, page, channel);
     if (result.error) return Promise.reject(new Error(result.error));
     if (read) {
+      ensure(after.url === tab.url && !after.pendingUrl && await allowed(url) && port === channel,
+        "Page changed during read. Read again.");
+      page.origin = url.origin;
       page.documentId = injection.documentId;
       page.url = tab.url;
     }
-    return {page_id: id, ...result};
+    return {page_id: id, origin: page.origin, ...result};
   } catch (e) {
     e.unknown = !read;
     throw e;
@@ -151,7 +168,7 @@ async function dispatch(req, channel) {
 
 // Runs only in the top frame's isolated world. Never evaluate caller-supplied
 // selectors or code. A ref binds to one DOM node and its observed identity.
-function pageAction(url, action, ref, text) {
+function pageAction(url, action, ref, text, wide) {
   if (location.href !== url || document.visibilityState !== "hidden" || document.hasFocus())
     return {error: "The page changed or is visible. User control takes priority."};
   const state = globalThis;
@@ -170,7 +187,8 @@ function pageAction(url, action, ref, text) {
     if (el.matches("a[href]")) {
       try {
         const link = new URL(el.href);
-        if (link.origin !== location.origin || link.username || link.password || link.protocol !== "https:") return "";
+        if ((!wide && link.origin !== location.origin) || link.username || link.password ||
+            !["http:", "https:"].includes(link.protocol)) return "";
       } catch { return ""; }
     }
     if ([el.target, el.formTarget, document.querySelector("base[target]")?.target].some(t => t && t !== "_self")) return "";

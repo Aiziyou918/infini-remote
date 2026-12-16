@@ -45,7 +45,12 @@ func (w *Worker) useDesktop(requestedID string, explicit bool) (string, error) {
 		if local, ok := w.backend.(noticeBackend); ok {
 			n := newNotice(end)
 			n.onHold = func(mode string) { w.setLocalHold(id, mode) }
+			if w.desktopMode() == "background" {
+				n.state.mainDesktop = true
+				n.onMainControl = func(allow bool) { w.setMainControl(id, allow) }
+			}
 			w.mu.Lock()
+			n.state.mainControl = n.state.mainDesktop && !w.backgroundOnly
 			w.notice = n
 			w.mu.Unlock()
 			err = local.startNotice(n)

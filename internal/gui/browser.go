@@ -41,8 +41,8 @@ func (m *Manager) Browser(ctx context.Context, p protocol.BrowserParams) (json.R
 	case "status":
 	case "open":
 		u, err := url.Parse(p.URL)
-		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || strings.Contains(p.URL, "\\") {
-			return nil, bad("use an approved HTTPS URL without credentials")
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil || strings.Contains(p.URL, "\\") {
+			return nil, bad("use an approved HTTP or HTTPS URL without credentials")
 		}
 	case "read", "close", "click", "fill":
 		if p.PageID == "" || ((p.Action == "click" || p.Action == "fill") && p.Ref == "") {

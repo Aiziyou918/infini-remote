@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 
@@ -34,7 +35,48 @@ func (b *windowsBackend) desktopMode() string {
 }
 
 func (c *childLink) active() bool {
-	return c.live.Load() && windows.WTSGetActiveConsoleSessionId() == c.parent
+	console := windows.WTSGetActiveConsoleSessionId()
+	return c.live.Load() && console != 0 && console != ^uint32(0) && console != c.session
+}
+
+// The parent can remain active over RDP while the physical console is
+// showing the sign-in screen. Bind to the verified pipe server's actual
+// session rather than assuming the console owns InfiniSession.
+func parentSession(conn net.Conn) (uint32, error) {
+	fd, ok := conn.(interface{ Fd() uintptr })
+	if !ok {
+		return 0, fmt.Errorf("cannot identify InfiniSession pipe server")
+	}
+	var pid, session uint32
+	if err := windows.GetNamedPipeServerProcessId(windows.Handle(fd.Fd()), &pid); err != nil {
+		return 0, err
+	}
+	if err := windows.ProcessIdToSessionId(pid, &session); err != nil {
+		return 0, err
+	}
+	return session, nil
+}
+
+func activeParent(parent, child uint32) bool {
+	console := windows.WTSGetActiveConsoleSessionId()
+	if console == 0 || console == ^uint32(0) || console == child || parent == 0 || parent == child {
+		return false
+	}
+	if console == parent {
+		return true
+	}
+	var list *windows.WTS_SESSION_INFO
+	var count uint32
+	if windows.WTSEnumerateSessions(0, 0, 1, &list, &count) != nil || list == nil {
+		return false
+	}
+	defer windows.WTSFreeMemory(uintptr(unsafe.Pointer(list)))
+	for _, s := range unsafe.Slice(list, count) {
+		if s.SessionID == parent {
+			return s.State == windows.WTSActive
+		}
+	}
+	return false
 }
 
 func (c *childLink) heartbeat() error {
@@ -45,7 +87,7 @@ func (c *childLink) heartbeat() error {
 	if err := binary.Read(c.conn, binary.LittleEndian, &ids); err != nil {
 		return err
 	}
-	if ids[0] != c.parent || ids[1] != c.session || c.parent != windows.WTSGetActiveConsoleSessionId() {
+	if ids[0] != c.parent || ids[1] != c.session || !activeParent(c.parent, c.session) {
 		return fmt.Errorf("InfiniSession did not confirm this Windows child desktop")
 	}
 	return nil
@@ -56,8 +98,7 @@ func (b *windowsBackend) ConnectChild(ctx context.Context) (context.Context, err
 	if err != nil {
 		return nil, err
 	}
-	parent := windows.WTSGetActiveConsoleSessionId()
-	if session == 0 || parent == 0 || parent == ^uint32(0) || session == parent {
+	if session == 0 || session == windows.WTSGetActiveConsoleSessionId() {
 		return nil, fmt.Errorf("start the child worker from inside InfiniSession, never on the console")
 	}
 	id, err := platform.CurrentUserIdentity()
@@ -69,6 +110,11 @@ func (b *windowsBackend) ConnectChild(ctx context.Context) (context.Context, err
 	conn, err := platform.NewLocalIPC().Dial(dial, `\\.\pipe\infini-session-`+id.UserID)
 	if err != nil {
 		return nil, fmt.Errorf("connect to InfiniSession: %w", err)
+	}
+	parent, err := parentSession(conn)
+	if err != nil || session == parent {
+		conn.Close()
+		return nil, fmt.Errorf("InfiniSession must be running in a separate parent session")
 	}
 	link := &childLink{session: session, parent: parent, conn: conn}
 	if err := link.heartbeat(); err != nil {

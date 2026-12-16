@@ -22,7 +22,16 @@ var (
 	noticeStock        = gdi32DLL.NewProc("GetStockObject")
 	noticePointer      = user32DLL.NewProc("SetCursor")
 	noticeLoadCursor   = user32DLL.NewProc("LoadCursorW")
+	noticeInputSource  = user32DLL.NewProc("GetCurrentInputMessageSource")
 )
+
+// A grant must come from the local pointer. Do not treat a posted window
+// message or the agent's own injected pointer input as user confirmation.
+func localNoticeClick() bool {
+	var source struct{ device, origin uint32 }
+	ok, _, _ := noticeInputSource.Call(uintptr(unsafe.Pointer(&source)))
+	return ok != 0 && source.device != 0 && source.origin == 1 // IMO_HARDWARE
+}
 
 type noticeCard struct {
 	hwnd, font, small  uintptr
@@ -163,6 +172,11 @@ func (b *noticeCard) button(i int) winRect {
 	left := b.w - b.px(11+int32(len(noticeActions)-i)*50)
 	return winRect{left, b.px(9), left + b.px(47), b.px(37)}
 }
+
+func (b *noticeCard) mainButton() winRect {
+	return winRect{b.w - b.px(137), b.px(42), b.w - b.px(11), b.px(68)}
+}
+
 func (b *noticeCard) hit(x, y int32) string {
 	if x < 0 || y < 0 || x >= b.w || y >= b.h {
 		return ""
@@ -171,6 +185,15 @@ func (b *noticeCard) hit(x, y int32) string {
 		r := b.button(i)
 		if x >= r.Left && x < r.Right && y >= r.Top && y < r.Bottom {
 			return name
+		}
+	}
+	if b.view.mainDesktop && b.view.hold == "" {
+		r := b.mainButton()
+		if x >= r.Left && x < r.Right && y >= r.Top && y < r.Bottom {
+			if b.view.mainControl {
+				return "revoke"
+			}
+			return "grant"
 		}
 	}
 	if b.view.watch && x > b.w-b.px(28) && y > b.h-b.px(26) {
@@ -241,6 +264,10 @@ func (b *noticeCard) release() {
 }
 func (b *noticeCard) command(name string) {
 	switch name {
+	case "grant", "revoke":
+		if b.n.onMainControl != nil && (name == "revoke" || localNoticeClick()) {
+			b.n.onMainControl(name == "grant")
+		}
 	case "silent", "watch":
 		b.n.watch(name == "watch")
 		b.save()
@@ -289,6 +316,9 @@ func leaseOverlayProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr 
 		return 1
 	case 0x0201:
 		b.pressed = b.hit(int32(int16(lParam)), int32(int16(lParam>>16)))
+		if b.pressed == "grant" && !localNoticeClick() {
+			b.pressed = ""
+		}
 		b.origin, b.startWidth = b.pos, b.previewWidth
 		procGetCursorPos.Call(uintptr(unsafe.Pointer(&b.mouse)))
 		return 0
@@ -376,6 +406,15 @@ func (b *noticeCard) paint(screen uintptr) {
 	v := b.view
 	pill(winRect{0, 0, b.w, b.h}, 0, 0x28201A)
 	title := "Agent 使用中"
+	if v.mainDesktop {
+		title = "主桌面 · 仅后台"
+		if v.mainControl {
+			title = "主桌面 · 自动"
+			if b.seconds > 0 {
+				title = "主桌面 · 控制中"
+			}
+		}
+	}
 	if v.browser {
 		title = "Chrome 后台"
 	}
@@ -386,7 +425,7 @@ func (b *noticeCard) paint(screen uintptr) {
 		title = "你已接管"
 	}
 	tint := uintptr(0xC5DF67)
-	if v.hold != "" {
+	if v.hold != "" || (v.mainControl && b.seconds > 0) {
 		tint = 0x73CBFF
 	}
 	pill(winRect{px(14), px(19), px(22), px(27)}, px(9), tint)
@@ -429,7 +468,27 @@ func (b *noticeCard) paint(screen uintptr) {
 	if b.seconds > 0 && v.hold == "" {
 		hint = fmt.Sprintf("%s  ·  移动鼠标或按键停止  ·  %d 秒", hint, b.seconds)
 	}
-	text(winRect{px(15), px(42), b.w - px(12), px(70)}, b.small, 0xD8CDC1, hint, 0)
+	hintRight := b.w - px(12)
+	if v.mainDesktop && v.hold == "" {
+		button := b.mainButton()
+		hintRight = button.Left - px(6)
+		label := "恢复自动模式"
+		hint = "仅后台 · 不使用主桌面键鼠"
+		if v.mainControl {
+			label = "切换为仅后台"
+			hint = v.activity + "  ·  必要时可用键鼠"
+			if b.seconds > 0 {
+				hint = fmt.Sprintf("%s  ·  操作键鼠可打断  ·  %d 秒", v.activity, b.seconds)
+			}
+		}
+		bg, fg := uintptr(0x484039), uintptr(0xFFFFFF)
+		if v.mainControl || b.hover == "grant" || b.hover == "revoke" {
+			bg, fg = tint, 0x2B2318
+		}
+		pill(button, px(12), bg)
+		text(button, b.small, fg, label, 1)
+	}
+	text(winRect{px(15), px(42), hintRight, px(70)}, b.small, 0xD8CDC1, hint, 0)
 	if !v.watch {
 		return
 	}

@@ -159,6 +159,7 @@ type Worker struct {
 	focusRestoreFailed bool
 	usageID            string
 	usageBlocked       bool
+	backgroundOnly     bool
 	notice             *usageNotice
 	usageTimer         *time.Timer
 	usageDeadline      time.Time
@@ -393,6 +394,7 @@ func (w *Worker) Status() *protocol.GUILeaseStatus {
 		exp = &t
 	}
 	status := &protocol.GUILeaseStatus{
+		MainControlAllowed: w.mainControlLocked(),
 		DesktopMode:        w.desktopMode(),
 		UsageID:            w.usageID,
 		UsageEndedByUser:   w.usageBlocked,
@@ -409,7 +411,7 @@ func (w *Worker) Status() *protocol.GUILeaseStatus {
 		status.EmergencyKey = "Use the separate desktop's End button or send input in that session"
 	} else if status.DesktopMode == "child" {
 		status.EmergencyKey = "Close InfiniSession or use End inside the child session"
-	} else if status.DesktopMode == "background" {
+	} else if status.DesktopMode == "background" && !status.MainControlAllowed {
 		status.EmergencyKey = "Use End on the desktop notice"
 	}
 	if status.FocusRestoreFailed {
@@ -423,7 +425,12 @@ func (w *Worker) Status() *protocol.GUILeaseStatus {
 
 func (w *Worker) AcquireLease(params protocol.GUILeaseParams) (*protocol.GUILeaseStatus, error) {
 	if w.desktopMode() == "background" {
-		return nil, backgroundInputDenied()
+		w.mu.Lock()
+		allowed := w.mainControlLocked() && params.UsageID == w.usageID
+		w.mu.Unlock()
+		if !allowed {
+			return nil, backgroundInputDenied()
+		}
 	}
 	if err := w.checkInputCapability(); err != nil {
 		return nil, err
@@ -448,12 +455,13 @@ func (w *Worker) AcquireLease(params protocol.GUILeaseParams) (*protocol.GUILeas
 }
 
 func (w *Worker) acquireLease(params protocol.GUILeaseParams, preflight func() error) (generation uint64, acquired bool, err error) {
-	if w.desktopMode() == "background" {
-		return 0, false, backgroundInputDenied()
-	}
 	w.leaseMu.Lock()
 	defer w.leaseMu.Unlock()
 	w.mu.Lock()
+	if w.desktopMode() == "background" && !w.mainControlLocked() {
+		w.mu.Unlock()
+		return 0, false, backgroundInputDenied()
+	}
 	active, current := w.leaseActive, w.leaseGeneration
 	usageAllowed := w.usageID != "" && !w.usageBlocked && !w.heldLocked() && (params.UsageID == "" || params.UsageID == w.usageID)
 	epoch := w.sessionEpoch
@@ -581,6 +589,7 @@ func (w *Worker) captureForUsage(params protocol.GUIObserveParams, usageID strin
 		w.mu.Unlock()
 		return nil, nil, protocol.StaleGUIRefError("desktop session changed during capture", nil)
 	}
+	mainControl := w.mainControlLocked()
 	leaseActive := w.leaseActive
 	overlayVisible := w.backend.OverlayVisible()
 	humanYielded := w.humanYielded
@@ -627,25 +636,26 @@ func (w *Worker) captureForUsage(params protocol.GUIObserveParams, usageID strin
 	}
 
 	res := &protocol.GUIObserveResult{
-		DesktopMode:     w.desktopMode(),
-		UsageID:         usageID,
-		SnapshotID:      snapID,
-		SessionEpoch:    epoch,
-		ImageWidth:      capSnap.ImageWidth,
-		ImageHeight:     capSnap.ImageHeight,
-		ScreenBounds:    capSnap.ScreenBounds,
-		WindowTitle:     capSnap.WindowTitle,
-		WindowBounds:    capSnap.WindowBounds,
-		WindowMinimized: capSnap.WindowMinimized,
-		DPIScale:        capSnap.DPIScale,
-		ImageMime:       capSnap.ImageMime,
-		ImageToken:      imgToken,
-		ImageSHA256:     imgHash,
-		ImageSize:       int64(len(capSnap.ImageBytes)),
-		Controls:        pubControls,
-		LeaseActive:     leaseActive,
-		OverlayVisible:  overlayVisible,
-		HumanYielded:    humanYielded,
+		MainControlAllowed: mainControl,
+		DesktopMode:        w.desktopMode(),
+		UsageID:            usageID,
+		SnapshotID:         snapID,
+		SessionEpoch:       epoch,
+		ImageWidth:         capSnap.ImageWidth,
+		ImageHeight:        capSnap.ImageHeight,
+		ScreenBounds:       capSnap.ScreenBounds,
+		WindowTitle:        capSnap.WindowTitle,
+		WindowBounds:       capSnap.WindowBounds,
+		WindowMinimized:    capSnap.WindowMinimized,
+		DPIScale:           capSnap.DPIScale,
+		ImageMime:          capSnap.ImageMime,
+		ImageToken:         imgToken,
+		ImageSHA256:        imgHash,
+		ImageSize:          int64(len(capSnap.ImageBytes)),
+		Controls:           pubControls,
+		LeaseActive:        leaseActive,
+		OverlayVisible:     overlayVisible,
+		HumanYielded:       humanYielded,
 	}
 	if params.InlineImage && len(capSnap.ImageBytes) > 0 {
 		res.ImageBase64 = base64.StdEncoding.EncodeToString(capSnap.ImageBytes)
@@ -663,6 +673,7 @@ func (w *Worker) Act(params protocol.GUIActParams) (*protocol.GUIActResult, []by
 	epoch := w.sessionEpoch
 	snap := w.snapshots[params.SnapshotID]
 	usageID, blocked := w.usageID, w.usageBlocked
+	mainControl := w.mainControlLocked()
 	held := w.heldLocked()
 	w.mu.Unlock()
 	if held {
@@ -686,9 +697,9 @@ func (w *Worker) Act(params protocol.GUIActParams) (*protocol.GUIActResult, []by
 		return nil, nil, err
 	}
 
-	// The main Windows session has no input lease, activation or coordinate
-	// fallback. A rejected UIA operation must stay rejected even on retry.
-	if w.desktopMode() == "background" {
+	// An ordinary set_text stays on the focus-free path in automatic mode.
+	// No other operation gets an input lease without explicit tool opt-in.
+	if w.desktopMode() == "background" && !(mainControl && params.AllowRealInput) {
 		setter, ok := w.backend.(interface {
 			SetBackgroundValue(*StoredSnapshot, protocol.GUIActParams, func() error) error
 		})
@@ -870,6 +881,9 @@ func (w *Worker) startActionLease(snap *StoredSnapshot, usageID string, duration
 		if w.usageBlocked || w.heldLocked() || w.usageID != usageID {
 			return desktopUsageEnded()
 		}
+		if w.desktopMode() == "background" && !w.mainControlLocked() {
+			return backgroundInputDenied()
+		}
 		if !w.leaseActive || w.leaseGeneration != generation || w.sessionEpoch != snap.SessionEpoch || !time.Now().Before(w.leaseExpiresAt) {
 			return protocol.StaleGUIRefError("desktop lease or snapshot is no longer active for this action", nil)
 		}
@@ -958,6 +972,7 @@ func (w *Worker) wait(ctx context.Context, params protocol.GUIWaitParams) (*work
 			return nil, err
 		}
 		obs, image, err := w.captureForUsage(protocol.GUIObserveParams{
+			UsageID:         params.UsageID,
 			WindowTitle:     params.WindowTitle,
 			IncludeControls: params.ControlName != "",
 		}, usageID, 0)

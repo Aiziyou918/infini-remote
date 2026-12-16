@@ -53,6 +53,18 @@ sealed class InfiniSession : Form {
     [DllImport("kernel32.dll")] static extern uint WTSGetActiveConsoleSessionId();
     [DllImport("wtsapi32.dll")] static extern bool WTSGetChildSessionId(out uint session);
     [DllImport("wtsapi32.dll")] static extern bool WTSIsChildSessionsEnabled(out bool enabled);
+    [DllImport("wtsapi32.dll", EntryPoint = "WTSQuerySessionInformationW")]
+    static extern bool QuerySession(IntPtr server, uint id, int field, out IntPtr buffer, out uint length);
+    [DllImport("wtsapi32.dll")] static extern void WTSFreeMemory(IntPtr buffer);
+
+    static bool ActiveParent(uint id) {
+        const int connectionState = 8, active = 0;
+        IntPtr data;
+        uint size;
+        if (id == 0 || !QuerySession(IntPtr.Zero, id, connectionState, out data, out size)) return false;
+        try { return size >= 4 && Marshal.ReadInt32(data) == active; }
+        finally { WTSFreeMemory(data); }
+    }
 
     readonly uint parent = (uint)Process.GetCurrentProcess().SessionId;
     readonly ChildControl view = new ChildControl();
@@ -79,8 +91,8 @@ sealed class InfiniSession : Form {
             uint console = WTSGetActiveConsoleSessionId();
             if (console == 0 || console == UInt32.MaxValue)
                 throw new InvalidOperationException("没有可用的控制台桌面。");
-            if ((uint)Process.GetCurrentProcess().SessionId != console) {
-                if (trayMode) return 1;
+            uint current = (uint)Process.GetCurrentProcess().SessionId;
+            if (current != console && !trayMode) {
                 // The Go worker verifies the actual child ID before opening IPC.
                 string dir = AppDomain.CurrentDomain.BaseDirectory;
                 string options = "gui-worker --child --background";
@@ -104,7 +116,7 @@ sealed class InfiniSession : Form {
                 }
                 return 0;
             }
-            if (workerMode) return 1;
+            if (workerMode || !ActiveParent(current)) return 1;
             bool enabled;
             if (!WTSIsChildSessionsEnabled(out enabled) || !enabled)
                 throw new InvalidOperationException("此电脑尚未启用 Windows 子会话。未更改系统设置。");
@@ -154,8 +166,10 @@ sealed class InfiniSession : Form {
         timer.Interval = 250;
         timer.Tick += delegate {
             uint id = 0;
-            bool valid = WTSGetActiveConsoleSessionId() == parent && (int)view.Client.Connected == 1 &&
-                         WTSGetChildSessionId(out id) && id != 0 && id != parent && id != UInt32.MaxValue;
+            bool valid = ActiveParent(parent) && (int)view.Client.Connected == 1 &&
+                         WTSGetChildSessionId(out id) && id != 0 && id != parent && id != UInt32.MaxValue &&
+                         id != WTSGetActiveConsoleSessionId();
+            if (child != id) attempts = 0;
             child = valid ? id : 0;
             lastTick = Environment.TickCount;
             if (linked) attempts = 0;
@@ -210,7 +224,7 @@ sealed class InfiniSession : Form {
             dynamic action = actions.Item(1);
             if (!String.Equals((string)action.Path, Application.ExecutablePath, StringComparison.OrdinalIgnoreCase)
                 || (string)action.Arguments != "--child-worker") return;
-            if (stopping || linked || child != id || WTSGetActiveConsoleSessionId() != parent) return;
+            if (stopping || linked || child != id || !ActiveParent(parent) || id == WTSGetActiveConsoleSessionId()) return;
             const int useSessionId = 4;
             task.RunEx(null, useSessionId, (int)id, null);
         } catch (COMException) {

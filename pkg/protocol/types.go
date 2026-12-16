@@ -382,26 +382,27 @@ type GUIObserveParams struct {
 }
 
 type GUIObserveResult struct {
-	DesktopMode     string       `json:"desktop_mode,omitempty"`
-	UsageID         string       `json:"usage_id,omitempty"`
-	SnapshotID      string       `json:"snapshot_id"`
-	SessionEpoch    string       `json:"session_epoch"`
-	ImageWidth      int          `json:"image_width"`
-	ImageHeight     int          `json:"image_height"`
-	ScreenBounds    Rect         `json:"screen_bounds"`
-	WindowTitle     string       `json:"window_title,omitempty"`
-	WindowBounds    *Rect        `json:"window_bounds,omitempty"`
-	WindowMinimized bool         `json:"window_minimized,omitempty"`
-	DPIScale        float64      `json:"dpi_scale"`
-	ImageMime       string       `json:"image_mime"`
-	ImageToken      string       `json:"image_token,omitempty"`
-	ImageSHA256     string       `json:"image_sha256,omitempty"`
-	ImageSize       int64        `json:"image_size,omitempty"`
-	ImageBase64     string       `json:"image_base64,omitempty"`
-	Controls        []GUIControl `json:"controls,omitempty"`
-	LeaseActive     bool         `json:"lease_active"`
-	OverlayVisible  bool         `json:"overlay_visible"`
-	HumanYielded    bool         `json:"human_yielded,omitempty"`
+	MainControlAllowed bool         `json:"main_control_allowed,omitempty"`
+	DesktopMode        string       `json:"desktop_mode,omitempty"`
+	UsageID            string       `json:"usage_id,omitempty"`
+	SnapshotID         string       `json:"snapshot_id"`
+	SessionEpoch       string       `json:"session_epoch"`
+	ImageWidth         int          `json:"image_width"`
+	ImageHeight        int          `json:"image_height"`
+	ScreenBounds       Rect         `json:"screen_bounds"`
+	WindowTitle        string       `json:"window_title,omitempty"`
+	WindowBounds       *Rect        `json:"window_bounds,omitempty"`
+	WindowMinimized    bool         `json:"window_minimized,omitempty"`
+	DPIScale           float64      `json:"dpi_scale"`
+	ImageMime          string       `json:"image_mime"`
+	ImageToken         string       `json:"image_token,omitempty"`
+	ImageSHA256        string       `json:"image_sha256,omitempty"`
+	ImageSize          int64        `json:"image_size,omitempty"`
+	ImageBase64        string       `json:"image_base64,omitempty"`
+	Controls           []GUIControl `json:"controls,omitempty"`
+	LeaseActive        bool         `json:"lease_active"`
+	OverlayVisible     bool         `json:"overlay_visible"`
+	HumanYielded       bool         `json:"human_yielded,omitempty"`
 }
 
 type GUIActParams struct {
@@ -465,6 +466,7 @@ type GUILeaseParams struct {
 }
 
 type GUILeaseStatus struct {
+	MainControlAllowed bool       `json:"main_control_allowed,omitempty"`
 	NoticeMode         string     `json:"notice_mode,omitempty"`
 	DesktopMode        string     `json:"desktop_mode,omitempty"`
 	UsageID            string     `json:"usage_id,omitempty"`
