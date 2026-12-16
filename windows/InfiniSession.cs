@@ -32,6 +32,9 @@ sealed class ChildControl : AxHost {
 
         dynamic client = Client;
         client.Server = "localhost";
+        // The local child connection needs CredSSP on this control. Do not
+        // set credentials or change the computer's RDP policy.
+        client.AdvancedSettings7.EnableCredSspSupport = true;
         client.DesktopWidth = width;
         client.DesktopHeight = height;
         client.SecuredSettings2.KeyboardHookMode = 0;
@@ -61,15 +64,23 @@ sealed class InfiniSession : Form {
     volatile bool linked;
     volatile bool stopping;
     volatile int lastTick;
+    readonly bool automatic;
+    volatile bool startingWorker;
+    DateTime retryAfter;
+    int attempts;
 
     [STAThread]
-    static void Main() {
+    static int Main(string[] args) {
+        bool trayMode = args.Length == 1 && args[0] == "--tray";
+        bool workerMode = args.Length == 1 && args[0] == "--child-worker";
+        if (args.Length > 0 && !trayMode && !workerMode) return 2;
         Application.EnableVisualStyles();
         try {
             uint console = WTSGetActiveConsoleSessionId();
             if (console == 0 || console == UInt32.MaxValue)
                 throw new InvalidOperationException("没有可用的控制台桌面。");
             if ((uint)Process.GetCurrentProcess().SessionId != console) {
+                if (trayMode) return 1;
                 // The Go worker verifies the actual child ID before opening IPC.
                 string dir = AppDomain.CurrentDomain.BaseDirectory;
                 string options = "gui-worker --child --background";
@@ -84,21 +95,40 @@ sealed class InfiniSession : Form {
                 using (var worker = Process.Start(new ProcessStartInfo(Path.Combine(dir, "rwd.exe"), options) {
                     UseShellExecute = false, CreateNoWindow = true
                 })) {
+                    if (workerMode) {
+                        worker.WaitForExit();
+                        return worker.ExitCode;
+                    }
                     if (worker.WaitForExit(3600) && worker.ExitCode != 0)
                         throw new InvalidOperationException("无法连接子会话。请检查主窗口、状态目录和是否已有 worker。");
                 }
-                return;
+                return 0;
             }
+            if (workerMode) return 1;
             bool enabled;
             if (!WTSIsChildSessionsEnabled(out enabled) || !enabled)
                 throw new InvalidOperationException("此电脑尚未启用 Windows 子会话。未更改系统设置。");
-            using (var host = new InfiniSession()) Application.Run(host);
+            bool first;
+            using (var instance = new Mutex(false, @"Local\InfiniSession-" + WindowsIdentity.GetCurrent().User.Value, out first)) {
+                if (!first) throw new InvalidOperationException("子会话已运行。请双击托盘图标查看。");
+                using (var host = new InfiniSession(trayMode)) Application.Run(host);
+            }
+            return Environment.ExitCode;
         } catch (Exception ex) {
-            MessageBox.Show(ex.Message, "Infini Remote", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            if (!trayMode && !workerMode)
+                MessageBox.Show(ex.Message, "Infini Remote", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return 1;
         }
     }
 
-    InfiniSession() {
+    protected override bool ShowWithoutActivation { get { return automatic; } }
+
+    InfiniSession(bool trayMode) {
+        automatic = trayMode;
+        if (automatic) {
+            ShowInTaskbar = false;
+            Opacity = 0;
+        }
         Text = "Infini Remote  ·  Windows 子会话";
         StartPosition = FormStartPosition.CenterScreen;
         ClientSize = new Size(Math.Min(1280, Screen.PrimaryScreen.WorkingArea.Width - 80),
@@ -128,8 +158,16 @@ sealed class InfiniSession : Form {
                          WTSGetChildSessionId(out id) && id != 0 && id != parent && id != UInt32.MaxValue;
             child = valid ? id : 0;
             lastTick = Environment.TickCount;
+            if (linked) attempts = 0;
+            if (automatic && valid && !linked && !startingWorker && attempts < 3 && DateTime.UtcNow >= retryAfter) {
+                startingWorker = true;
+                attempts++;
+                retryAfter = DateTime.UtcNow.AddSeconds(8);
+                ThreadPool.QueueUserWorkItem(delegate { StartWorker(id); });
+            }
             status.Text = !valid ? "等待 Windows 确认子会话…" : linked ?
                 "子会话已连接 · 关闭窗口即可停止 Agent 桌面操作" :
+                automatic && (attempts < 3 || startingWorker) ? "正在启动子会话 worker…" :
                 "请在下方桌面中打开同一份 InfiniSession.exe，启动子会话 worker";
         };
         Shown += delegate {
@@ -137,8 +175,10 @@ sealed class InfiniSession : Form {
                 view.Connect(1440, 900);
                 timer.Start();
                 new Thread(ServeWorker) { IsBackground = true }.Start();
+                if (automatic) Hide();
             } catch (Exception ex) {
-                MessageBox.Show(this, ex.Message, "无法建立子会话");
+                Environment.ExitCode = 1;
+                if (!automatic) MessageBox.Show(this, ex.Message, "无法建立子会话");
                 Close();
             }
         };
@@ -152,9 +192,32 @@ sealed class InfiniSession : Form {
     }
 
     void Reveal() {
+        Opacity = 1;
         Show();
         WindowState = FormWindowState.Normal;
         Activate();
+    }
+
+    // Run only the companion installed next to this host, in the session
+    // confirmed by the live control. The worker also checks the pipe heartbeat.
+    void StartWorker(uint id) {
+        try {
+            dynamic scheduler = Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service", true));
+            scheduler.Connect();
+            dynamic task = scheduler.GetFolder(@"\").GetTask("Infini Remote Gemini Child Worker");
+            dynamic actions = task.Definition.Actions;
+            if (actions.Count != 1) return;
+            dynamic action = actions.Item(1);
+            if (!String.Equals((string)action.Path, Application.ExecutablePath, StringComparison.OrdinalIgnoreCase)
+                || (string)action.Arguments != "--child-worker") return;
+            if (stopping || linked || child != id || WTSGetActiveConsoleSessionId() != parent) return;
+            const int useSessionId = 4;
+            task.RunEx(null, useSessionId, (int)id, null);
+        } catch (COMException) {
+            // A missing or unavailable task leaves manual startup available.
+        } finally {
+            startingWorker = false;
+        }
     }
 
     // Advertise the parent and child only while the local RDP control is live.

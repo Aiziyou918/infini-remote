@@ -36,6 +36,22 @@ func createKillOnCloseJob() (windows.Handle, error) {
 	return job, nil
 }
 
+// BindProcessTree ties this supervisor and its future descendants to its
+// lifetime. The supervisor alone owns the non-inheritable job handle. Windows
+// closes it on exit even if Task Scheduler forcibly stops the supervisor.
+func BindProcessTree() error {
+	job, err := createKillOnCloseJob()
+	if err != nil {
+		return err
+	}
+	if err := windows.AssignProcessToJobObject(job, windows.CurrentProcess()); err != nil {
+		_ = windows.CloseHandle(job)
+		return err
+	}
+	// Keep the handle until process exit. Closing it here kills this process.
+	return nil
+}
+
 // StartManagedProcess launches a command on Windows inside a Job Object with KILL_ON_JOB_CLOSE
 // (or a ConPTY attached to the Job Object) so the entire child tree terminates cleanly on cancel or timeout.
 func StartManagedProcess(cfg ProcessConfig) (*ManagedProcess, error) {

@@ -78,11 +78,13 @@ go build -trimpath -ldflags="-H=windowsgui" -o "$dir\gemini-task.exe" ./cmd/gemi
 & .\scripts\Install-GeminiTasks.ps1 -PublicUrl $origin -Project $project -Directory $dir -Access full
 ```
 
-计划任务用 `gemini-task.exe` 在后台运行网关和隧道，启动或自动恢复时不会打开命令行窗口。桌面操作时仍会显示使用提示和结束按钮。
+计划任务用 `gemini-task.exe` 在后台运行，启动或自动恢复时不会打开命令行窗口。桌面操作时仍会显示使用提示和结束按钮。
 
-脚本验证隧道配置，注册并启动两个计划任务。它们以当前用户的普通权限运行，用户登录后自动启动，每分钟尝试启动已退出的进程，已运行的实例不会重复启动。重启后要先登录此用户。系统休眠、关机或用户注销期间服务不可用。进程仍在运行但无响应时，需手动重启。
+脚本验证隧道配置，注册并启动三个计划任务。Runtime 单独运行 `rwd serve` 和本机任务，Gateway 提供 HTTP MCP，Tunnel 连接 Cloudflare。网关等待 Runtime 就绪，运行中断线也只连接独立服务。已提交的长任务可在客户端断开、网关或隧道重启期间继续运行。保留 `job_id` 以便重新查询结果。
 
-以下命令可暂停公网服务，也适用于修改配置后重新运行安装脚本之前。请等待原进程退出再替换程序文件。若需撤销已有授权，请另行执行下方撤销命令。
+三个任务以当前用户的普通权限运行，登录后自动启动，每分钟尝试启动已退出的进程，已运行的实例不会重复启动。重启后要先登录此用户。系统休眠、关机或用户注销期间服务不可用。进程仍在运行但无响应时，需手动重启。独立桌面的登录启动需另行[注册子会话](windows-background.md#windows-子会话)。
+
+以下命令可暂停公网服务，保留 Runtime 和现有授权。若需撤销已有授权，请另行执行下方撤销命令。
 
 ```powershell
 $tasks = 'Infini Remote Gemini Tunnel', 'Infini Remote Gemini Gateway'
@@ -101,6 +103,8 @@ foreach ($name in 'Infini Remote Gemini Gateway', 'Infini Remote Gemini Tunnel')
 }
 Get-ScheduledTask -TaskName 'Infini Remote Gemini *' | Select-Object TaskName, State
 ```
+
+重新安装前，先暂停公网服务，确认已提交的任务全部结束，再停用 `Infini Remote Gemini Runtime`。等待进程退出后再替换程序文件。升级旧版时，如果独立服务尚未注册，先正常关闭由网关启动的旧 `rwd serve` 实例。只关闭启动器可能留下旧进程占用端口或状态目录。更新 `rwd.exe` 后，运行时和桌面 worker 都要用同一份新文件重启。网关连接时会核对运行中服务的文件哈希。
 
 ## 连接与撤销
 

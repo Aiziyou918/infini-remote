@@ -16,8 +16,9 @@ try {
     go build -trimpath -mod=readonly -ldflags='-H windowsgui' -o "$dir/" ./cmd/infini-chrome ./cmd/gemini-task
     if ($LASTEXITCODE -ne 0) { throw 'Windows hosts compilation failed' }
     Copy-Item -LiteralPath windows\Register-Chrome.ps1 -Destination $dir
+    Copy-Item -LiteralPath windows\Register-InfiniSession.ps1 -Destination $dir
     Copy-Item -LiteralPath docs\windows-background.md -Destination (Join-Path $dir 'README.md')
-    $files = @('rw.exe', 'rwd.exe', 'gemini-task.exe', 'InfiniSession.exe', 'infini-chrome.exe', 'Register-Chrome.ps1', 'README.md')
+    $files = @('rw.exe', 'rwd.exe', 'gemini-task.exe', 'InfiniSession.exe', 'infini-chrome.exe', 'Register-Chrome.ps1', 'Register-InfiniSession.ps1', 'README.md')
     foreach ($asset in 'manifest.json','worker.js','popup.js','popup.html') {
         Copy-Item -LiteralPath (Join-Path 'windows\chrome' $asset) -Destination $extension
         $files += "chrome/$asset"

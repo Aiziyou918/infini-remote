@@ -35,6 +35,43 @@ func buildTestRWD(t *testing.T) string {
 	return bin
 }
 
+func TestConnectOnlyRequiresIndependentRuntime(t *testing.T) {
+	t.Setenv("RWD_CONNECT_ONLY", "1")
+	dir := t.TempDir()
+	ep, err := platform.ServeEndpoint(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ipc := platform.NewLocalIPC()
+	// An unusable state directory also prevents spawning the test binary
+	// if the connect-only guard ever regresses.
+	badDir := filepath.Join(dir, "file")
+	if err := os.WriteFile(badDir, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := dialOrStartServe(ctx, ipc, badDir, ep, nil); err == nil || !strings.Contains(err.Error(), "managed rwd serve unavailable") {
+		t.Fatalf("unexpected connect-only error: %v", err)
+	}
+	ln, err := ipc.Listen(ep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		if c, err := ln.Accept(); err == nil {
+			_, _ = io.Copy(io.Discard, c)
+			_ = c.Close()
+		}
+	}()
+	conn, err := dialOrStartServe(ctx, ipc, dir, ep, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.Close()
+}
+
 func TestUploadEmptyAndResumeStagedFiles(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

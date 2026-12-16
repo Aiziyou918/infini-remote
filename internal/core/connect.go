@@ -63,6 +63,11 @@ func dialOrStartServe(ctx context.Context, ipc platform.LocalIPC, stateDir, ep s
 	if err == nil {
 		return conn, nil
 	}
+	// A managed gateway must leave recovery to the independent runtime task.
+	// A server spawned here would share the gateway's lifetime.
+	if os.Getenv("RWD_CONNECT_ONLY") == "1" {
+		return nil, fmt.Errorf("managed rwd serve unavailable: %w", err)
+	}
 
 	// Auto-spawn detached `rwd serve --state-dir <stateDir>`.
 	if err := platform.EnsureStateDir(stateDir); err != nil {

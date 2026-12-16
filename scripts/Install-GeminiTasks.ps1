@@ -34,21 +34,39 @@ $triggers = @(
 )
 # A repeated trigger also covers a clean exit. IgnoreNew prevents duplicate connectors.
 $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
-$gateway = 'mcp-http --listen 127.0.0.1:{0} --public-url "{1}" --local-root "{2}" --auth-dir "{3}" --access {4}' -f $Port,$PublicUrl,$Project,$state,$Access
+$gateway = 'managed-gateway --listen 127.0.0.1:{0} --public-url "{1}" --local-root "{2}" --auth-dir "{3}" --access {4}' -f $Port,$PublicUrl,$Project,$state,$Access
 $tunnel = 'tunnel --no-autoupdate --config "{0}" run' -f $config
 $actions = [ordered]@{
+    'Infini Remote Gemini Runtime' = New-ScheduledTaskAction -Execute $launcher -Argument 'managed-serve' -WorkingDirectory $Directory
     'Infini Remote Gemini Gateway' = New-ScheduledTaskAction -Execute $launcher -Argument $gateway -WorkingDirectory $Directory
     'Infini Remote Gemini Tunnel' = New-ScheduledTaskAction -Execute $launcher -Argument $tunnel -WorkingDirectory $Directory
 }
 foreach ($name in $actions.Keys) {
     $old = Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction SilentlyContinue
-    $previous = if ($name -eq 'Infini Remote Gemini Gateway') { $rw } else { $cf }
-    if ($old -and ($old.Actions.Count -ne 1 -or $old.Actions.Execute -notin @($launcher,$previous) -or $old.State -eq 'Running')) {
+    $previous = switch ($name) {
+        'Infini Remote Gemini Gateway' { $rw }
+        'Infini Remote Gemini Runtime' { $rwd }
+        'Infini Remote Gemini Tunnel' { $cf }
+    }
+    $allowed = @($launcher, $previous)
+    if ($name -ne 'Infini Remote Gemini Tunnel') { $allowed += Join-Path $Directory 'gemini-runtime.exe' }
+    if ($old -and ($old.Actions.Count -ne 1 -or $old.Actions.Execute -notin $allowed -or $old.State -eq 'Running')) {
         throw "Check the existing task before replacing it: $name"
     }
 }
+# Older task launchers can exit while their server keeps listening. Never
+# report a successful install against a stale gateway or shared runtime.
+if (Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Where-Object { $_.LocalAddress -in @('127.0.0.1','0.0.0.0','::') }) {
+    throw "A listener already owns port $Port. Stop the old gateway before installing."
+}
+$runtimePath = Join-Path $state 'rwd'
+$oldRuntime = Get-CimInstance Win32_Process -Filter "Name='rwd.exe'" | Where-Object {
+    $_.ExecutablePath -eq $rwd -and $_.CommandLine -match '\sserve\s' -and
+        $_.CommandLine -match ([regex]::Escape($runtimePath) + '("|\s|$)')
+}
+if ($oldRuntime) { throw 'Wait for running jobs and shut down the existing rwd serve before installing.' }
 if ($Access -eq 'full') {
-    & $rwd gui-worker --install --state-dir (Join-Path $state 'rwd')
+    & $rwd gui-worker --install --state-dir $runtimePath
     if ($LASTEXITCODE -ne 0) { throw 'Could not register the GUI worker' }
 }
 foreach ($name in $actions.Keys) {
