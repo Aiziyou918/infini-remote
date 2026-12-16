@@ -63,6 +63,7 @@ type grant struct {
 
 type gateway struct {
 	origin, dir, binding, permissions string
+	resources                         map[string]http.Handler
 	mu                                sync.Mutex
 	pending                           map[string]client
 	approved                          approval
@@ -122,7 +123,7 @@ func (g *gateway) consume(code string) bool {
 func (g *gateway) current() grant {
 	var v grant
 	b, err := os.ReadFile(filepath.Join(g.dir, "grant.json"))
-	if err != nil || json.Unmarshal(b, &v) != nil || v.Binding != g.binding || !time.Now().Before(v.RefreshUntil) {
+	if err != nil || json.Unmarshal(b, &v) != nil || g.resources[v.Binding] == nil || !time.Now().Before(v.RefreshUntil) {
 		return grant{}
 	}
 	return v
@@ -138,15 +139,27 @@ func fail(w http.ResponseWriter, status int, msg string) {
 	respond(w, status, map[string]string{"error": msg})
 }
 
+// PriorAccess keeps an existing grant usable only with its original tool set.
+// Refresh never upgrades a grant. Only a new pairing can change its binding.
+type PriorAccess struct {
+	Permissions string
+	Handler     http.Handler
+}
+
 // Handler is intended for a loopback-only listener behind an HTTPS reverse proxy.
 // The issuer is pinned to local configuration, never inferred from forwarded headers.
-func Handler(origin, dir, target, permissions string, mcp http.Handler) (http.Handler, error) {
+func Handler(origin, dir, target, permissions string, mcp http.Handler, prior ...PriorAccess) (http.Handler, error) {
 	u, err := url.Parse(origin)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || origin != "https://"+u.Host {
 		return nil, errors.New("public-url must be an HTTPS origin without path, credentials or query")
 	}
-	g := &gateway{origin: origin, dir: dir, binding: digest(origin + "\x00" + target + "\x00" + permissions),
+	binding := func(scope string) string { return digest(origin + "\x00" + target + "\x00" + scope) }
+	g := &gateway{origin: origin, dir: dir, binding: binding(permissions),
+		resources:   map[string]http.Handler{binding(permissions): mcp},
 		permissions: permissions, pending: make(map[string]client)}
+	for _, old := range prior {
+		g.resources[binding(old.Permissions)] = old.Handler
+	}
 	mux := http.NewServeMux()
 	resource := func(w http.ResponseWriter, r *http.Request) {
 		respond(w, 200, map[string]any{
@@ -180,7 +193,7 @@ func Handler(origin, dir, target, permissions string, mcp http.Handler) (http.Ha
 			fail(w, 401, "invalid_token")
 			return
 		}
-		mcp.ServeHTTP(w, r)
+		g.resources[v.Binding].ServeHTTP(w, r)
 	})
 
 	limiter := rate.NewLimiter(5, 30)

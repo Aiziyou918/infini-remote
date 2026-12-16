@@ -139,6 +139,14 @@ func TestGoogleAccountLinking(t *testing.T) {
 	}
 	h = newHandler(t, dir, "project-a")
 	request(t, h, 204, "/mcp", "{}", token)
+	// Deploying additional tools must not expand an existing access or refresh token.
+	full := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { t.Error("old grant reached full access") })
+	limited := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
+	h, err = Handler(origin, dir, "project-a", "full", full, PriorAccess{Permissions: "read", Handler: limited})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request(t, h, 204, "/mcp", "{}", token)
 	rf := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {refresh}, "client_id": {id}, "client_secret": {secret}}
 	next := request(t, h, 200, "/token", rf.Encode(), "")
 	request(t, h, 400, "/token", rf.Encode(), "")

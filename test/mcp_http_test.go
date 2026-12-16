@@ -7,7 +7,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
@@ -16,17 +18,25 @@ import (
 	"testing"
 	"time"
 
+	"github.com/infini-remote/infini-remote/internal/platform"
+	"github.com/infini-remote/infini-remote/pkg/protocol"
 	"github.com/infini-remote/infini-remote/pkg/transport"
 )
 
 func TestGeminiLocalProject(t *testing.T) {
 	rw, rwd := buildBinaries(t)
+	for _, access := range []string{"project", "full"} {
+		t.Run(access, func(t *testing.T) { testGeminiAccess(t, rw, rwd, access) })
+	}
+}
+
+func testGeminiAccess(t *testing.T, rw, rwd, access string) {
 	dir, project := filepath.Join(t.TempDir(), "auth"), t.TempDir()
 	const origin = "https://mcp.example.org"
 	const redirect = "https://oauth-redirect.googleusercontent.com/r/infini-test"
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, rw, "mcp-http", "--listen", "127.0.0.1:0", "--public-url", origin, "--auth-dir", dir, "--local-root", project, "--access", "project")
+	cmd := exec.CommandContext(ctx, rw, "mcp-http", "--listen", "127.0.0.1:0", "--public-url", origin, "--auth-dir", dir, "--local-root", project, "--access", access)
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -108,6 +118,26 @@ func TestGeminiLocalProject(t *testing.T) {
 	}
 	post("/token", form.Encode(), 200, &token)
 	bearer = token.Access
+	var list struct {
+		Result struct{ Tools []struct{ Name string } }
+	}
+	post("/mcp", `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`, 200, &list)
+	want := 7
+	if access == "full" {
+		want = 15
+	}
+	if len(list.Result.Tools) != want {
+		t.Fatalf("%s grant: expected %d tools, got %+v", access, want, list.Result.Tools)
+	}
+	gui := 0
+	for _, tool := range list.Result.Tools {
+		if strings.HasPrefix(tool.Name, "remote_gui_") {
+			gui++
+		}
+	}
+	if access == "project" && gui != 0 || access == "full" && gui != 4 {
+		t.Fatalf("%s grant: unexpected GUI count %d", access, gui)
+	}
 	call := func(tool, args string, wantError bool) string {
 		t.Helper()
 		var reply struct {
@@ -152,8 +182,149 @@ func TestGeminiLocalProject(t *testing.T) {
 	if !strings.Contains(logs, "mcp-test") {
 		t.Fatal(logs)
 	}
+	if access == "full" {
+		testGeminiHostTools(t, dir, call)
+		testGeminiDesktop(t, dir, rwd, post)
+	}
 	if err := exec.CommandContext(ctx, rw, "mcp-pair", "--auth-dir", dir, "--revoke").Run(); err != nil {
 		t.Fatal(err)
 	}
 	post("/mcp", "{}", 401, nil)
+}
+
+// Use the actual gateway, rwd, IPC and image stream, without touching a user's desktop.
+func testGeminiDesktop(t *testing.T, dir, rwd string, post func(string, string, int, any) *http.Response) {
+	t.Helper()
+	private, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ep, err := platform.GUIWorkerEndpoint(filepath.Join(private, "rwd"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin, err := os.ReadFile(rwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash := fmt.Sprintf("%x", sha256.Sum256(bin))
+	listener, err := platform.NewLocalIPC().Listen(ep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	const img = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+	snapshot := protocol.GUIObserveResult{SnapshotID: "snap", UsageID: "use", SessionEpoch: "epoch", ImageToken: "fixture", ImageMime: "image/png"}
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+			var req protocol.RPCRequest
+			if json.NewDecoder(conn).Decode(&req) != nil {
+				conn.Close()
+				continue
+			}
+			var result any
+			switch req.Method {
+			case "worker.ping":
+				result = map[string]any{"available": true, "rwd_hash": hash, "rwd_version": protocol.BuildVersion}
+			case "gui.observe":
+				result = map[string]any{"result": snapshot, "raw_image": img}
+			case "gui.act":
+				var p protocol.GUIActParams
+				if json.Unmarshal(req.Params, &p) == nil && p.SnapshotID == "snap" && p.Action == "invoke" && p.ControlRef == "ok" && !p.AllowRealInput {
+					result = map[string]any{"result": protocol.GUIActResult{Delivered: true, ObservedAfter: &snapshot}, "raw_image": img}
+				}
+			case "gui.wait":
+				result = map[string]any{"matched": true, "snapshot": snapshot, "raw_image": img}
+			case "gui.use_end":
+				var p protocol.GUILeaseParams
+				if json.Unmarshal(req.Params, &p) == nil && p.UsageID == "use" {
+					result = protocol.GUILeaseStatus{SessionEpoch: "epoch"}
+				}
+			}
+			_ = json.NewEncoder(conn).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
+			conn.Close()
+		}
+	}()
+	for _, tc := range []struct{ name, args, want string }{
+		{"observe", `{"window_title":"Fixture"}`, `"snapshot_id":"snap"`},
+		{"act", `{"snapshot_id":"snap","action":"invoke","control_ref":"ok","observe_after":true}`, `"delivered":true`},
+		{"wait", `{"control_name":"Done","timeout_ms":500}`, `"matched":true`},
+		{"lease", `{"action":"end_use","usage_id":"use"}`, `"session_epoch":"epoch"`},
+	} {
+		var reply struct {
+			Result struct {
+				IsError bool
+				Content []struct{ Type, Text, Data, MimeType string }
+			}
+		}
+		post("/mcp", fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"remote_gui_%s","arguments":%s}}`, tc.name, tc.args), 200, &reply)
+		parts := reply.Result.Content
+		if reply.Result.IsError || len(parts) == 0 || !strings.Contains(parts[0].Text, tc.want) {
+			t.Fatalf("desktop %s: %+v", tc.name, parts)
+		}
+		if tc.name != "lease" && (len(parts) != 2 || parts[1].Type != "image" || parts[1].MimeType != "image/png" || parts[1].Data != img) {
+			t.Fatalf("missing or corrupted desktop image after %s: %+v", tc.name, parts)
+		}
+	}
+}
+
+func testGeminiHostTools(t *testing.T, dir string, call func(string, string, bool) string) {
+	t.Helper()
+	var target struct {
+		Workspace string `json:"default_workspace"`
+	}
+	if err := json.Unmarshal([]byte(call("remote_hosts", "{}", false)), &target); err != nil || target.Workspace == "" {
+		t.Fatal("missing default workspace")
+	}
+	call("remote_hosts", `{"action":"doctor"}`, false)
+	call("remote_workspace", `{"action":"remove","name":"`+target.Workspace+`"}`, true)
+	ws := t.TempDir()
+	payload, err := json.Marshal(map[string]string{"name": "extra", "action": "register", "root_path": ws})
+	if err != nil {
+		t.Fatal(err)
+	}
+	call("remote_workspace", string(payload), false)
+	call("remote_workspace", `{"action":"reload_env","name":"extra"}`, false)
+	call("remote_transfer", `{"action":"download","remote_path":"note.txt","local_path":"../escape"}`, true)
+	call("remote_transfer", `{"action":"download","remote_path":"note.txt","local_path":"copy.txt"}`, false)
+	call("remote_transfer", `{"action":"upload","workspace":"extra","remote_path":"out.txt","local_path":"copy.txt"}`, false)
+	for _, path := range []string{filepath.Join(ws, "out.txt"), filepath.Join(dir, "transfers", "copy.txt")} {
+		if b, err := os.ReadFile(path); err != nil || string(b) != "project" {
+			t.Fatalf("wrong copy: %s %v", b, err)
+		}
+	}
+	call("remote_read", `{"workspace":"extra","path":"out.txt"}`, false)
+	call("remote_workspace", `{"action":"remove","name":"extra"}`, false)
+	call("remote_forward", `{"action":"open","listen_addr":"0.0.0.0:0","remote_addr":"127.0.0.1:80"}`, true)
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) }))
+	defer s.Close()
+	var fwd struct {
+		ID      string `json:"forward_id"`
+		Address string `json:"listen_addr"`
+	}
+	raw := call("remote_forward", `{"action":"open","remote_addr":"`+s.Listener.Addr().String()+`"}`, false)
+	if err := json.Unmarshal([]byte(raw), &fwd); err != nil || fwd.ID == "" {
+		t.Fatal(raw)
+	}
+	host, _, err := net.SplitHostPort(fwd.Address)
+	if err != nil || !net.ParseIP(host).IsLoopback() {
+		t.Fatal(raw)
+	}
+	c := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+	resp, err := c.Get("http://" + fwd.Address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 204 {
+		t.Fatalf("forward: %d", resp.StatusCode)
+	}
+	call("remote_forward", `{"action":"close","forward_id":"`+fwd.ID+`"}`, false)
+	call("remote_hosts", `{"action":"shutdown"}`, false)
+	call("remote_read", `{"path":"note.txt"}`, false)
 }

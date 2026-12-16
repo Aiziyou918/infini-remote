@@ -31,7 +31,7 @@ Infini Remote 是给 AI 用的 SSH Remote。工作电脑上的 AI 在一个线�
 
 启动 MCP 时，用可重复指定的 `rw mcp-serve --local-transfer-root <目录>` 授权上传和下载使用的本地目录；不需要远程桌面工具时可加 `--disable-gui` 隐藏 `remote_gui_*` 工具。MCP 握手返回精简的 `instructions`，需要给 Claude Code、Codex、Cursor 等 Agent 提供完整触发与使用指引时，可将 [skills/infini-remote/SKILL.md](skills/infini-remote/SKILL.md) 安装到对应 Agent 的 skills 目录。所有端口转发的远端目标均须为回环地址，MCP 的本地监听地址也须为回环地址。上传续传时保留原 `request_id`。未完成的上传暂存保留七天。
 
-Gemini 网页版和手机端可通过 [远程 MCP 接入指南](docs/gemini.md) 连接单个项目。`rw mcp-http` 提供带 OAuth 授权的 Streamable HTTP 端点，默认只读。用 `rw mcp-pair` 在本机生成一次性配对码或撤销授权。启用 `--access project` 后，命令拥有目标账户的系统权限。
+Gemini 网页版和手机端可按[远程 MCP 接入指南](docs/gemini.md)连接本机或 SSH 主机。`rw mcp-http` 提供带 OAuth 授权的 Streamable HTTP 端点，默认只读。用 `rw mcp-pair` 在本机生成一次性配对码或撤销授权。`--access project` 允许以目标账户执行命令。`--access full` 提供全部 15 个工具，包含桌面截图与键鼠操作、工作区和主机管理、文件传输及回环端口转发。升级后需要重新配对才能获得新权限。Windows 可[安装计划任务](docs/gemini.md#在-windows-登录后自动启动和恢复)自动恢复网关和隧道。
 
 `rw upload` 和 `rw download` 都使用 `<host> <workspace> <remote_path> <local_path>`。`rw run` 用 `--cwd` 指定单次任务的工作目录，用可重复的 `--env NAME=VALUE` 覆盖环境变量。
 

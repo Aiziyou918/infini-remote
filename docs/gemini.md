@@ -1,4 +1,4 @@
-# 从 Gemini 网页版和手机端访问项目
+# 从 Gemini 网页版和手机端访问项目和桌面
 
 `rw mcp-http` 为单个使用者提供一个 Streamable HTTP 端点。Gemini 通过 HTTPS 访问反向代理，由代理转发到回环地址上的 `rw`。本机模式直接启动同目录的 `rwd`，无需开放 SSH。远程模式复用已有的 SSH 配置和工作区。
 
@@ -9,10 +9,28 @@
 | `read`（默认） | 读取文件 `remote_read`、搜索内容 `remote_search`、查找路径 `remote_glob` |
 | `write` | 增加 `remote_edit`、`remote_write`，支持按文件哈希检查冲突 |
 | `project` | 再增加 `remote_run`、`remote_job`，支持启动命令、查看日志、等待、取消和 PTY 输入 |
+| `full` | 在项目模式的 7 个工具上增加下列 8 个工具，共 15 个 |
 
 **授权 project 相当于允许对方以目标系统账户运行任意命令。** 工作目录只决定命令从哪里启动。命令能访问账户可读的其他目录、环境变量和网络，也能修改账户可写的文件。需要硬隔离时，请在独立受限账户或虚拟机里运行目标程序。只读模式也能读取项目内的隐藏文件，使用前请将凭据移出共享目录。
 
-网关固定主机和工作区。工具调用无需传入 `host` 或 `workspace`。HTTP 入口不提供工作区管理、主机管理、桌面控制、端口转发或访问网关本机任意路径的传输工具。原有 `rw mcp-serve` 仍使用 stdio。
+网关只连接启动时选定的主机。工具调用省略 `host`。前三种模式固定项目。`full` 模式下，文件和任务工具可用 `workspace` 选择同一主机上的其他已注册工作区，省略时使用默认项目。原有 `rw mcp-serve` 仍使用 stdio。
+
+### 完整权限和桌面操作
+
+**完整授权允许查看已登录账户的桌面、控制应用和访问项目外的资源。** 截图和控件文本可能包含其他窗口里的个人信息。只给信任的账户授权，操作前关闭敏感窗口。
+
+| 工具 | 用途 |
+| --- | --- |
+| `remote_gui_observe` | 观察桌面或指定窗口，返回截图、控件、快照 ID 和桌面使用提示 |
+| `remote_gui_act` | 根据快照操作控件、点击、输入、滚动、切换窗口或发送快捷键 |
+| `remote_gui_wait` | 等待界面变化并按需获取新快照 |
+| `remote_gui_lease` | 查看状态、开始或结束桌面使用、申请或释放短时键鼠控制权 |
+| `remote_hosts` | 查看指定主机、运行诊断或停止目标 `rwd`。后续调用可以重新启动它 |
+| `remote_workspace` | 列出、注册、重载环境或移除其他工作区。默认项目不能被替换或移除 |
+| `remote_transfer` | 上传、下载文件和管理产物。`local_path` 相对于网关的 `<auth-dir>/transfers` 目录，手机本地文件需要先传到网关 |
+| `remote_forward` | 打开、列出和关闭 TCP 转发。两端只允许回环地址 |
+
+桌面控制通过一轮轮截图和操作完成。Windows 需要登录并解锁桌面。先用 `remote_gui_observe` 观察目标窗口，优先使用控件引用。需要真实键鼠时才指定 `allow_real_input=true`。检测到真人接管时停止操作，恢复前重新观察。完成后用 `remote_gui_lease` 传入 `action=end_use` 和 `usage_id`。用户也可在本机桌面提示中结束使用。
 
 ## 在 Windows 上运行
 
@@ -30,7 +48,7 @@ go build -o "$dir\rwd.exe" ./cmd/rwd
 
 - 网关和隧道须保持运行。用 Ctrl+C 停止。每个实例单独使用一个私有 `--auth-dir`，Unix 权限设为 `0700`。本机模式使用其中的 `rwd` 子目录保存独立的工作区和任务记录。
 - 要连接另一台机器，请先用 `rw workspace list <host>` 确认项目，启动时用 `--host <host> --workspace <name>` 替换 `--local-root <path>`。换绑 SSH 别名或工作区前请撤销旧授权。
-- 要运行构建，把 `--access read` 换成 `--access project`。切换域名、项目或权限后需重新连接。Gemini 可能缓存工具定义，变更工具集后请重新添加应用。
+- 要运行构建，把 `--access read` 换成 `--access project`。要操作桌面，请使用 `--access full` 并在目标账户注册桌面工作进程。本机可运行 `& "$dir\rwd.exe" gui-worker --install --state-dir "$dir\state\rwd"`，下方的安装脚本也会在完整模式下执行这一步。
 - 长任务可指定 `wait_timeout_ms: 0`，取得 `job_id` 后用 `remote_job` 读取日志。单次等待上限 60 秒。请求体上限 2 MiB，单次读取或日志请求最多 256 KiB。
 
 ## 用 Cloudflare Tunnel 发布
@@ -50,7 +68,39 @@ ingress:
 
 在另一个终端运行 `cloudflared tunnel --config <配置文件绝对路径> run`。网关只接受配置的 Host 和经 HTTPS 到达代理的请求。代理需要覆盖 `X-Forwarded-Proto` 为真实外部协议，保留 `Authorization`，转发整站的路径与查询参数。不要在 OAuth 和 MCP 路径前插入交互式登录或挑战页面，不要记录令牌、配对码和授权请求内容。停止服务时先关闭隧道，再关闭网关。
 
+## 在 Windows 登录后自动启动和恢复
+
+将 `cloudflared.exe` 和 `tunnel.yml` 放在上面创建的 `$dir` 目录下。先关闭手动启动的隧道和网关，在仓库根目录以平时使用桌面的 Windows 用户运行以下命令。示例开启完整权限，安装脚本默认只读。
+
+```powershell
+& .\scripts\Install-GeminiTasks.ps1 -PublicUrl $origin -Project $project -Directory $dir -Access full
+```
+
+脚本验证隧道配置，注册并启动两个计划任务。它们以当前用户的普通权限运行，用户登录后自动启动，每分钟尝试启动已退出的进程，已运行的实例不会重复启动。重启后要先登录此用户。系统休眠、关机或用户注销期间服务不可用。进程仍在运行但无响应时，需手动重启。
+
+以下命令可暂停公网服务，也适用于修改配置后重新运行安装脚本之前。请等待原进程退出再替换程序文件。若需撤销已有授权，请另行执行下方撤销命令。
+
+```powershell
+$tasks = 'Infini Remote Gemini Tunnel', 'Infini Remote Gemini Gateway'
+foreach ($name in $tasks) {
+    Disable-ScheduledTask -TaskName $name | Out-Null
+    Stop-ScheduledTask -TaskName $name
+}
+```
+
+按原配置恢复运行时，先启动网关，再启动隧道。
+
+```powershell
+foreach ($name in 'Infini Remote Gemini Gateway', 'Infini Remote Gemini Tunnel') {
+    Enable-ScheduledTask -TaskName $name | Out-Null
+    Start-ScheduledTask -TaskName $name
+}
+Get-ScheduledTask -TaskName 'Infini Remote Gemini *' | Select-Object TaskName, State
+```
+
 ## 连接与撤销
+
+**从项目模式升级到完整模式时需要重新配对。** 同一域名和目标下已有的 `project` 授权仍可调用原来的 7 个工具，刷新令牌不会增加权限。检查当前 Google 账户，在 Gemini 重新关联应用并确认授权页列出了桌面操作。若工具列表仍有缓存，移除后用同一地址重新添加。切换域名、项目或其他权限等级时也需要重新连接。
 
 1. 在电脑上进入 [Gemini 已关联的应用](https://gemini.google.com/apps)，选择 **Custom apps → Add a custom app**。填入 `https://mcp.example.com/mcp`，使用自动注册。按 [Google 账户要求](https://support.google.com/gemini/answer/17209137?hl=en)，该入口受地区、年龄、语言、账户类型和历史记录设置限制。
 2. 从 Gemini 发起连接，确认浏览器进入你自己的 HTTPS 域名的 `/authorize` 页面。另开一个本机 PowerShell 窗口执行下面的命令，复制 10 分钟内有效的一次性配对码。只在刚才的授权页输入，不要发给聊天机器人。
