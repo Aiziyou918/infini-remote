@@ -61,11 +61,14 @@ func typeDesktopText(target uintptr, text string, expires time.Time, progress *t
 	}
 	var newlineAsKey bool
 	sendBatch := func(units []uint16) (int, error) { return sendUnicodeBatch(units, newlineAsKey) }
-	if containsTextNewline(text) {
-		editor := focusedWindowIn(target)
-		if !writableMultilineEdit(editor) {
-			return multilineTypeUnavailable()
-		}
+	editor := focusedWindowIn(target)
+	multiline := writableMultilineEdit(editor)
+	if containsTextNewline(text) && !multiline {
+		return multilineTypeUnavailable()
+	}
+	// UIA can return a truncated value for long native multiline Edit controls.
+	// Use the same bounded readback as for Enter, including single-line chunks.
+	if multiline && (containsTextNewline(text) || strings.EqualFold(getClassName(editor), "Edit")) {
 		// Classic Edit already handles the Unicode carriage return. RichEdit
 		// and other verified editors receive an Enter key instead.
 		newlineAsKey = !strings.EqualFold(getClassName(editor), "Edit")
@@ -134,6 +137,13 @@ func typeDesktopTextWithSender(
 	}
 	drainDeadline := expires.Add(-restoreHeadroom)
 	injectDeadline := drainDeadline.Add(-drainBudget)
+	// A slow consumer can advance by only one character per Windows timer
+	// tick (~16 ms). Bound outstanding input by the time left to drain it.
+	inFlightLimit := textMaxInFlightRunes
+	if known {
+		inFlightLimit = min(inFlightLimit, max(1, int(drainBudget/(20*time.Millisecond))))
+	}
+	batchLimit := min(8, inFlightLimit)
 
 	perUnitDelay := 3 * time.Millisecond
 	if known {
@@ -179,11 +189,11 @@ func typeDesktopTextWithSender(
 		start := progress.injected
 		class := textInputClass(want[start])
 		end := start + 1
-		for class != textNewline && end < min(len(want), start+8) && textInputClass(want[end]) == class {
+		for class != textNewline && end < min(len(want), start+batchLimit) && textInputClass(want[end]) == class {
 			end++
 		}
 		if known && start > 0 {
-			maxInFlight := textMaxInFlightRunes - (end - start)
+			maxInFlight := inFlightLimit - (end - start)
 			// Separate ASCII, non-ASCII, and newlines by an application readback.
 			// Some input methods deliver those groups through different paths.
 			if class != previousClass || class == textNewline {

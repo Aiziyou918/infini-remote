@@ -31,7 +31,13 @@ func TestGeminiLocalProject(t *testing.T) {
 }
 
 func testGeminiAccess(t *testing.T, rw, rwd, access string) {
-	dir, project := filepath.Join(t.TempDir(), "auth"), t.TempDir()
+	// The HTTP gateway resolves the directory before deriving the IPC endpoint.
+	// Windows runners may use a short (8.3) temp path for the same directory.
+	temp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, project := filepath.Join(temp, "auth"), t.TempDir()
 	const origin = "https://mcp.example.org"
 	const redirect = "https://oauth-redirect.googleusercontent.com/r/infini-test"
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
@@ -47,13 +53,23 @@ func testGeminiAccess(t *testing.T, rw, rwd, access string) {
 	defer func() {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
-		st, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		st, stop := context.WithTimeout(context.Background(), 12*time.Second)
 		defer stop()
 		opts := transport.DialOptions{DirectCommand: []string{rwd, "connect", "--stdio", "--state-dir", filepath.Join(dir, "rwd")}}
-		if sess, err := transport.Dial(st, opts); err == nil {
-			_ = sess.Call(st, "system.shutdown", nil, nil)
-			_ = sess.Close()
-			time.Sleep(300 * time.Millisecond)
+		sess, err := transport.Dial(st, opts)
+		if err != nil {
+			t.Errorf("connecting to test runtime for cleanup: %v", err)
+			return
+		}
+		defer sess.Close()
+		if err := sess.Call(st, "system.shutdown", nil, nil); err != nil {
+			t.Errorf("stopping test runtime: %v", err)
+			return
+		}
+		select {
+		case <-sess.Done():
+		case <-st.Done():
+			t.Error("test runtime did not stop")
 		}
 	}()
 	line, err := bufio.NewReader(stderr).ReadString('\n')
@@ -195,11 +211,7 @@ func testGeminiAccess(t *testing.T, rw, rwd, access string) {
 // Use the actual gateway, rwd, IPC and image stream, without touching a user's desktop.
 func testGeminiDesktop(t *testing.T, dir, rwd string, post func(string, string, int, any) *http.Response) {
 	t.Helper()
-	private, err := filepath.EvalSymlinks(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ep, err := platform.GUIWorkerEndpoint(filepath.Join(private, "rwd"))
+	ep, err := platform.GUIWorkerEndpoint(filepath.Join(dir, "rwd"))
 	if err != nil {
 		t.Fatal(err)
 	}
