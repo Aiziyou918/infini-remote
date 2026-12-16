@@ -39,7 +39,7 @@ Gemini 网页版和手机端可按[远程 MCP 接入指南](docs/gemini.md)连�
 
 `rw read` 和 `rw edit` 可以用 `--encoding` 指定已知的文本编码，例如 `iso-8859-1` 或 `windows-1252`。编辑时沿用读取时指定的编码。
 
-在 Windows 目标机上，以 SSH 使用的同一账户执行 `rwd gui-worker --install`，可注册按需启动的交互式计划任务。该用户已登录且桌面可用时，`rw gui observe <host> --out <local_path>` 会在需要时启动 worker。使用自定义状态目录时，注册和连接都要指定同一个 `--state-dir`。`rwd gui-worker --uninstall` 移除注册。
+Windows 默认使用后台模式。以 SSH 使用的同一账户执行 `rwd gui-worker --install`，可注册按需启动的交互式计划任务。该用户已登录且桌面可用时，`rw gui observe <host> --out <local_path>` 会在需要时启动 worker。主桌面仅支持观察和指定后台窗口的 UI Automation 填值。需要真实键鼠时，在 InfiniSession 中使用 `--desktop child`。Chrome 通过扩展在同一浏览器配置中新开后台标签页。详见 [Windows 后台操作、浏览器授权及单窗口限制](docs/windows-background.md)。使用自定义状态目录时，注册和连接都要指定同一个 `--state-dir`。`rwd gui-worker --uninstall` 移除注册。
 
 `rw doctor` 显示 Windows 计划任务指向的 `rwd`，后台 worker 日志写入状态目录的 `gui-worker.log`。
 

@@ -1,0 +1,13 @@
+{
+  "manifest_version": 3,
+  "name": "Infini Remote · 后台标签页",
+  "version": "1.0.0",
+  "minimum_chrome_version": "106",
+  "description": "仅在本机允许的网站上为 Agent 新建后台标签页。选中标签页即接管。",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA2EkyV8DQxxqzcro69uG2xV32pDwKexLLnSSBWO92Cvbyr2e72g1fVOMid3UlnfjqZ+9uDClDYJzsYSbj9WIamTfQSKsp82/bOAWRuRrgbznxiJdm3sNfY2m7UgB6Q8lOxzc8QcFxctzRzABvTIz9ukernu2yQJ9mufS5DXAMRf1BaUPQEVacKBfo+oiflrC7mqMSW5Z4Of+gXQBDfbj1KHhX4s/uM6sG/cDirPEEGpu49CZBJr/f2HY8W0W1lwBNzjfpGFy5P+qPdZawhvoWlm9MX/HYO50bPqQ1VlmaIqQCy5RcRizJ6K2jPxQtAYUEBMUxadRC4ddzfYPSVqDu1QIDAQAB",
+  "permissions": ["activeTab", "scripting", "nativeMessaging"],
+  "optional_host_permissions": ["https://*/*"],
+  "action": { "default_popup": "popup.html", "default_title": "Infini Remote" },
+  "background": { "service_worker": "worker.js" },
+  "incognito": "not_allowed"
+}

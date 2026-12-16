@@ -358,7 +358,16 @@ type GUIControl struct {
 	Enabled        bool   `json:"enabled"`
 }
 
+type BrowserParams struct {
+	Action string `json:"action"`
+	PageID string `json:"page_id,omitempty"`
+	URL    string `json:"url,omitempty"`
+	Ref    string `json:"ref,omitempty"`
+	Text   string `json:"text,omitempty"`
+}
+
 type GUIObserveParams struct {
+	Desktop         string `json:"desktop,omitempty"`
 	UsageID         string `json:"usage_id,omitempty"`
 	WindowTitle     string `json:"window_title,omitempty"`
 	IncludeControls bool   `json:"include_controls,omitempty"`
@@ -430,6 +439,7 @@ const (
 )
 
 type GUIWaitParams struct {
+	Desktop     string `json:"desktop,omitempty"`
 	UsageID     string `json:"usage_id,omitempty"`
 	WindowTitle string `json:"window_title,omitempty"`
 	ControlName string `json:"control_name,omitempty"`
@@ -443,6 +453,7 @@ type GUIWaitResult struct {
 }
 
 type GUILeaseParams struct {
+	Desktop    string `json:"desktop,omitempty"`
 	UsageID    string `json:"usage_id,omitempty"`
 	DurationMs int64  `json:"duration_ms,omitempty"`
 	Reason     string `json:"reason,omitempty"`

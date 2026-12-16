@@ -22,6 +22,7 @@
 | 工具 | 用途 |
 | --- | --- |
 | `remote_gui_observe` | 观察桌面或指定窗口，返回截图、控件、快照 ID 和桌面使用提示 |
+| `remote_gui_browser` | 在 Windows 的 Chrome 中用当前登录身份新开后台网页，仅操作扩展在本机获准的网站和 Agent 自己的标签页 |
 | `remote_gui_act` | 根据快照操作控件、点击、输入、滚动、切换窗口或发送快捷键 |
 | `remote_gui_wait` | 等待界面变化并按需获取新快照 |
 | `remote_gui_lease` | 查看状态、开始或结束桌面使用、申请或释放短时键鼠控制权 |
@@ -30,7 +31,7 @@
 | `remote_transfer` | 上传、下载文件和管理产物。`local_path` 相对于网关的 `<auth-dir>/transfers` 目录，手机本地文件需要先传到网关 |
 | `remote_forward` | 打开、列出和关闭 TCP 转发。两端只允许回环地址 |
 
-桌面控制通过一轮轮截图和操作完成。Windows 需要登录并解锁桌面。先用 `remote_gui_observe` 观察目标窗口，优先使用控件引用。需要真实键鼠时才指定 `allow_real_input=true`。检测到真人接管时停止操作，恢复前重新观察。完成后用 `remote_gui_lease` 传入 `action=end_use` 和 `usage_id`。用户也可在本机桌面提示中结束使用。
+Windows 默认以 `background` 模式观察和填值。先用 `remote_gui_observe` 观察目标窗口。需要真实键鼠时，先连接 Windows 子会话并用 `desktop=child` 重新观察，再按需指定 `allow_real_input=true`。检测到真人接管时停止操作，恢复前重新观察。完成后用 `remote_gui_lease` 传入 `action=end_use` 和 `usage_id`。用户也可在本机桌面提示中结束使用。参阅 [Windows 后台操作](windows-background.md)。
 
 ## 在 Windows 上运行
 

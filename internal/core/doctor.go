@@ -82,7 +82,7 @@ func buildDoctorReport(ctx context.Context, stateDir string, startedAt time.Time
 		Status:  inputStatus,
 		Message: fmt.Sprintf("[%s] %s", guiInp.State, guiInp.Reason),
 	})
-	if runtime.GOOS == "darwin" {
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
 		level := "WARN"
 		if guiIso.State == protocol.CapAvailable {
 			level = "OK"

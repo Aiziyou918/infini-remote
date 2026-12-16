@@ -232,17 +232,18 @@ func (s *Server) handshakeMeta(ctx context.Context) protocol.HandshakeMeta {
 	doc := buildDoctorReport(ctx, s.StateDir, s.StartedAt, false)
 	_, _, _, epoch := s.guiMgr.ProbeCapabilities(ctx)
 	return protocol.HandshakeMeta{
-		ProtocolVersion: protocol.ProtocolVersion,
-		RWDVersion:      doc.Info.RWDVersion,
-		RWDHash:         doc.Info.RWDHash,
-		OS:              doc.Info.OS,
-		Arch:            doc.Info.Arch,
-		User:            doc.Info.User,
-		UserID:          doc.Info.UserID,
-		RunMode:         doc.Info.RunMode,
-		SessionID:       doc.Info.SessionID,
-		GUISessionEpoch: epoch,
-		Capabilities:    doc.Info.Capabilities,
+		ProtocolVersion:      protocol.ProtocolVersion,
+		RWDVersion:           doc.Info.RWDVersion,
+		RWDHash:              doc.Info.RWDHash,
+		OS:                   doc.Info.OS,
+		Arch:                 doc.Info.Arch,
+		User:                 doc.Info.User,
+		UserID:               doc.Info.UserID,
+		RunMode:              doc.Info.RunMode,
+		SessionID:            doc.Info.SessionID,
+		GUISessionEpoch:      epoch,
+		WindowsBackgroundGUI: runtime.GOOS == "windows",
+		Capabilities:         doc.Info.Capabilities,
 	}
 }
 
@@ -435,8 +436,20 @@ func (s *Server) handleRPC(ctx context.Context, method string, raw json.RawMessa
 		return s.rpcArtifactDownloadInit(ctx, p)
 
 	// GUI (R8)
-	case "gui.status":
-		return s.guiMgr.Status(ctx)
+	case "gui.browser":
+		var p protocol.BrowserParams
+		if err := decodeParams(raw, &p); err != nil {
+			return nil, err
+		}
+		return s.guiMgr.Browser(ctx, p)
+	case "gui.status", "gui.lease_release":
+		var p protocol.GUILeaseParams
+		if len(raw) > 0 {
+			if err := decodeParams(raw, &p); err != nil {
+				return nil, err
+			}
+		}
+		return s.guiMgr.LeaseCommand(ctx, method, p)
 	case "gui.use_begin", "gui.use_end":
 		var p protocol.GUILeaseParams
 		if len(raw) > 0 {
@@ -448,7 +461,9 @@ func (s *Server) handleRPC(ctx context.Context, method string, raw json.RawMessa
 	case "gui.observe":
 		var p protocol.GUIObserveParams
 		if len(raw) > 0 {
-			_ = json.Unmarshal(raw, &p)
+			if err := decodeParams(raw, &p); err != nil {
+				return nil, err
+			}
 		}
 		return s.guiMgr.Observe(ctx, p)
 	case "gui.act":
@@ -466,11 +481,11 @@ func (s *Server) handleRPC(ctx context.Context, method string, raw json.RawMessa
 	case "gui.lease_acquire":
 		var p protocol.GUILeaseParams
 		if len(raw) > 0 {
-			_ = json.Unmarshal(raw, &p)
+			if err := decodeParams(raw, &p); err != nil {
+				return nil, err
+			}
 		}
 		return s.guiMgr.AcquireLease(ctx, p)
-	case "gui.lease_release":
-		return s.guiMgr.ReleaseLease(ctx)
 
 	default:
 		return nil, protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, "unknown RPC method: "+method, "", nil)

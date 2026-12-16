@@ -71,6 +71,52 @@ func NewManager(stateDir string, ipc platform.LocalIPC) *Manager {
 	}
 }
 
+const childPrefix = "child-"
+
+func backgroundInputDenied() error {
+	return protocol.CapabilityUnavailableError("gui_input", protocol.CapabilityStatus{
+		State:  protocol.CapUnsupportedInCurrentMode,
+		Reason: "background mode only allows set_text on an inactive window's UI Automation control. Use desktop=child for clicks, keyboard or window actions",
+	})
+}
+
+// A snapshot or usage ID is permanently bound to the worker that issued it.
+// A stopped child must never cause a retry against the console.
+func childRequested(params any) (bool, error) {
+	var desktop, id string
+	switch p := params.(type) {
+	case protocol.GUIActParams:
+		id = p.SnapshotID
+	case protocol.GUIObserveParams:
+		desktop, id = p.Desktop, p.UsageID
+	case protocol.GUIWaitParams:
+		desktop, id = p.Desktop, p.UsageID
+	case protocol.GUILeaseParams:
+		desktop, id = p.Desktop, p.UsageID
+	}
+	childID := strings.HasPrefix(id, childPrefix)
+	if desktop != "" && (runtime.GOOS != "windows" || (desktop != "child" && desktop != "background")) {
+		return false, protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, "desktop must be background or child on Windows", "", nil)
+	}
+	if id != "" && desktop != "" && (desktop == "child") != childID {
+		return false, protocol.StaleGUIRefError("desktop and usage ID do not match", nil)
+	}
+	return childID || desktop == "child", nil
+}
+
+func (m *Manager) checkChild(ctx context.Context, ep string) protocol.CapabilityStatus {
+	unavailable := protocol.CapabilityStatus{State: protocol.CapSessionUnavailable, Reason: "open InfiniSession and start the matching worker inside the Windows child desktop"}
+	status, err := m.pingWorker(ctx, ep+"-child")
+	if err != nil || status.DesktopMode != "child" || status.Hash != platform.SelfBinaryHash() || status.Version != protocol.BuildVersion {
+		return unavailable
+	}
+	if !status.Available {
+		unavailable.Reason = status.Reason
+		return unavailable
+	}
+	return protocol.CapabilityStatus{State: protocol.CapAvailable, Reason: "verified Windows child session", Details: map[string]any{"desktop_mode": "child", "session_epoch": status.SessionEpoch}}
+}
+
 // ProbeCapabilities queries the live GUI worker (if running) and reports honest desktop capabilities.
 func (m *Manager) ProbeCapabilities(ctx context.Context) (observe, input, isolated protocol.CapabilityStatus, epoch string) {
 	isolated = protocol.CapabilityStatus{State: protocol.CapUnsupported, Reason: "isolated desktop input is not enabled"}
@@ -81,6 +127,9 @@ func (m *Manager) ProbeCapabilities(ctx context.Context) (observe, input, isolat
 			isolated = st
 		}
 		return st, st, isolated, ""
+	}
+	if runtime.GOOS == "windows" {
+		isolated = m.checkChild(ctx, ep)
 	}
 	pctx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
 	defer cancel()
@@ -129,6 +178,10 @@ func (m *Manager) ProbeCapabilities(ctx context.Context) (observe, input, isolat
 		input = *status.Input
 	}
 	switch status.DesktopMode {
+	case "background":
+		if status.Available {
+			input.Reason = "background UI Automation set_text only; keyboard and pointer require desktop=child"
+		}
 	case "isolated":
 		isolated = input
 		if input.State == protocol.CapAvailable {
@@ -207,27 +260,23 @@ func (m *Manager) AcquireLease(ctx context.Context, params protocol.GUILeasePara
 }
 
 func (m *Manager) ReleaseLease(ctx context.Context) (*protocol.GUILeaseStatus, error) {
+	return m.LeaseCommand(ctx, "gui.lease_release", protocol.GUILeaseParams{})
+}
+
+func (m *Manager) LeaseCommand(ctx context.Context, method string, params protocol.GUILeaseParams) (*protocol.GUILeaseStatus, error) {
 	ep, err := platform.GUIWorkerEndpoint(m.stateDir)
 	if err != nil {
 		return nil, protocol.CapabilityUnavailableError("gui_input", protocol.CapabilityStatus{State: protocol.CapSessionUnavailable, Reason: err.Error()})
 	}
 	var out protocol.GUILeaseStatus
-	if err := m.callWorker(ctx, ep, "gui.lease_release", nil, &out); err != nil {
+	if err := m.callWorker(ctx, ep, method, params, &out); err != nil {
 		return nil, wrapWorkerConnError("gui_input", err)
 	}
 	return &out, nil
 }
 
 func (m *Manager) Status(ctx context.Context) (*protocol.GUILeaseStatus, error) {
-	ep, err := platform.GUIWorkerEndpoint(m.stateDir)
-	if err != nil {
-		return nil, protocol.CapabilityUnavailableError("gui_observe", protocol.CapabilityStatus{State: protocol.CapSessionUnavailable, Reason: err.Error()})
-	}
-	var out protocol.GUILeaseStatus
-	if err := m.callWorker(ctx, ep, "gui.status", nil, &out); err != nil {
-		return nil, wrapWorkerConnError("gui_observe", err)
-	}
-	return &out, nil
+	return m.LeaseCommand(ctx, "gui.status", protocol.GUILeaseParams{})
 }
 
 func (m *Manager) DesktopUse(ctx context.Context, begin bool, params protocol.GUILeaseParams) (*protocol.GUILeaseStatus, error) {
@@ -277,20 +326,30 @@ func (m *Manager) GetImage(token string) ([]byte, string, string, bool) {
 }
 
 func (m *Manager) callWorker(ctx context.Context, endpoint, method string, params any, out any) error {
-	// Observe/begin/wait already check the binary on launch. Do not let an
-	// old, shared-only Mac worker execute an action during a rolling upgrade.
-	if nativeDarwinDesktop && (method == "gui.act" || method == "gui.lease_acquire") {
+	child, err := childRequested(params)
+	if err != nil {
+		return err
+	}
+	if child {
+		if runtime.GOOS != "windows" {
+			return protocol.StaleGUIRefError("child references require a Windows target", nil)
+		}
+		if st := m.checkChild(ctx, endpoint); st.State != protocol.CapAvailable {
+			return protocol.CapabilityUnavailableError("gui_isolated_input", st)
+		}
+		endpoint += "-child"
+	} else if SupportsOnDemandWorker() && (method == "gui.act" || method == "gui.lease_acquire") {
 		status, err := m.pingWorker(ctx, endpoint)
 		if err != nil {
 			return err
 		}
-		if status.Hash != platform.SelfBinaryHash() || status.Version != protocol.BuildVersion {
-			return protocol.StaleGUIRefError("macOS worker changed; re-observe the desktop", nil)
+		if status.Hash != platform.SelfBinaryHash() || status.Version != protocol.BuildVersion ||
+			(runtime.GOOS == "windows" && status.DesktopMode != "background") {
+			return protocol.StaleGUIRefError("worker changed; re-observe the desktop", nil)
 		}
 	}
 	var conn net.Conn
-	var err error
-	if (method == "gui.observe" || method == "gui.use_begin" || method == "gui.wait") && SupportsOnDemandWorker() {
+	if !child && (method == "gui.observe" || method == "gui.use_begin" || method == "gui.wait") && SupportsOnDemandWorker() {
 		conn, err = m.dialWorkerForObserve(ctx, endpoint)
 	} else {
 		conn, err = m.dialWorker(ctx, endpoint)

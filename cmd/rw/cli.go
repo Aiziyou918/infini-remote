@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -862,9 +863,9 @@ func cmdForward(cfg globalConfig, args []string) error {
 }
 
 func cmdGUI(cfg globalConfig, args []string) error {
-	const guiUsage = "usage: rw gui <status|begin|end|observe|act|wait|lease-acquire|lease-release> <host> ..."
+	const guiUsage = "usage: rw gui <status|begin|end|observe|act|wait|lease-acquire|lease-release|browser> <host> ..."
 	if len(args) == 0 {
-		return invalidParamsError("missing GUI action or host", "Use rw gui <status|begin|end|observe|act|wait|lease-acquire|lease-release> <host> ...")
+		return invalidParamsError("missing GUI action or host", guiUsage)
 	}
 	if isHelpArg(args[0]) {
 		return helpUsage(guiUsage)
@@ -873,13 +874,37 @@ func cmdGUI(cfg globalConfig, args []string) error {
 		// Allow `rw gui observe --help` to display subcommand flag help without dialing.
 		args = []string{args[0], "", args[1]}
 	} else if len(args) < 2 {
-		return invalidParamsError("missing GUI action or host", "Use rw gui <status|begin|end|observe|act|wait|lease-acquire|lease-release> <host> ...")
+		return invalidParamsError("missing GUI action or host", guiUsage)
 	}
 	action, host, rest := args[0], args[1], args[2:]
 
 	switch action {
+	case "browser":
+		fs := flag.NewFlagSet("gui browser", flag.ContinueOnError)
+		var p protocol.BrowserParams
+		fs.StringVar(&p.Action, "action", "status", "status, open, read, click, fill, close")
+		fs.StringVar(&p.URL, "url", "", "approved HTTPS URL")
+		fs.StringVar(&p.PageID, "page-id", "", "page_id returned by open")
+		fs.StringVar(&p.Ref, "ref", "", "control reference from read")
+		fs.StringVar(&p.Text, "text", "", "non-sensitive text to fill")
+		if err := parseFlagsNoExtraArgs(fs, rest); err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		sess, err := connectHost(ctx, cfg, host)
+		if err != nil {
+			return err
+		}
+		defer sess.Close()
+		var out json.RawMessage
+		if err := sess.Call(ctx, "gui.browser", p, &out); err != nil {
+			return err
+		}
+		return outputData(cfg, out, string(out))
 	case "status":
 		fs := flag.NewFlagSet("gui status", flag.ContinueOnError)
+		desktop := fs.String("desktop", "", "Windows only: background or child")
 		if err := parseFlagsNoExtraArgs(fs, rest); err != nil {
 			return err
 		}
@@ -891,7 +916,7 @@ func cmdGUI(cfg globalConfig, args []string) error {
 		}
 		defer sess.Close()
 		var out protocol.GUILeaseStatus
-		if err := sess.Call(ctx, "gui.status", nil, &out); err != nil {
+		if err := sess.Call(ctx, "gui.status", protocol.GUILeaseParams{Desktop: *desktop}, &out); err != nil {
 			return err
 		}
 		display := fmt.Sprintf("epoch=%s usage=%s lease=%v human_yielded=%v", out.SessionEpoch, out.UsageID, out.Active, out.HumanYielded)
@@ -901,6 +926,7 @@ func cmdGUI(cfg globalConfig, args []string) error {
 		return outputData(cfg, out, display)
 	case "begin", "end":
 		fs := flag.NewFlagSet("gui "+action, flag.ContinueOnError)
+		desktop := fs.String("desktop", "", "Windows only: background or child")
 		id := fs.String("usage-id", "", "end only the matching desktop use")
 		if err := parseFlagsNoExtraArgs(fs, rest); err != nil {
 			return err
@@ -917,7 +943,7 @@ func cmdGUI(cfg globalConfig, args []string) error {
 			method = "gui.use_end"
 		}
 		var out protocol.GUILeaseStatus
-		if err := sess.Call(ctx, method, protocol.GUILeaseParams{UsageID: *id}, &out); err != nil {
+		if err := sess.Call(ctx, method, protocol.GUILeaseParams{Desktop: *desktop, UsageID: *id}, &out); err != nil {
 			return err
 		}
 		if action == "end" && out.UsageID == "" {
@@ -926,6 +952,7 @@ func cmdGUI(cfg globalConfig, args []string) error {
 		return outputData(cfg, out, fmt.Sprintf("usage=%s", out.UsageID))
 	case "observe":
 		fs := flag.NewFlagSet("gui observe", flag.ContinueOnError)
+		desktop := fs.String("desktop", "", "Windows only: background or child")
 		win := fs.String("window", "", "window title substring")
 		ctrls := fs.Bool("controls", true, "include interactive controls")
 		outFile := fs.String("out", "", "save screenshot to local file")
@@ -942,6 +969,7 @@ func cmdGUI(cfg globalConfig, args []string) error {
 		defer sess.Close()
 		var out protocol.GUIObserveResult
 		if err := sess.Call(ctx, "gui.observe", protocol.GUIObserveParams{
+			Desktop:         *desktop,
 			UsageID:         *usageID,
 			WindowTitle:     *win,
 			IncludeControls: *ctrls,
@@ -1034,6 +1062,7 @@ func cmdGUI(cfg globalConfig, args []string) error {
 		return outputData(cfg, out, display)
 	case "wait":
 		fs := flag.NewFlagSet("gui wait", flag.ContinueOnError)
+		desktop := fs.String("desktop", "", "Windows only: background or child")
 		window := fs.String("window", "", "window title substring")
 		control := fs.String("control", "", "control name substring")
 		timeout := fs.Int64("timeout-ms", 10000, "condition wait in milliseconds")
@@ -1050,6 +1079,7 @@ func cmdGUI(cfg globalConfig, args []string) error {
 		defer sess.Close()
 		var out protocol.GUIWaitResult
 		if err := sess.Call(ctx, "gui.wait", protocol.GUIWaitParams{
+			Desktop: *desktop,
 			UsageID: *usageID, WindowTitle: *window, ControlName: *control, TimeoutMs: *timeout,
 		}, &out); err != nil {
 			return err
@@ -1060,6 +1090,7 @@ func cmdGUI(cfg globalConfig, args []string) error {
 		return outputData(cfg, out, fmt.Sprintf("matched=true snapshot=%s epoch=%s usage=%s", out.Snapshot.SnapshotID, out.Snapshot.SessionEpoch, out.Snapshot.UsageID))
 	case "lease-acquire":
 		fs := flag.NewFlagSet("gui lease-acquire", flag.ContinueOnError)
+		desktop := fs.String("desktop", "", "Windows only: background or child")
 		if err := parseFlagsNoExtraArgs(fs, rest); err != nil {
 			return err
 		}
@@ -1071,12 +1102,13 @@ func cmdGUI(cfg globalConfig, args []string) error {
 		}
 		defer sess.Close()
 		var out protocol.GUILeaseStatus
-		if err := sess.Call(ctx, "gui.lease_acquire", protocol.GUILeaseParams{}, &out); err != nil {
+		if err := sess.Call(ctx, "gui.lease_acquire", protocol.GUILeaseParams{Desktop: *desktop}, &out); err != nil {
 			return err
 		}
 		return outputData(cfg, out, fmt.Sprintf("[OK] lease active=%v epoch=%s", out.Active, out.SessionEpoch))
 	case "lease-release":
 		fs := flag.NewFlagSet("gui lease-release", flag.ContinueOnError)
+		desktop := fs.String("desktop", "", "Windows only: background or child")
 		if err := parseFlagsNoExtraArgs(fs, rest); err != nil {
 			return err
 		}
@@ -1088,7 +1120,7 @@ func cmdGUI(cfg globalConfig, args []string) error {
 		}
 		defer sess.Close()
 		var out protocol.GUILeaseStatus
-		if err := sess.Call(ctx, "gui.lease_release", nil, &out); err != nil {
+		if err := sess.Call(ctx, "gui.lease_release", protocol.GUILeaseParams{Desktop: *desktop}, &out); err != nil {
 			return err
 		}
 		display := fmt.Sprintf("[OK] lease released active=%v", out.Active)

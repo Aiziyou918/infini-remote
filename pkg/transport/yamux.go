@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -161,6 +162,13 @@ func (c *ClientSession) readControlLoop(br *bufio.Reader) {
 func (c *ClientSession) Call(ctx context.Context, method string, params any, out any) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	// Older Windows servers silently ignore the desktop selector and may
+	// inject input on the console. Require a positive handshake before GUI use.
+	if strings.HasPrefix(method, "gui.") && c.Meta != nil && c.Meta.OS == "windows" && !c.Meta.WindowsBackgroundGUI &&
+		method != "gui.use_end" && method != "gui.lease_release" && method != "gui.status" {
+		return protocol.NewError(protocol.ErrVersionMismatch, false, protocol.SideEffectNone,
+			"Windows rwd does not support background GUI routing", "Update and restart rwd before desktop work.", nil)
 	}
 	idNum := c.nextID.Add(1)
 	idRaw := json.RawMessage(fmt.Sprintf("%d", idNum))

@@ -263,7 +263,7 @@ func automationControls(hwnd uintptr, origin protocol.Rect, width, height int) [
 	return controls
 }
 
-func actAutomationControl(snap *StoredSnapshot, ctrl *StoredControl, params protocol.GUIActParams, beforeCall func() error) (string, error) {
+func actAutomationControl(snap *StoredSnapshot, ctrl *StoredControl, params protocol.GUIActParams, beforeCall func() error, expectedValue *string) (string, error) {
 	var result error
 	found := false
 	err := withUIAutomation(snapshotTarget(snap), func(walker, root *uiaObject) {
@@ -279,7 +279,7 @@ func actAutomationControl(snap *StoredSnapshot, ctrl *StoredControl, params prot
 				result = protocol.StaleGUIRefError("UI Automation control name or position changed since observation", map[string]any{"control_ref": ctrl.Public.Ref})
 				return true
 			}
-			result = invokeAutomationPattern(element, params, beforeCall)
+			result = invokeAutomationPattern(element, params, beforeCall, expectedValue)
 			return true
 		})
 	})
@@ -295,7 +295,7 @@ func actAutomationControl(snap *StoredSnapshot, ctrl *StoredControl, params prot
 	return "ui_automation", nil
 }
 
-func invokeAutomationPattern(element *uiaObject, params protocol.GUIActParams, beforeCall func() error) error {
+func invokeAutomationPattern(element *uiaObject, params protocol.GUIActParams, beforeCall func() error, expectedValue *string) error {
 	if enabled, _ := element.getBool(uiaCurrentEnabled); !enabled {
 		return controlUnavailable("the UI Automation control is disabled")
 	}
@@ -335,6 +335,13 @@ func invokeAutomationPattern(element *uiaObject, params protocol.GUIActParams, b
 			return controlUnavailable(fmt.Sprintf("allocate UI Automation text value: %v", err))
 		}
 		defer procSysFreeString.Call(bstr)
+		if expectedValue != nil {
+			// Do not overwrite a draft edited after the background observation.
+			current, truncated, ok := value.getBoundedString(uiaCurrentValue, maxObservedControlValue)
+			if !ok || truncated || current != *expectedValue {
+				return protocol.StaleGUIRefError("background value changed since observation", nil)
+			}
+		}
 		if err := beforeCall(); err != nil {
 			return err
 		}

@@ -129,11 +129,18 @@ func cmdGUIWorker(args []string) error {
 	uninstall := fs.Bool("uninstall", false, "remove on-demand launch for the current desktop user")
 	background := fs.Bool("background", false, "write worker logs to the state directory")
 	var mode string
+	var child bool
+	if runtime.GOOS == "windows" {
+		fs.BoolVar(&child, "child", false, "serve only inside the connected InfiniSession Windows child desktop")
+	}
 	if runtime.GOOS == "darwin" {
 		fs.StringVar(&mode, "desktop-mode", "isolated", "isolated (separate Apple Screen Sharing account) or shared (allow the current desktop)")
 	}
 	_ = fs.Parse(args)
 
+	if child && (*install || *uninstall) {
+		return fmt.Errorf("a child worker must start inside its live child session")
+	}
 	if runtime.GOOS == "darwin" {
 		if fs.NArg() != 0 {
 			return fmt.Errorf("unexpected gui-worker arguments")
@@ -165,13 +172,31 @@ func cmdGUIWorker(args []string) error {
 	if err != nil {
 		return err
 	}
-	worker := gui.NewWorker(gui.NewPlatformBackend(), platform.NewLocalIPC())
+	backend := gui.NewPlatformBackend()
+	if child {
+		childBackend, ok := backend.(interface {
+			ConnectChild(context.Context) (context.Context, error)
+		})
+		if !ok {
+			return fmt.Errorf("Windows child sessions are unavailable")
+		}
+		ctx, err = childBackend.ConnectChild(ctx)
+		if err != nil {
+			return err
+		}
+		ep += "-child"
+	}
+	worker := gui.NewWorker(backend, platform.NewLocalIPC())
 	var log io.Writer = os.Stderr
 	if *background {
 		if err := platform.EnsureStateDir(sd); err != nil {
 			return err
 		}
-		f, err := platform.OpenDiagnosticLog(filepath.Join(sd, "gui-worker.log"))
+		name := "gui-worker.log"
+		if child {
+			name = "gui-child.log"
+		}
+		f, err := platform.OpenDiagnosticLog(filepath.Join(sd, name))
 		if err != nil {
 			return err
 		}

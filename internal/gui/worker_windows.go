@@ -240,6 +240,7 @@ type paintStruct struct {
 }
 
 type windowsBackend struct {
+	child        *childLink
 	mu           sync.Mutex
 	usageMu      sync.Mutex
 	usageThread  *desktopOverlayThread
@@ -275,6 +276,9 @@ func (b *windowsBackend) initDPIAwareness() {
 func (b *windowsBackend) Name() string { return "windows_win32" }
 
 func (b *windowsBackend) Available() (bool, string) {
+	if b.child != nil && !b.child.active() {
+		return false, "Windows child session disconnected or moved to the physical console"
+	}
 	sessID, err := platform.CurrentWindowsSessionID()
 	if err != nil {
 		return false, fmt.Sprintf("unable to query Windows session id: %v", err)
@@ -299,6 +303,9 @@ func (b *windowsBackend) Available() (bool, string) {
 }
 
 func (b *windowsBackend) Observe(params protocol.GUIObserveParams) (*CapturedSnapshot, error) {
+	if b.child != nil && !b.child.active() {
+		return nil, protocol.StaleGUIRefError("Windows child session ended", nil)
+	}
 	b.initDPIAwareness()
 	vx := int(int32(callMetric(smXVirtualScreen)))
 	vy := int(int32(callMetric(smYVirtualScreen)))
@@ -400,6 +407,9 @@ func (b *windowsBackend) Observe(params protocol.GUIObserveParams) (*CapturedSna
 		}
 	}
 
+	if b.child != nil && !b.child.active() {
+		return nil, protocol.StaleGUIRefError("Windows child session ended during capture", nil)
+	}
 	return &CapturedSnapshot{
 		ImageBytes:       buf.Bytes(),
 		ImageMime:        mime,
@@ -418,6 +428,9 @@ func (b *windowsBackend) Observe(params protocol.GUIObserveParams) (*CapturedSna
 }
 
 func (b *windowsBackend) ValidateSnapshotStillValid(snap *StoredSnapshot) error {
+	if b.child != nil && !b.child.active() {
+		return protocol.StaleGUIRefError("Windows child session ended", nil)
+	}
 	if snap.Captured.WindowHandle != 0 {
 		ok, _, _ := procIsWindow.Call(snap.Captured.WindowHandle)
 		if ok == 0 {
@@ -454,7 +467,7 @@ func (b *windowsBackend) actControl(snap *StoredSnapshot, ctrl *StoredControl, p
 		if err := b.checkUIPI(snapshotTarget(snap)); err != nil {
 			return "", err
 		}
-		mechanism, err := actAutomationControl(snap, ctrl, params, beforeCall)
+		mechanism, err := actAutomationControl(snap, ctrl, params, beforeCall, nil)
 		var rpcErr *protocol.RPCError
 		if ctrl.Handle == 0 || !errors.As(err, &rpcErr) || rpcErr.Code != protocol.ErrCapabilityUnavailable {
 			return mechanism, err

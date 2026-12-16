@@ -52,15 +52,16 @@ type Capabilities struct {
 
 // HandshakeMeta is serialized as JSON after HandshakePrefix on stdout.
 type HandshakeMeta struct {
-	ProtocolVersion int          `json:"protocol_version"`
-	RWDVersion      string       `json:"rwd_version"`
-	RWDHash         string       `json:"rwd_hash"`
-	OS              string       `json:"os"`
-	Arch            string       `json:"arch"`
-	User            string       `json:"user"`
-	UserID          string       `json:"user_id"`
-	RunMode         string       `json:"run_mode"`
-	SessionID       string       `json:"session_id,omitempty"`
-	GUISessionEpoch string       `json:"gui_session_epoch,omitempty"`
-	Capabilities    Capabilities `json:"capabilities"`
+	ProtocolVersion      int          `json:"protocol_version"`
+	RWDVersion           string       `json:"rwd_version"`
+	RWDHash              string       `json:"rwd_hash"`
+	OS                   string       `json:"os"`
+	Arch                 string       `json:"arch"`
+	User                 string       `json:"user"`
+	UserID               string       `json:"user_id"`
+	RunMode              string       `json:"run_mode"`
+	SessionID            string       `json:"session_id,omitempty"`
+	GUISessionEpoch      string       `json:"gui_session_epoch,omitempty"`
+	WindowsBackgroundGUI bool         `json:"windows_background_gui,omitempty"`
+	Capabilities         Capabilities `json:"capabilities"`
 }

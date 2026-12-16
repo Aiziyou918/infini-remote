@@ -29,6 +29,9 @@ func (w *Worker) useDesktop(requestedID string, explicit bool) (string, error) {
 			return "", protocol.CapabilityUnavailableError("gui_observe", capability)
 		}
 		id = uuid.NewString()
+		if w.desktopMode() == "child" {
+			id = childPrefix + id
+		}
 		w.mu.Lock()
 		w.usageID, w.usageBlocked = id, false
 		w.mu.Unlock()

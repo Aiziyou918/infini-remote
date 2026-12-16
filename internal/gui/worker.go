@@ -404,6 +404,10 @@ func (w *Worker) Status() *protocol.GUILeaseStatus {
 	}
 	if status.DesktopMode == "isolated" {
 		status.EmergencyKey = "Use the separate desktop's End button or send input in that session"
+	} else if status.DesktopMode == "child" {
+		status.EmergencyKey = "Close InfiniSession or use End inside the child session"
+	} else if status.DesktopMode == "background" {
+		status.EmergencyKey = "Use End on the desktop notice"
 	}
 	if status.FocusRestoreFailed {
 		status.Warning = focusRestoreWarning
@@ -412,6 +416,9 @@ func (w *Worker) Status() *protocol.GUILeaseStatus {
 }
 
 func (w *Worker) AcquireLease(params protocol.GUILeaseParams) (*protocol.GUILeaseStatus, error) {
+	if w.desktopMode() == "background" {
+		return nil, backgroundInputDenied()
+	}
 	if err := w.checkInputCapability(); err != nil {
 		return nil, err
 	}
@@ -435,6 +442,9 @@ func (w *Worker) AcquireLease(params protocol.GUILeaseParams) (*protocol.GUILeas
 }
 
 func (w *Worker) acquireLease(params protocol.GUILeaseParams, preflight func() error) (generation uint64, acquired bool, err error) {
+	if w.desktopMode() == "background" {
+		return 0, false, backgroundInputDenied()
+	}
 	w.leaseMu.Lock()
 	defer w.leaseMu.Unlock()
 	w.mu.Lock()
@@ -559,6 +569,9 @@ func (w *Worker) captureForUsage(params protocol.GUIObserveParams, usageID strin
 	humanYielded := w.humanYielded
 
 	snapID := "snap-" + uuid.NewString()[:8]
+	if w.desktopMode() == "child" {
+		snapID = childPrefix + snapID
+	}
 	var imgToken, imgHash string
 	if len(capSnap.ImageBytes) != 0 {
 		imgToken = "img-" + uuid.NewString()[:8]
@@ -647,6 +660,29 @@ func (w *Worker) Act(params protocol.GUIActParams) (*protocol.GUIActResult, []by
 	}
 	if err := w.backend.ValidateSnapshotStillValid(snap); err != nil {
 		return nil, nil, err
+	}
+
+	// The main Windows session has no input lease, activation or coordinate
+	// fallback. A rejected UIA operation must stay rejected even on retry.
+	if w.desktopMode() == "background" {
+		setter, ok := w.backend.(interface {
+			SetBackgroundValue(*StoredSnapshot, protocol.GUIActParams, func() error) error
+		})
+		if !ok || params.Action != "set_text" || params.ControlRef == "" || params.X != nil || params.Y != nil || params.AllowRealInput || params.LeaseDurationMs != 0 {
+			return nil, nil, backgroundInputDenied()
+		}
+		guard := func() error {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			if w.usageBlocked || usageID != w.usageID || epoch != w.sessionEpoch || w.snapshots[snap.ID] != snap {
+				return desktopUsageEnded()
+			}
+			return nil
+		}
+		if err := setter.SetBackgroundValue(snap, params, guard); err != nil {
+			return nil, nil, err
+		}
+		return w.finishAct(snap, params, "ui_automation", false, usageID, textInputProgress{}, false)
 	}
 
 	windowAction := params.Action == "restore" || params.Action == "maximize"
@@ -800,6 +836,11 @@ func (w *Worker) startActionLease(snap *StoredSnapshot, usageID string, duration
 		return 0, false, nil, err
 	}
 	checkLease := func() error {
+		if w.desktopMode() == "child" {
+			if err := w.checkInputCapability(); err != nil {
+				return err
+			}
+		}
 		w.mu.Lock()
 		defer w.mu.Unlock()
 		if w.usageBlocked || w.usageID != usageID {

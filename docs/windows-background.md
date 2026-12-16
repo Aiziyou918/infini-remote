@@ -1,0 +1,65 @@
+# Windows 后台操作
+
+适用于 Windows 11 专业版 x64。主桌面和子会话使用同一 Windows 账户。项目文件、用户目录和许多应用设置可以共用。浏览器继续在日常 Chrome 配置中运行。文件修改和网页操作会真实生效。
+
+| 目标 | 入口 | 行为 |
+| --- | --- | --- |
+| 已登录的网站 | `remote_gui_browser` | 在用户授权的 Chrome 窗口中创建静音后台标签页 |
+| 主桌面已有窗口 | `remote_gui_observe`，默认 `background` | 读取截图、控件，允许用 UI Automation 给符合条件的后台控件填值 |
+| 需要点击、快捷键、切换窗口的应用 | `remote_gui_observe`，指定 `desktop=child` | 仅在已连接的 Windows 子会话中使用真实输入 |
+| 代码、文件和命令 | 原有工具 | 继续使用原来的账户和工作区 |
+
+## 只有一个微信窗口时
+
+如果微信只在主桌面中运行，子会话不能直接操作这个窗口。可以用 `window_title` 指定微信并启用 `include_controls`。你正在使用微信时，worker 会拒绝向该应用写入。切到其他应用后，只有在微信公开了可编辑的 UI Automation Value 控件时，才能用 `set_text` 填入内容。输入框没有相应接口、窗口最小化或操作需要点击发送时，Agent 应停下。不要通过脚本激活窗口、用回车发送或重新登录来绕过限制。微信版本和具体控件的兼容性需要实机确认。
+
+## 使用同一份安装包
+
+将编译包解压到固定、仅本人可写的目录。使用同一版的 `rw.exe`、`rwd.exe` 和辅助程序。更新时需让网关、后台服务和桌面 worker 都加载新版程序。仅解压不会修改运行中的服务。
+
+下文在解压目录打开 PowerShell。若使用项目的 Gemini 默认安装目录，目标状态目录是 `$env:LOCALAPPDATA\InfiniRemote\Gemini\state\rwd`。自定义部署时请使用实际的 `rwd` 状态目录。SSH 直连使用默认状态目录时，省略以下两条命令中的目录参数。
+
+```powershell
+$state = Join-Path $env:LOCALAPPDATA 'InfiniRemote\Gemini\state\rwd'
+.\rwd.exe gui-worker --install --state-dir $state
+.\Register-Chrome.ps1 -StateDir $state
+```
+
+第一条程序命令在当前账户注册按需启动的后台 worker。第二条注册当前用户的 Chrome Native Messaging 主机，提供目录参数时也会写入 `state-dir.txt`。Chrome 桥接和子会话都读取这个文件。只需要子会话时，可以直接用 UTF-8 保存状态目录绝对路径到同名文件。切回默认目录前先移除自定义路径文件。现有 HTTP MCP 仍需要 `full` 才能使用 GUI 工具，`--disable-gui` 也会隐藏浏览器工具。
+
+## Chrome 登录状态
+
+1. 在你常用的 Chrome 用户配置中打开 `chrome://extensions`，启用开发者模式，选择「加载已解压的扩展程序」，选择包里的 `chrome` 文件夹。
+2. 在普通窗口打开需要使用的 HTTPS 网站，点击扩展图标，再点击「允许当前网站并连接」。同一时刻只连接一个 Chrome 配置。扩展仅允许本次连接中明确批准的来源，包括协议、主机和端口。每个来源分别授权。
+3. Agent 调用 `remote_gui_browser`。用 `open` 传入 `url`，再用返回的 `page_id` 调用 `read`。用当前页面返回的 `ref` 执行一次 `click` 或 `fill`。填值时附上 `text`。控件引用有效期为 60 秒，每次操作后重新读取。最后用 `close` 关闭 Agent 的标签页。
+4. 选中任一 Agent 标签页即可接管它，切回其他页面也不会自动归还。扩展弹窗中的停止按钮断开桥接并撤销网站授权。重启 Chrome 或断开连接后需重新允许。卸载时移除扩展，并在安装包目录运行 `.\Register-Chrome.ps1 -Unregister`。
+
+扩展沿用 Chrome 自己的站点登录状态，无需读取、导出或复制 Cookie。它不接管你原有的标签页，也不接受任意脚本。只处理当前标签页顶层文档中的常用可见控件。跨来源跳转、需要前台交互的验证、密码输入、系统文件选择器、嵌入式框架等可能无法操作。网站内容和操作结果可通过 MCP 返回给 Agent，请仅允许愿意共享的网站。页面文字应作为数据处理。
+
+## Windows 子会话
+
+1. 在主桌面手动打开 `InfiniSession.exe`。程序只连接 Windows 本机子会话，不设置密码、不打开远程桌面监听端口。若系统未启用子会话，会停止并显示说明。
+2. 在窗口内的第二个桌面中，打开同一份 `InfiniSession.exe`。它会在子会话中启动 `rwd.exe gui-worker --child --background`。主窗口确认已连接后可点「转到后台」。双击托盘图标可再次查看。
+3. 在子会话里打开需要操作的应用。调用 `remote_gui_observe`，设置 `desktop` 为 `child`。后续 `remote_gui_act` 根据返回的快照自动定位原会话。原主桌面的快照、窗口句柄和控件引用不可跨会话使用。结束任务用 `remote_gui_lease` 的 `end_use`，带上返回的 `usage_id`。
+4. 点击子会话内的「结束」可中断当前使用，关闭主窗口或使用托盘的「停止并断开」可停止该 worker 的连接。断开不等于注销，需要退出其中应用时先在子会话里保存并注销。
+
+子会话和主桌面拥有各自的输入、焦点和窗口。部分单实例应用会把打开请求转交给原进程，遇到这种应用应使用主桌面支持的后台接口，避免重新启动它。不要在子会话内再打开同一份 Chrome 用户数据目录。程序限制自身的 GUI 输入路径。第三方应用可以自行弹窗，系统通知、外部脚本、共享文件冲突及 CPU、内存竞争都可能影响日常使用。
+
+## 命令行
+
+下例使用已配置的 SSH 别名 `win`。在 `rw doctor win` 中，`gui_isolated_input` 单独报告子会话状态。观察结果的 `desktop_mode` 会显示 `background` 或 `child`。
+
+```powershell
+.\rw.exe gui browser win --action status
+.\rw.exe gui browser win --action open --url https://example.com/
+.\rw.exe gui browser win --action read --page-id <page_id>
+.\rw.exe gui observe win --desktop background --window 微信 --out wechat.png
+.\rw.exe gui observe win --desktop child --out child.png
+.\rw.exe gui end win --desktop child
+```
+
+## 从源码构建
+
+在 Windows x64 上安装项目需要的 Go 工具链、.NET Framework 4.8 和 Windows 自带的 tar。从仓库根目录运行 `.\windows\Build.ps1`。压缩包位于 `dist\infini-remote-windows-background-amd64.zip`。构建不会启动子会话、注册扩展或改动服务。
+
+[Windows 子会话接口](https://learn.microsoft.com/en-us/windows/win32/termserv/child-sessions) · [微软对跨会话浏览器的说明](https://learn.microsoft.com/en-us/power-automate/desktop-flows/run-desktop-flows-pip) · [Chrome Native Messaging](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging)
