@@ -77,9 +77,9 @@ func TestWindowsRealGUIBackendObserveAndLeaseMonitor(t *testing.T) {
 	backend.mu.Lock()
 	overlay := backend.overlay
 	backend.mu.Unlock()
-	for _, hwnd := range overlay.windows {
-		if visible, _, _ := procIsWindowVisible.Call(hwnd); visible == 0 {
-			t.Fatal("the notice or glow was hidden before the lease")
+	for _, hwnd := range overlay.windows[1:] {
+		if visible, _, _ := procIsWindowVisible.Call(hwnd); visible != 0 {
+			t.Fatal("glow should only appear during input")
 		}
 	}
 	if err := b.WaitForIdle(func() error { return nil }); err != nil {
@@ -109,10 +109,9 @@ func TestWindowsRealGUIBackendObserveAndLeaseMonitor(t *testing.T) {
 	if ok, _, _ := procGetMonitorInfoW.Call(monitor, uintptr(unsafe.Pointer(&info))); ok == 0 {
 		t.Fatal("cannot locate the lease status card display")
 	}
-	monitorCenter := (info.WorkArea.Left + info.WorkArea.Right) / 2
 	x, y := (bounds.Left+bounds.Right)/2, (bounds.Top+bounds.Bottom)/2
-	if x < monitorCenter-1 || x > monitorCenter+1 || y >= info.WorkArea.Top+(info.WorkArea.Bottom-info.WorkArea.Top)/3 {
-		t.Fatalf("lease card is not centered near the top: %+v", bounds)
+	if bounds.Left < info.WorkArea.Left || bounds.Top < info.WorkArea.Top || bounds.Right > info.WorkArea.Right || bounds.Bottom > info.WorkArea.Bottom {
+		t.Fatal("notice off screen")
 	}
 	if hit := backend.windowAt(int(x), int(y)); slices.Contains(overlay.windows, rootWindow(hit)) {
 		t.Fatal("the status card intercepts pointer hit-testing")
@@ -169,23 +168,19 @@ func TestWindowsRealGUIBackendObserveAndLeaseMonitor(t *testing.T) {
 	if !b.OverlayVisible() || backend.monitor != nil {
 		t.Fatal("the notice should outlive the lease and its input hooks")
 	}
-	for _, hwnd := range overlay.windows {
-		if visible, _, _ := procIsWindowVisible.Call(hwnd); visible == 0 {
-			t.Fatal("releasing the lease hid part of the persistent use overlay")
+	for _, hwnd := range overlay.windows[1:] {
+		if visible, _, _ := procIsWindowVisible.Call(hwnd); visible != 0 {
+			t.Fatal("glow still visible after release")
 		}
 	}
-	for hwnd, rect := range overlay.buttons {
-		x, y := (rect.Left+rect.Right)/2, (rect.Top+rect.Bottom)/2
-		if !backend.pointOnUsageButton(int(x), int(y)) {
-			t.Fatal("the local end button has no reserved hit area")
-		}
-		hit, _, _ := procWindowFromPoint.Call(uintptr(uint32(x)) | (uintptr(uint32(y)) << 32))
-		if hit != hwnd {
-			t.Fatalf("the local end button is not clickable: hit=%x button=%x", hit, hwnd)
-		}
-		procSendMessageW.Call(hwnd, 0x0202, 0, 0) // WM_LBUTTONUP; no desktop input injection.
-		break
+	bounds, _ = windowRect(overlay.banner)
+	x, y = bounds.Right-overlay.card.px(38), bounds.Top+overlay.card.px(23)
+	if !backend.pointOnUsageButton(int(x), int(y)) {
+		t.Fatal("local end button missing")
 	}
+	point := uintptr(x-bounds.Left) | uintptr(y-bounds.Top)<<16
+	procSendMessageW.Call(overlay.banner, 0x0201, 1, point)
+	procSendMessageW.Call(overlay.banner, 0x0202, 0, point)
 	select {
 	case <-ended:
 	case <-time.After(time.Second):

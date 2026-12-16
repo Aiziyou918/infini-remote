@@ -1338,7 +1338,7 @@ func mcpToolDefinitions() []map[string]any {
 			"lease_duration_ms": num,
 			"scroll_delta":      num,
 		}, "host", "snapshot_id", "action")},
-		{"name": "remote_gui_lease", "description": "Begin or end desktop use, get status, or manage a short keyboard/mouse lease. Call end_use with the usage_id when the desktop part of the task is complete. After a user ends use, begin_use is required for a new task.", "inputSchema": obj(map[string]any{
+		{"name": "remote_gui_lease", "description": "Begin or end desktop use, get status, or manage a short keyboard/mouse lease. If notice_mode is paused or takeover, stop and wait for local resume, then observe again. Call end_use with the usage_id when the desktop part of the task is complete. After a user ends use, begin_use is required for a new task.", "inputSchema": obj(map[string]any{
 			"desktop":     desktopProp,
 			"host":        hostProp,
 			"usage_id":    str,

@@ -159,6 +159,7 @@ type Worker struct {
 	focusRestoreFailed bool
 	usageID            string
 	usageBlocked       bool
+	notice             *usageNotice
 	usageTimer         *time.Timer
 	usageDeadline      time.Time
 	usageTimeout       time.Duration
@@ -259,7 +260,7 @@ func (w *Worker) Serve(ctx context.Context, endpoint string, managed bool) error
 	defer ln.Close()
 	defer w.backend.Close()
 	defer w.endLease(0, "")
-	defer w.endUsage("", false)
+	defer w.shutdownUsage()
 
 	go func() {
 		<-ctx.Done()
@@ -345,7 +346,9 @@ func (w *Worker) dispatch(ctx context.Context, method string, raw json.RawMessag
 				return nil, err
 			}
 		} else {
-			w.endUsage(p.UsageID, false)
+			if err := w.endUsage(p.UsageID, false); err != nil {
+				return nil, err
+			}
 		}
 		return w.Status(), nil
 	case "gui.observe":
@@ -412,6 +415,9 @@ func (w *Worker) Status() *protocol.GUILeaseStatus {
 	if status.FocusRestoreFailed {
 		status.Warning = focusRestoreWarning
 	}
+	if w.notice != nil {
+		status.NoticeMode = w.notice.view().mode()
+	}
 	return status
 }
 
@@ -449,7 +455,8 @@ func (w *Worker) acquireLease(params protocol.GUILeaseParams, preflight func() e
 	defer w.leaseMu.Unlock()
 	w.mu.Lock()
 	active, current := w.leaseActive, w.leaseGeneration
-	usageAllowed := w.usageID != "" && !w.usageBlocked && (params.UsageID == "" || params.UsageID == w.usageID)
+	usageAllowed := w.usageID != "" && !w.usageBlocked && !w.heldLocked() && (params.UsageID == "" || params.UsageID == w.usageID)
+	epoch := w.sessionEpoch
 	w.mu.Unlock()
 	if !usageAllowed {
 		return 0, false, desktopUsageEnded()
@@ -463,6 +470,9 @@ func (w *Worker) acquireLease(params protocol.GUILeaseParams, preflight func() e
 	checkUse := func() error {
 		w.mu.Lock()
 		defer w.mu.Unlock()
+		if w.heldLocked() || w.sessionEpoch != epoch {
+			return localHoldError()
+		}
 		if w.usageBlocked {
 			return desktopUsageEnded()
 		}
@@ -509,6 +519,10 @@ func (w *Worker) acquireLease(params protocol.GUILeaseParams, preflight func() e
 	}
 
 	w.mu.Lock()
+	if w.usageBlocked || w.heldLocked() || w.sessionEpoch != epoch {
+		w.mu.Unlock()
+		return 0, false, localHoldError()
+	}
 	w.leaseActive = true
 	w.leaseGeneration = generation
 	w.leaseExpiresAt = expiresAt
@@ -540,7 +554,7 @@ func (w *Worker) Observe(params protocol.GUIObserveParams) (*protocol.GUIObserve
 func (w *Worker) captureForUsage(params protocol.GUIObserveParams, usageID string, expectedWindow uintptr) (*protocol.GUIObserveResult, []byte, error) {
 	w.mu.Lock()
 	captureEpoch := w.sessionEpoch
-	stopped := w.usageID != usageID || w.usageBlocked
+	stopped := w.usageID != usageID || w.usageBlocked || w.heldLocked()
 	w.mu.Unlock()
 	if stopped {
 		return nil, nil, desktopUsageEnded()
@@ -556,7 +570,7 @@ func (w *Worker) captureForUsage(params protocol.GUIObserveParams, usageID strin
 
 	w.mu.Lock()
 	epoch := w.sessionEpoch
-	if w.usageID != usageID || w.usageBlocked {
+	if w.usageID != usageID || w.usageBlocked || w.heldLocked() {
 		w.mu.Unlock()
 		return nil, nil, desktopUsageEnded()
 	}
@@ -598,6 +612,9 @@ func (w *Worker) captureForUsage(params protocol.GUIObserveParams, usageID strin
 		ImageSHA256:   imgHash,
 		CreatedAt:     time.Now().UTC(),
 		observeParams: params,
+	}
+	if w.notice != nil {
+		w.notice.observed(w.snapshots[snapID])
 	}
 	w.mu.Unlock()
 
@@ -643,7 +660,11 @@ func (w *Worker) Act(params protocol.GUIActParams) (*protocol.GUIActResult, []by
 	epoch := w.sessionEpoch
 	snap := w.snapshots[params.SnapshotID]
 	usageID, blocked := w.usageID, w.usageBlocked
+	held := w.heldLocked()
 	w.mu.Unlock()
+	if held {
+		return nil, nil, localHoldError()
+	}
 	if blocked {
 		return nil, nil, desktopUsageEnded()
 	}
@@ -674,7 +695,7 @@ func (w *Worker) Act(params protocol.GUIActParams) (*protocol.GUIActResult, []by
 		guard := func() error {
 			w.mu.Lock()
 			defer w.mu.Unlock()
-			if w.usageBlocked || usageID != w.usageID || epoch != w.sessionEpoch || w.snapshots[snap.ID] != snap {
+			if w.usageBlocked || w.heldLocked() || usageID != w.usageID || epoch != w.sessionEpoch || w.snapshots[snap.ID] != snap {
 				return desktopUsageEnded()
 			}
 			return nil
@@ -843,7 +864,7 @@ func (w *Worker) startActionLease(snap *StoredSnapshot, usageID string, duration
 		}
 		w.mu.Lock()
 		defer w.mu.Unlock()
-		if w.usageBlocked || w.usageID != usageID {
+		if w.usageBlocked || w.heldLocked() || w.usageID != usageID {
 			return desktopUsageEnded()
 		}
 		if !w.leaseActive || w.leaseGeneration != generation || w.sessionEpoch != snap.SessionEpoch || !time.Now().Before(w.leaseExpiresAt) {
@@ -856,6 +877,9 @@ func (w *Worker) startActionLease(snap *StoredSnapshot, usageID string, duration
 
 func (w *Worker) finishAct(snap *StoredSnapshot, params protocol.GUIActParams, mech string, usedReal bool, usageID string, progress textInputProgress, focusRestoreFailed bool) (*protocol.GUIActResult, []byte, error) {
 	w.mu.Lock()
+	if w.notice != nil && w.usageID == usageID && w.sessionEpoch == snap.SessionEpoch {
+		w.notice.action(snap, params)
+	}
 	yielded := w.humanYielded
 	w.mu.Unlock()
 
@@ -958,7 +982,7 @@ func (w *Worker) wait(ctx context.Context, params protocol.GUIWaitParams) (*work
 			}
 		}
 		w.mu.Lock()
-		ended := w.usageID != usageID || w.usageBlocked
+		ended := w.usageID != usageID || w.usageBlocked || w.heldLocked()
 		w.mu.Unlock()
 		if ended {
 			return nil, desktopUsageEnded()

@@ -920,6 +920,9 @@ func cmdGUI(cfg globalConfig, args []string) error {
 			return err
 		}
 		display := fmt.Sprintf("epoch=%s usage=%s lease=%v human_yielded=%v", out.SessionEpoch, out.UsageID, out.Active, out.HumanYielded)
+		if out.NoticeMode != "" {
+			display += " notice=" + out.NoticeMode
+		}
 		if out.DesktopMode != "" {
 			display += " desktop_mode=" + out.DesktopMode
 		}

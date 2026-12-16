@@ -20,7 +20,11 @@ func (w *Worker) useDesktop(requestedID string, explicit bool) (string, error) {
 
 	w.mu.Lock()
 	id, blocked := w.usageID, w.usageBlocked
+	held := w.heldLocked()
 	w.mu.Unlock()
+	if held {
+		return "", localHoldError()
+	}
 	if (requestedID != "" && requestedID != id) || (blocked && (!explicit || id != "")) {
 		return "", desktopUsageEnded()
 	}
@@ -34,9 +38,28 @@ func (w *Worker) useDesktop(requestedID string, explicit bool) (string, error) {
 		}
 		w.mu.Lock()
 		w.usageID, w.usageBlocked = id, false
+		w.humanYielded, w.yieldReason = false, ""
 		w.mu.Unlock()
-		if err := w.backend.StartUsage(func() { w.endUsage(id, true) }); err != nil {
+		end := func() { w.endUsage(id, true) }
+		var err error
+		if local, ok := w.backend.(noticeBackend); ok {
+			n := newNotice(end)
+			n.onHold = func(mode string) { w.setLocalHold(id, mode) }
 			w.mu.Lock()
+			w.notice = n
+			w.mu.Unlock()
+			err = local.startNotice(n)
+			if err == nil {
+				go n.preview(w.backend)
+			} else {
+				n.close()
+			}
+		} else {
+			err = w.backend.StartUsage(end)
+		}
+		if err != nil {
+			w.mu.Lock()
+			w.notice = nil
 			w.usageID, w.usageBlocked = "", blocked
 			w.mu.Unlock()
 			return "", protocol.CapabilityUnavailableError("gui_observe", protocol.CapabilityStatus{
@@ -44,6 +67,11 @@ func (w *Worker) useDesktop(requestedID string, explicit bool) (string, error) {
 			})
 		}
 	}
+	w.scheduleExpiry(id)
+	return id, nil
+}
+
+func (w *Worker) scheduleExpiry(id string) {
 	w.usageDeadline = time.Now().Add(w.usageTimeout)
 	if w.usageTimer != nil {
 		w.usageTimer.Stop()
@@ -52,13 +80,25 @@ func (w *Worker) useDesktop(requestedID string, explicit bool) (string, error) {
 		w.leaseMu.Lock()
 		defer w.leaseMu.Unlock()
 		if !time.Now().Before(w.usageDeadline) {
+			w.mu.Lock()
+			held := w.usageID == id && w.heldLocked()
+			w.mu.Unlock()
+			if held {
+				w.scheduleExpiry(id)
+				return
+			}
 			w.stopUsage(id)
 		}
 	})
-	return id, nil
 }
 
-func (w *Worker) endUsage(id string, byUser bool) {
+func (w *Worker) shutdownUsage() {
+	w.leaseMu.Lock()
+	defer w.leaseMu.Unlock()
+	w.stopUsage("")
+}
+
+func (w *Worker) endUsage(id string, byUser bool) error {
 	if byUser {
 		// Fence new observations and actions even if a lease is waiting for idle.
 		w.mu.Lock()
@@ -69,7 +109,14 @@ func (w *Worker) endUsage(id string, byUser bool) {
 	}
 	w.leaseMu.Lock()
 	defer w.leaseMu.Unlock()
+	w.mu.Lock()
+	held := w.heldLocked()
+	w.mu.Unlock()
+	if held && !byUser {
+		return localHoldError()
+	}
 	w.stopUsage(id)
+	return nil
 }
 
 // stopUsage is called under leaseMu.
@@ -80,6 +127,10 @@ func (w *Worker) stopUsage(id string) {
 		return
 	}
 	w.usageID = ""
+	if w.notice != nil {
+		w.notice.close()
+		w.notice = nil
+	}
 	w.sessionEpoch = uuid.NewString()
 	clear(w.snapshots)
 	w.mu.Unlock()

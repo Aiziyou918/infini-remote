@@ -14,8 +14,10 @@ static atomic_bool usageActive;
 static atomic_bool noticeVisible;
 static NSArray<NSPanel *> *usagePanels;
 static NSArray<NSPanel *> *usageButtons;
-static NSArray<NSTextField *> *usageTitles;
-static NSArray<NSTextField *> *usageHints;
+extern void irDarwinRefreshNotice(uintptr_t,uint64_t);
+extern void irDarwinNoticeCommand(uintptr_t,int);
+static void refreshUsage(void);
+static void stopUsage(void);
 static NSTimer *usageTimer;
 static double usageDeadline;
 static uintptr_t usageHandle;
@@ -54,33 +56,230 @@ static BOOL foregroundCoversDisplay(void) {
     return NO;
 }
 
+// The panel never becomes key, even while its controls are being dragged.
+@interface IRNoticePanel : NSPanel
+@end
+@implementation IRNoticePanel
+- (BOOL)canBecomeKeyWindow {
+    return NO;
+}
+- (BOOL)canBecomeMainWindow {
+    return NO;
+}
+@end
+
+@interface IRNoticeView : NSView
+@property(nonatomic) CGFloat previewWidth;
+@property(nonatomic) NSPoint anchor;
+@property(nonatomic) NSPoint start;
+@property(nonatomic) CGFloat initialWidth;
+@property(nonatomic) NSInteger pressed;
+@property(nonatomic) NSInteger hover;
+@property(nonatomic) BOOL expanded;
+@property(nonatomic) BOOL watching;
+@property(nonatomic) NSInteger hold;
+@property(nonatomic) NSString *activity;
+@property(nonatomic) NSImage *preview;
+@property(nonatomic) NSPoint marker;
+@property(nonatomic) uint64_t version;
+@property(nonatomic) NSInteger remaining;
+- (void)refresh;
+@end
+static IRNoticeView *notice;
+
+static void pill(NSRect rect, CGFloat radius, NSColor *color) {
+    [color setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:rect xRadius:radius yRadius:radius] fill];
+}
+static void label(NSString *text, NSRect rect, CGFloat size, NSColor *color, BOOL center) {
+    NSMutableParagraphStyle *style = [NSMutableParagraphStyle new];
+    style.alignment = center ? NSTextAlignmentCenter : NSTextAlignmentLeft;
+    style.lineBreakMode = NSLineBreakByTruncatingTail;
+    NSFont *font = [NSFont systemFontOfSize:size weight:size > 13 ? NSFontWeightSemibold : NSFontWeightMedium];
+    rect.origin.y += (rect.size.height - (font.ascender - font.descender + font.leading)) / 2;
+    [text drawInRect:rect
+        withAttributes:@{
+            NSFontAttributeName : font,
+            NSForegroundColorAttributeName : color,
+            NSParagraphStyleAttributeName : style
+        }];
+}
+
+@implementation IRNoticeView
+- (BOOL)isFlipped {
+    return YES;
+}
+- (BOOL)acceptsFirstMouse:(NSEvent *)event {
+    return YES;
+}
+- (BOOL)acceptsFirstResponder {
+    return NO;
+}
+- (NSRect)button:(NSInteger)i {
+    return NSMakeRect(NSWidth(self.bounds) - 11 - (5 - i) * 50, 9, 47, 28);
+}
+- (NSInteger)hit:(NSPoint)p {
+    if (!NSPointInRect(p, self.bounds))
+        return -1;
+    for (NSInteger i = 0; i < 5; i++)
+        if (NSPointInRect(p, [self button:i]))
+            return i;
+    if (self.watching && p.x > NSWidth(self.bounds) - 28 && p.y > NSHeight(self.bounds) - 25)
+        return 6;
+    return p.y < 46 ? 5 : 7;
+}
+- (void)place:(NSPoint)top {
+    NSScreen *screen = self.window.screen ?: NSScreen.mainScreen;
+    for (NSScreen *s in NSScreen.screens)
+        if (NSPointInRect(top, s.frame)) {
+            screen = s;
+            break;
+        }
+    NSRect area = screen.visibleFrame;
+    CGFloat w = MIN(self.watching ? self.previewWidth : 394, NSWidth(area));
+    CGFloat h = MIN(self.watching ? 92 + floor((w - 24) * 9 / 16) : (self.expanded ? 75 : 46), NSHeight(area));
+    NSRect rect = NSMakeRect(MAX(NSMinX(area), MIN(top.x, NSMaxX(area) - w)),
+                             MAX(NSMinY(area), MIN(top.y - h, NSMaxY(area) - h)), w, h);
+    if (!NSEqualRects(rect, self.window.frame))
+        [self.window setFrame:rect display:YES];
+}
+- (void)refresh {
+    NSInteger hover = [self hit:[self convertPoint:self.window.mouseLocationOutsideOfEventStream fromView:nil]];
+    NSInteger remaining = MAX(0, (NSInteger)ceil(usageDeadline - NSDate.date.timeIntervalSince1970));
+    BOOL expanded = hover >= 0 || self.hold || remaining || self.watching;
+    if (self.hover != hover || self.remaining != remaining || self.expanded != expanded) {
+        self.hover = hover;
+        self.remaining = remaining;
+        self.expanded = expanded;
+        self.needsDisplay = YES;
+    }
+    NSRect frame = self.window.frame;
+    [self place:NSMakePoint(NSMinX(frame), NSMaxY(frame))];
+}
+- (void)mouseDown:(NSEvent *)event {
+    self.pressed = [self hit:[self convertPoint:event.locationInWindow fromView:nil]];
+    self.start = NSEvent.mouseLocation;
+    self.initialWidth = self.previewWidth;
+    self.anchor = NSMakePoint(NSMinX(self.window.frame), NSMaxY(self.window.frame));
+}
+- (void)mouseDragged:(NSEvent *)event {
+    NSPoint p = NSEvent.mouseLocation;
+    if (self.pressed == 5)
+        [self place:NSMakePoint(self.anchor.x + p.x - self.start.x, self.anchor.y + p.y - self.start.y)];
+    if (self.pressed == 6) {
+        self.previewWidth = MAX(394, MIN(880, self.initialWidth + p.x - self.start.x));
+        [self place:self.anchor];
+    }
+}
+- (void)mouseUp:(NSEvent *)event {
+    NSInteger i = self.pressed;
+    self.pressed = -1;
+    NSUserDefaults *prefs = NSUserDefaults.standardUserDefaults;
+    if (i == 5 || i == 6) {
+        [prefs setObject:NSStringFromPoint(NSMakePoint(NSMinX(self.window.frame), NSMaxY(self.window.frame)))
+                  forKey:@"IRNoticePosition"];
+        [prefs setDouble:self.previewWidth forKey:@"IRNoticeWidth"];
+        return;
+    }
+    if (!usageHandle || i < 0 || i >= 5 || i != [self hit:[self convertPoint:event.locationInWindow fromView:nil]])
+        return;
+    if (i == 4) {
+        uintptr_t handle = usageHandle;
+        stopUsage();
+        irDarwinEndUsage(handle);
+        return;
+    }
+    irDarwinNoticeCommand(usageHandle, (int)i);
+    if (i <= 1)
+        [prefs setBool:i == 1 forKey:@"IRNoticeWatch"];
+    refreshUsage();
+}
+- (void)drawRect:(NSRect)dirty {
+    CGFloat w = NSWidth(self.bounds), h = NSHeight(self.bounds);
+    NSColor *muted = rgb(193, 205, 216), *tint = self.hold ? rgb(255, 203, 115) : rgb(103, 223, 197);
+    pill(self.bounds, 14, rgb(26, 32, 40));
+    pill(NSMakeRect(14, 19, 8, 8), 4, tint);
+    NSString *title = self.hold == 2 ? @"你已接管" : (self.hold == 1 ? @"Agent 已暂停" : @"Agent 使用中");
+    label(title, NSMakeRect(31, 0, 101, 46), 14, NSColor.whiteColor, NO);
+    NSArray *labels =
+        @[ @"静默", @"旁观", self.hold == 1 ? @"继续" : @"暂停", self.hold == 2 ? @"交还" : @"接管", @"结束" ];
+    NSInteger selected = self.hold ? self.hold + 1 : (self.watching ? 1 : 0);
+    for (NSInteger i = 0; i < 5; i++) {
+        NSRect rect = [self button:i];
+        NSColor *bg = i == 4 ? rgb(72, 48, 60) : rgb(43, 50, 57);
+        if (i == self.hover)
+            bg = rgb(55, 69, 83);
+        pill(rect, 6, i == selected ? tint : bg);
+        label(labels[i], rect, 12,
+              i == selected ? rgb(24, 35, 43) : (i == 4 ? rgb(255, 182, 185) : NSColor.whiteColor), YES);
+    }
+    if (!self.expanded)
+        return;
+    NSString *hint = self.activity ?: @"等待首次观察";
+    if (self.remaining > 0)
+        hint = [NSString stringWithFormat:@"%@  ·  移动鼠标或按键停止  ·  %ld 秒", hint, (long)self.remaining];
+    if (self.hold)
+        hint = self.hold == 2 ? @"已接管 · 点击交还后，Agent 需重新观察" : @"已暂停 · 仅可在本机继续";
+    label(hint, NSMakeRect(15, 42, w - 27, 28), 12, muted, NO);
+    if (!self.watching)
+        return;
+    NSRect r = NSMakeRect(12, 72, w - 24, h - 91);
+    pill(r, 6, rgb(13, 16, 23));
+    NSSize s = self.preview.size;
+    if (!self.hold && s.width > 0 && s.height > 0) {
+        CGFloat factor = MIN(NSWidth(r) / s.width, NSHeight(r) / s.height);
+        r = NSInsetRect(r, (NSWidth(r) - s.width * factor) / 2, (NSHeight(r) - s.height * factor) / 2);
+        [self.preview drawInRect:r
+                        fromRect:NSZeroRect
+                       operation:NSCompositingOperationSourceOver
+                        fraction:1
+                  respectFlipped:YES
+                           hints:nil];
+        if (self.marker.x >= 0) {
+            NSRect dot = NSMakeRect(NSMinX(r) + NSWidth(r) * self.marker.x - 8,
+                                    NSMinY(r) + NSHeight(r) * self.marker.y - 8, 16, 16);
+            pill(dot, 8, NSColor.whiteColor);
+            pill(NSInsetRect(dot, 2, 2), 6, rgb(146, 95, 241));
+            pill(NSInsetRect(dot, 6, 6), 2, NSColor.whiteColor);
+        }
+    } else
+        label(self.hold ? @"已停止预览" : @"等待目标画面", r, 12, muted, YES);
+    label(@"◢", NSMakeRect(w - 24, h - 22, 21, 22), 12, muted, YES);
+}
+@end
+
+void ir_update_usage(const char *activity, const void *image, size_t size, uint64_t version, int watching,
+                     int hold, double marker_x, double marker_y) {
+    if (notice.version != version || !notice.activity) {
+        notice.version = version;
+        notice.watching = watching;
+        notice.hold = hold;
+        notice.activity = [NSString stringWithUTF8String:activity];
+        notice.preview =
+            image && size ? [[NSImage alloc] initWithData:[NSData dataWithBytes:image length:size]] : nil;
+        notice.needsDisplay = YES;
+    }
+    NSPoint point = NSMakePoint(marker_x, marker_y);
+    if (!NSEqualPoints(notice.marker, point)) {
+        notice.marker = point;
+        notice.needsDisplay = YES;
+    }
+}
+
 static void refreshUsage(void) {
-    BOOL operating = usageDeadline > 0;
-    BOOL visible = ir_desktop_session_active() && (operating || !foregroundCoversDisplay());
-    NSInteger seconds = MAX(0, (NSInteger)ceil(usageDeadline - NSDate.date.timeIntervalSince1970));
-    NSString *title = operating ? @"AI 正在操作桌面" : @"AI 正在使用桌面";
-    NSString *hint = operating ? [NSString stringWithFormat:@"移动鼠标或按键停止 · %ld 秒", (long)seconds] :
-                                 @"你可以继续操作桌面";
-    for (NSTextField *label in usageTitles) {
-        if (![label.stringValue isEqualToString:title]) {
-            label.stringValue = title;
-        }
+    if (!usageHandle || !notice)
+        return;
+    irDarwinRefreshNotice(usageHandle, notice.version);
+    [notice refresh];
+    BOOL visible = ir_desktop_session_active();
+    for (NSPanel *panel in usagePanels) {
+        BOOL show = visible && (panel == notice.window || (usageDeadline > 0 && !notice.hold));
+        if (show && !panel.visible)
+            [panel orderFrontRegardless];
+        if (!show && panel.visible)
+            [panel orderOut:nil];
     }
-    for (NSTextField *label in usageHints) {
-        if (![label.stringValue isEqualToString:hint]) {
-            label.stringValue = hint;
-        }
-    }
-    if (visible != atomic_load(&noticeVisible)) {
-        for (NSPanel *panel in usagePanels) {
-            if (visible) {
-                [panel orderFrontRegardless];
-            } else {
-                [panel orderOut:nil];
-            }
-        }
-        atomic_store(&noticeVisible, visible);
-    }
+    atomic_store(&noticeVisible, visible);
 }
 
 static void hidePanels(void) {
@@ -90,8 +289,7 @@ static void hidePanels(void) {
     }
     usagePanels = nil;
     usageButtons = nil;
-    usageTitles = nil;
-    usageHints = nil;
+    notice = nil;
 }
 
 static void stopUsage(void) {
@@ -112,24 +310,8 @@ static void loseDesktop(void) {
     if (handle != 0) irDarwinEndUsage(handle);
 }
 
-@interface IRUsageButton : NSButton
-@end
-
-@implementation IRUsageButton
-- (BOOL)acceptsFirstMouse:(NSEvent *)event {
-    return YES;
-}
-- (void)endUsage:(id)sender {
-    uintptr_t handle = usageHandle;
-    stopUsage();
-    if (handle != 0) {
-        irDarwinEndUsage(handle);
-    }
-}
-@end
-
 static NSPanel *noticePanel(NSRect frame, BOOL ignoresMouse) {
-    NSPanel *panel = [[NSPanel alloc] initWithContentRect:frame
+    NSPanel *panel = [[IRNoticePanel alloc] initWithContentRect:frame
         styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
         backing:NSBackingStoreBuffered defer:NO];
     panel.backgroundColor = NSColor.clearColor;
@@ -186,71 +368,30 @@ static NSPanel *glowPanel(NSScreen *screen) {
     return panel;
 }
 
-static NSTextField *noticeLabel(NSView *card, NSRect frame, CGFloat size, NSFontWeight weight, NSColor *color) {
-    NSTextField *label = [NSTextField labelWithString:@""];
-    label.font = [NSFont systemFontOfSize:size weight:weight];
-    label.textColor = color;
-    label.frame = frame;
-    label.lineBreakMode = NSLineBreakByTruncatingTail;
-    [card addSubview:label];
-    return label;
-}
-
 static BOOL createPanels(void) {
-    NSArray<NSScreen *> *screens = NSScreen.screens;
-    if (screens.count == 0) {
+    NSScreen *screen = NSScreen.screens.firstObject;
+    if (!screen || !usageHandle)
         return NO;
-    }
     NSMutableArray<NSPanel *> *panels = [NSMutableArray array];
-    NSMutableArray<NSPanel *> *buttons = [NSMutableArray array];
-    NSMutableArray<NSTextField *> *titles = [NSMutableArray array];
-    NSMutableArray<NSTextField *> *hints = [NSMutableArray array];
-    for (NSScreen *screen in screens) {
-        [panels addObject:glowPanel(screen)];
-        NSRect area = screen.visibleFrame;
-        CGFloat width = MIN(288, NSWidth(area) - 26);
-        CGFloat top = MIN(68, MAX(26, floor(NSHeight(area) / 17)));
-        NSRect frame = NSMakeRect(NSMidX(area) - width/2, NSMaxY(area) - top - 64, width, 64);
-        NSPanel *card = noticePanel(frame, YES);
-        NSView *view = card.contentView;
-        view.wantsLayer = YES;
-        view.layer.backgroundColor = rgb(22, 28, 43).CGColor;
-        view.layer.cornerRadius = 17;
-        view.layer.masksToBounds = YES;
-        CALayer *line = [CALayer layer];
-        line.backgroundColor = rgb(83, 119, 148).CGColor;
-        line.frame = NSMakeRect(0, 0, width, 1);
-        [view.layer addSublayer:line];
-        CALayer *dot = [CALayer layer];
-        dot.backgroundColor = rgb(129, 235, 223).CGColor;
-        dot.cornerRadius = 4;
-        dot.frame = NSMakeRect(17, 28, 8, 8);
-        [view.layer addSublayer:dot];
-        [titles addObject:noticeLabel(view, NSMakeRect(37, 32, width-100, 23), 17, NSFontWeightSemibold, NSColor.whiteColor)];
-        [hints addObject:noticeLabel(view, NSMakeRect(37, 10, width-100, 20), 12, NSFontWeightRegular, rgb(184, 202, 211))];
-        [panels addObject:card];
-
-        NSRect buttonFrame = NSMakeRect(NSMaxX(frame)-59, NSMidY(frame)-13.5, 47, 27);
-        NSPanel *buttonPanel = noticePanel(buttonFrame, NO);
-        IRUsageButton *button = [[IRUsageButton alloc] initWithFrame:buttonPanel.contentView.bounds];
-        button.bordered = NO;
-        button.wantsLayer = YES;
-        button.layer.backgroundColor = rgb(48, 57, 72).CGColor;
-        button.layer.cornerRadius = 5;
-        button.attributedTitle = [[NSAttributedString alloc] initWithString:@"结束" attributes:@{
-            NSForegroundColorAttributeName: NSColor.whiteColor,
-            NSFontAttributeName: [NSFont systemFontOfSize:12]
-        }];
-        button.target = button;
-        button.action = @selector(endUsage:);
-        [buttonPanel.contentView addSubview:button];
-        [panels addObject:buttonPanel];
-        [buttons addObject:buttonPanel];
-    }
+    for (NSScreen *display in NSScreen.screens)
+        [panels addObject:glowPanel(display)];
+    NSUserDefaults *prefs = NSUserDefaults.standardUserDefaults;
+    NSRect area = screen.visibleFrame;
+    NSString *position = [prefs stringForKey:@"IRNoticePosition"];
+    NSPoint top = position ? NSPointFromString(position) : NSMakePoint(NSMidX(area) - 197, NSMaxY(area) - 48);
+    NSPanel *card = noticePanel(NSMakeRect(top.x, top.y - 46, 394, 46), NO);
+    notice = [[IRNoticeView alloc] initWithFrame:card.contentView.bounds];
+    notice.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    notice.pressed = -1;
+    notice.hover = -1;
+    CGFloat width = [prefs doubleForKey:@"IRNoticeWidth"];
+    notice.previewWidth = width >= 394 && width <= 880 ? width : 484;
+    card.contentView = notice;
+    card.hasShadow = YES;
+    [panels addObject:card];
     usagePanels = panels;
-    usageButtons = buttons;
-    usageTitles = titles;
-    usageHints = hints;
+    usageButtons = @[ card ];
+    irDarwinNoticeCommand(usageHandle, [prefs boolForKey:@"IRNoticeWatch"] ? 1 : 0);
     refreshUsage();
     return YES;
 }
@@ -301,10 +442,11 @@ void ir_stop_app(void) {
 int ir_show_usage(uintptr_t handle) {
     __block BOOL shown = NO;
     dispatch_sync(dispatch_get_main_queue(), ^{
+        usageHandle = handle;
         if (!ir_desktop_session_active() || !createPanels()) {
+            usageHandle = 0;
             return;
         }
-        usageHandle = handle;
         atomic_store(&usageActive, true);
         usageTimer = [NSTimer timerWithTimeInterval:0.2 repeats:YES block:^(NSTimer *timer) {
             if (ir_desktop_is_isolated() && !ir_desktop_session_active()) {

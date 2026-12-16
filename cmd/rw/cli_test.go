@@ -159,11 +159,12 @@ func TestMCPInitializeInstructionsAndToolSchemas(t *testing.T) {
 		Method:  "tools/list",
 	})
 	tools := listResp.Result.(map[string]any)["tools"].([]map[string]any)
-	if len(tools) != 15 {
-		t.Fatalf("expected 15 MCP tools, got %d", len(tools))
+	if len(tools) != 16 {
+		t.Fatalf("expected 16 MCP tools, got %d", len(tools))
 	}
 
 	wantEnums := map[string]map[string][]string{
+		"remote_gui_browser": {"action": {"status", "open", "read", "click", "fill", "close"}},
 		"remote_job":         {"action": {"inspect", "list", "wait", "logs", "cancel", "input"}, "stream": {"stdout", "stderr", "pty"}},
 		"remote_forward":     {"action": {"open", "list", "close"}},
 		"remote_gui_observe": {"format": {"png", "jpeg"}},
@@ -186,6 +187,7 @@ func TestMCPInitializeInstructionsAndToolSchemas(t *testing.T) {
 			}
 		}
 		if expectedFields, ok := wantEnums[name]; ok {
+			delete(wantEnums, name)
 			for field, want := range expectedFields {
 				spec := props[field].(map[string]any)
 				got, _ := spec["enum"].([]string)
@@ -194,6 +196,9 @@ func TestMCPInitializeInstructionsAndToolSchemas(t *testing.T) {
 				}
 			}
 		}
+	}
+	if len(wantEnums) != 0 {
+		t.Fatalf("missing tools: %v", wantEnums)
 	}
 }
 

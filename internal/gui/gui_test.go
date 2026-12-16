@@ -3,6 +3,7 @@ package gui
 import (
 	"context"
 	"errors"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -305,6 +306,13 @@ func TestDesktopUseCanEndAndExpireIndependentlyOfLease(t *testing.T) {
 	}
 }
 
+type mockDesktop struct {
+	*mockGUIBackend
+	mode string
+}
+
+func (m *mockDesktop) desktopMode() string { return m.mode }
+
 func TestGUIWorkerObserveActStaleOcclusionAndHumanYield(t *testing.T) {
 	stateDir := t.TempDir()
 	ep, err := platform.GUIWorkerEndpoint(stateDir)
@@ -313,18 +321,43 @@ func TestGUIWorkerObserveActStaleOcclusionAndHumanYield(t *testing.T) {
 	}
 
 	mock := &mockGUIBackend{}
-	worker := NewWorker(mock, platform.NewLocalIPC())
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go func() { _ = worker.Serve(ctx, ep, false) }()
-	time.Sleep(50 * time.Millisecond)
-
 	mgr := NewManager(stateDir, platform.NewLocalIPC())
+	start := func(backend Backend, endpoint string) {
+		t.Helper()
+		worker := NewWorker(backend, platform.NewLocalIPC())
+		go func() { _ = worker.Serve(ctx, endpoint, false) }()
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			if _, err := mgr.pingWorker(ctx, endpoint); err == nil {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("mock desktop did not start")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	var route protocol.GUILeaseParams
+	wantIsolated := protocol.CapUnsupported
+	if runtime.GOOS == "windows" {
+		// Coordinate actions only belong to a Windows child session.
+		start(&mockDesktop{&mockGUIBackend{}, "background"}, ep)
+		if got := mgr.checkChild(ctx, ep); got.State != protocol.CapSessionUnavailable {
+			t.Fatalf("unexpected child: %+v", got)
+		}
+		start(&mockDesktop{mock, "child"}, ep+"-child")
+		route.Desktop = "child"
+		wantIsolated = protocol.CapAvailable
+	} else {
+		start(mock, ep)
+	}
 	obsCap, inpCap, isoCap, epoch := mgr.ProbeCapabilities(ctx)
-	if obsCap.State != protocol.CapAvailable || inpCap.State != protocol.CapAvailable || isoCap.State != protocol.CapUnsupported || epoch == "" {
+	if obsCap.State != protocol.CapAvailable || inpCap.State != protocol.CapAvailable || isoCap.State != wantIsolated || epoch == "" {
 		t.Fatalf("unexpected GUI capabilities: obs=%+v inp=%+v iso=%+v epoch=%q", obsCap, inpCap, isoCap, epoch)
 	}
-	use, err := mgr.DesktopUse(ctx, true, protocol.GUILeaseParams{})
+	use, err := mgr.DesktopUse(ctx, true, route)
 	if err != nil || use.UsageID == "" || use.Active || !use.OverlayVisible {
 		t.Fatalf("explicit desktop use did not begin: status=%+v err=%v", use, err)
 	}
@@ -400,7 +433,7 @@ func TestGUIWorkerObserveActStaleOcclusionAndHumanYield(t *testing.T) {
 
 	// 5. Human physical input immediately yields lease, rotates epoch, and invalidates old snapshots!
 	mock.onHumanYield("physical_mouse_movement")
-	st, err := mgr.Status(ctx)
+	st, err := mgr.LeaseCommand(ctx, "gui.status", route)
 	if err != nil || st.Active || !st.HumanYielded || st.SessionEpoch == obs.SessionEpoch {
 		t.Fatalf("expected yielded status with rotated epoch, got %+v err=%v", st, err)
 	}

@@ -20,14 +20,14 @@ type desktopOverlayThread struct {
 	commands chan func()
 }
 
-func (t *desktopOverlayThread) run(onEnd func(), ready chan<- error) {
+func (t *desktopOverlayThread) run(n *usageNotice, mode string, ready chan<- error) {
 	defer close(t.stopped)
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	t.tid = windows.GetCurrentThreadId()
 	var msg winMsg
 	procPeekMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0, 0)
-	overlay, err := createLeaseOverlay(onEnd)
+	overlay, err := createLeaseOverlay(n, mode)
 	if err != nil {
 		ready <- err
 		return
@@ -54,6 +54,10 @@ func (t *desktopOverlayThread) run(onEnd func(), ready chan<- error) {
 }
 
 func (b *windowsBackend) StartUsage(onEnd func()) error {
+	return b.startNotice(newNotice(onEnd))
+}
+
+func (b *windowsBackend) startNotice(n *usageNotice) error {
 	b.usageMu.Lock()
 	defer b.usageMu.Unlock()
 	if b.usageThread != nil {
@@ -61,7 +65,7 @@ func (b *windowsBackend) StartUsage(onEnd func()) error {
 	}
 	thread := &desktopOverlayThread{stopped: make(chan struct{}), commands: make(chan func(), 1)}
 	ready := make(chan error, 1)
-	go thread.run(onEnd, ready)
+	go thread.run(n, b.desktopMode(), ready)
 	if err := <-ready; err != nil {
 		return err
 	}
@@ -130,14 +134,11 @@ func (b *windowsBackend) updateUsageOverlay(expires time.Time) error {
 func (b *windowsBackend) pointOnUsageButton(x, y int) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.overlay != nil {
-		for hwnd, box := range b.overlay.buttons {
-			if int32(x) >= box.Left && int32(x) < box.Right && int32(y) >= box.Top && int32(y) < box.Bottom {
-				if visible, _, _ := procIsWindowVisible.Call(hwnd); visible != 0 {
-					return true
-				}
-			}
-		}
+	if b.overlay == nil {
+		return false
 	}
-	return false
+	hwnd := b.overlay.banner
+	r, ok := windowRect(hwnd)
+	show, _, _ := procIsWindowVisible.Call(hwnd)
+	return ok && show != 0 && int32(x) >= r.Left && int32(x) < r.Right && int32(y) >= r.Top && int32(y) < r.Bottom
 }

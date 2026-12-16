@@ -303,6 +303,14 @@ func (b *windowsBackend) Available() (bool, string) {
 }
 
 func (b *windowsBackend) Observe(params protocol.GUIObserveParams) (*CapturedSnapshot, error) {
+	return b.previewSnapshot(params, nil)
+}
+
+var isHungPreviewWindow = user32DLL.NewProc("IsHungAppWindow")
+
+// A live preview follows the observed window even when its title changes.
+// If it stops rendering, never substitute pixels from an overlapping window.
+func (b *windowsBackend) previewSnapshot(params protocol.GUIObserveParams, target *CapturedSnapshot) (*CapturedSnapshot, error) {
 	if b.child != nil && !b.child.active() {
 		return nil, protocol.StaleGUIRefError("Windows child session ended", nil)
 	}
@@ -331,7 +339,16 @@ func (b *windowsBackend) Observe(params protocol.GUIObserveParams) (*CapturedSna
 		}
 	}
 
-	if params.WindowTitle != "" {
+	if target != nil && target.WindowHandle != 0 {
+		targetHwnd = target.WindowHandle
+		rect, ok := windowRect(targetHwnd)
+		visible, _, _ := procIsWindowVisible.Call(targetHwnd)
+		hung, _, _ := isHungPreviewWindow.Call(targetHwnd)
+		if !ok || visible == 0 || hung != 0 || isWindowMinimized(targetHwnd) || windowsProcessID(targetHwnd) != target.WindowProcessID {
+			return nil, fmt.Errorf("preview target unavailable")
+		}
+		captureRect = protocol.Rect{X: int(rect.Left), Y: int(rect.Top), W: int(rect.Right - rect.Left), H: int(rect.Bottom - rect.Top)}
+	} else if params.WindowTitle != "" {
 		hwnd, title, rect, found := findWindowByTitle(params.WindowTitle)
 		if !found {
 			return nil, protocol.NewError(protocol.ErrNotFound, false, protocol.SideEffectNone, fmt.Sprintf("window matching %q not found", params.WindowTitle), "Call gui.observe without window_title or gui.wait for the window.", nil)
@@ -352,7 +369,7 @@ func (b *windowsBackend) Observe(params protocol.GUIObserveParams) (*CapturedSna
 	}
 
 	overlayRegions := b.overlayRegions()
-	img, err := captureScreenOrWindow(targetHwnd, captureRect)
+	img, err := captureBitmap(targetHwnd, captureRect, target == nil)
 	if err != nil {
 		msg := err.Error()
 		if strings.Contains(strings.ToLower(msg), "invalid handle") || strings.Contains(strings.ToLower(msg), "access is denied") {
@@ -998,6 +1015,10 @@ func inferWinRole(cls string) string {
 }
 
 func captureScreenOrWindow(hwnd uintptr, rect protocol.Rect) (*image.RGBA, error) {
+	return captureBitmap(hwnd, rect, true)
+}
+
+func captureBitmap(hwnd uintptr, rect protocol.Rect, allowScreenFallback bool) (*image.RGBA, error) {
 	if rect.W <= 0 || rect.H <= 0 {
 		return nil, fmt.Errorf("invalid capture rect %+v", rect)
 	}
@@ -1026,6 +1047,8 @@ func captureScreenOrWindow(hwnd uintptr, rect protocol.Rect) (*image.RGBA, error
 	if hwnd != 0 {
 		if r, _, _ := procPrintWindow.Call(hwnd, hdcMem, pwRenderFull); r != 0 {
 			captured = true
+		} else if !allowScreenFallback {
+			return nil, fmt.Errorf("window preview unavailable")
 		}
 	}
 	if !captured {

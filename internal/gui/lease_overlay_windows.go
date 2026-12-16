@@ -25,8 +25,6 @@ var (
 	procCreateDIBSection         = gdi32DLL.NewProc("CreateDIBSection")
 	procCreateRoundRectRgn       = gdi32DLL.NewProc("CreateRoundRectRgn")
 	procCreateFontW              = gdi32DLL.NewProc("CreateFontW")
-	procGetTextExtent            = gdi32DLL.NewProc("GetTextExtentPoint32W")
-	procEllipse                  = gdi32DLL.NewProc("Ellipse")
 )
 
 const leaseOverlayStyle = wsExTopmost | wsExToolWindow | wsExLayered | wsExNoActivate | wsExTransparent
@@ -45,13 +43,12 @@ type monitorInfo struct {
 
 type leaseOverlay struct {
 	windows []uintptr
-	buttons map[uintptr]winRect
+	card    *noticeCard
 	banner  uintptr
-	regions []winRect
+
 	expires time.Time
 	visible bool
 	active  bool
-	seconds int
 }
 
 func (o *leaseOverlay) close() {
@@ -71,7 +68,6 @@ var (
 		return nil
 	})
 	leaseBanners      sync.Map
-	leaseEndButtons   sync.Map
 	leaseRefreshers   sync.Map
 	enumLeaseMonitors = syscall.NewCallback(func(monitor, hdc, rect, data uintptr) uintptr {
 		monitors := (*[]monitorInfo)(*(*unsafe.Pointer)(unsafe.Pointer(&data)))
@@ -83,7 +79,7 @@ var (
 	})
 )
 
-func createLeaseOverlay(onUserEnd func()) (*leaseOverlay, error) {
+func createLeaseOverlay(n *usageNotice, mode string) (*leaseOverlay, error) {
 	if err := leaseOverlayRegister(); err != nil {
 		return nil, err
 	}
@@ -91,45 +87,32 @@ func createLeaseOverlay(onUserEnd func()) (*leaseOverlay, error) {
 	ok, _, err := procEnumDisplayMonitors.Call(0, 0, enumLeaseMonitors, uintptr(unsafe.Pointer(&monitors)))
 	runtime.KeepAlive(&monitors)
 	if ok == 0 || len(monitors) == 0 {
-		return nil, fmt.Errorf("enumerate displays for lease overlay: %v", err)
+		return nil, fmt.Errorf("enumerate displays: %v", err)
 	}
-	overlay := &leaseOverlay{buttons: make(map[uintptr]winRect)}
-	for _, monitor := range monitors {
-		banner, bounds, scale, err := createLeaseBanner(monitor)
-		if err != nil {
-			overlay.close()
-			return nil, err
-		}
-		overlay.windows = append(overlay.windows, banner)
-		overlay.regions = append(overlay.regions, bounds)
-		if overlay.banner == 0 || monitor.Flags&1 != 0 {
-			overlay.banner = banner
-		}
-		for _, strip := range glowStrips(monitor.Bounds, scale(34)) {
-			hwnd, err := createGlowStrip(strip, monitor.Bounds)
-			if err != nil {
-				overlay.close()
-				return nil, err
+	card, err := createNoticeCard(n, mode, monitors)
+	if err != nil {
+		return nil, err
+	}
+	o := &leaseOverlay{card: card, banner: card.hwnd, windows: []uintptr{card.hwnd}}
+	if !n.view().browser {
+		for _, monitor := range monitors {
+			for _, strip := range glowStrips(monitor.Bounds, card.px(34)) {
+				hwnd, err := createGlowStrip(strip, monitor.Bounds)
+				if err != nil {
+					o.close()
+					return nil, err
+				}
+				o.windows = append(o.windows, hwnd)
 			}
-			overlay.windows = append(overlay.windows, hwnd)
-			overlay.regions = append(overlay.regions, strip)
 		}
-		button, buttonBounds, err := createLeaseEndButton(banner, bounds, scale, onUserEnd)
-		if err != nil {
-			overlay.close()
-			return nil, err
-		}
-		overlay.windows = append(overlay.windows, button)
-		overlay.regions = append(overlay.regions, buttonBounds)
-		overlay.buttons[button] = buttonBounds
 	}
-	leaseRefreshers.Store(overlay.banner, overlay)
-	if ok, _, err := procSetTimer.Call(overlay.banner, 1, 200, 0); ok == 0 {
-		overlay.close()
-		return nil, fmt.Errorf("start desktop overlay timer: %w", err)
+	leaseRefreshers.Store(o.banner, o)
+	if ok, _, err := procSetTimer.Call(o.banner, 1, 120, 0); ok == 0 {
+		o.close()
+		return nil, fmt.Errorf("start notice timer: %w", err)
 	}
-	overlay.refresh(true)
-	return overlay, nil
+	o.refresh(true)
+	return o, nil
 }
 
 func createLeaseLayer(rect winRect) (uintptr, error) {
@@ -161,52 +144,25 @@ func overlayExcludedFromCapture(hwnd uintptr) bool {
 }
 
 func (o *leaseOverlay) refresh(force bool) {
-	fg, _, _ := procGetForegroundWindow.Call()
-	visible := !desktopOverlayObscuresForeground(fg)
-	active := !o.expires.IsZero()
-	seconds := max(0, int((time.Until(o.expires)+time.Second-1)/time.Second))
-	if !force && visible == o.visible && active == o.active && seconds == o.seconds {
-		return
-	}
-	visibilityChanged := visible != o.visible
-	o.visible, o.active, o.seconds = visible, active, seconds
-	for _, hwnd := range o.windows {
-		if saved, ok := leaseBanners.Load(hwnd); ok {
-			content := saved.(leaseBanner)
-			content.expires = o.expires
-			leaseBanners.Store(hwnd, content)
-			procInvalidateRect.Call(hwnd, 0, 0)
-		}
-		if visibilityChanged {
-			if visible {
+	// Never hide the stop control, including over a fullscreen application.
+	// Glows remain click-through and only accompany a physical input lease.
+	v := o.card.n.view()
+	glow := !o.expires.IsZero() && v.hold == ""
+	if force || glow != o.active {
+		for _, hwnd := range o.windows[1:] {
+			if glow {
 				procShowWindow.Call(hwnd, swShowNoActivate)
 			} else {
 				procShowWindow.Call(hwnd, 0)
 			}
 		}
+		o.active = glow
 	}
-}
-
-type leaseEndButton struct {
-	font  uintptr
-	onEnd func()
-}
-
-func createLeaseEndButton(owner uintptr, card winRect, scale func(int32) int32, onEnd func()) (uintptr, winRect, error) {
-	right := card.Right - scale(12)
-	y := card.Top + (card.Bottom-card.Top-scale(27))/2
-	rect := winRect{right - scale(47), y, right, y + scale(27)}
-	hwnd, err := createLeaseOverlayWindow(rect, leaseOverlayStyle&^wsExTransparent, owner)
-	if err != nil {
-		return 0, winRect{}, err
+	o.card.update(v, o.expires, force)
+	if !o.visible {
+		procShowWindow.Call(o.banner, swShowNoActivate)
+		o.visible = true
 	}
-	banner, _ := leaseBanners.Load(owner)
-	leaseEndButtons.Store(hwnd, leaseEndButton{font: banner.(leaseBanner).hintFont, onEnd: onEnd})
-	if ok, _, err := procSetLayeredWindowAttributes.Call(hwnd, 0, 255, lwaAlpha); ok == 0 {
-		procDestroyWindow.Call(hwnd)
-		return 0, winRect{}, fmt.Errorf("show desktop end button: %w", err)
-	}
-	return hwnd, rect, nil
 }
 
 func glowStrips(bounds winRect, thickness int32) []winRect {
@@ -285,171 +241,4 @@ func createGlowStrip(strip, monitor winRect) (uintptr, error) {
 		return 0, fmt.Errorf("show lease glow: %w", err)
 	}
 	return hwnd, nil
-}
-
-type leaseBanner struct {
-	expires             time.Time
-	titleFont, hintFont uintptr
-	padding, radius     int32
-	buttonWidth         int32
-}
-
-func (b leaseBanner) hint(seconds int) string {
-	if b.expires.IsZero() {
-		return "你可以继续操作桌面"
-	}
-	return fmt.Sprintf("移动鼠标或按键停止 · %d 秒", seconds)
-}
-
-func createLeaseBanner(monitor monitorInfo) (uintptr, winRect, func(int32) int32, error) {
-	bounds := monitor.Bounds
-	hwnd, err := createLeaseLayer(winRect{bounds.Left, bounds.Top, bounds.Left + 1, bounds.Top + 1})
-	if err != nil {
-		return 0, winRect{}, nil, err
-	}
-	dpi, _, _ := procGetDpiForWindow.Call(hwnd)
-	if dpi == 0 {
-		dpi = 96
-	}
-	scale := func(n int32) int32 { return (n*int32(dpi) + 48) / 96 }
-	createFont := func(size, weight int32) uintptr {
-		name := windows.StringToUTF16Ptr("Microsoft YaHei UI")
-		font, _, _ := procCreateFontW.Call(uintptr(-scale(size)), 0, 0, 0, uintptr(weight), 0, 0, 0,
-			1, 0, 0, 5, 0, uintptr(unsafe.Pointer(name)))
-		return font
-	}
-	content := leaseBanner{titleFont: createFont(17, 600), hintFont: createFont(12, 400), padding: scale(17), radius: scale(17), buttonWidth: scale(63)}
-	leaseBanners.Store(hwnd, content)
-	width := scale(288)
-	if dc, _, _ := procGetDC.Call(hwnd); dc != 0 {
-		width = max(width, measureLeaseText(dc, content.titleFont, "AI 正在使用桌面")+scale(110),
-			measureLeaseText(dc, content.hintFont, "移动鼠标或按键停止 · 3 秒")+scale(110))
-		procReleaseDC.Call(hwnd, dc)
-	}
-	area := monitor.WorkArea
-	width = min(width, max(1, area.Right-area.Left-scale(26)))
-	height := scale(64)
-	x := area.Left + (area.Right-area.Left-width)/2
-	y := area.Top + min(scale(68), max(scale(26), (area.Bottom-area.Top)/17))
-	actual := winRect{x, y, x + width, y + height}
-	const noActivateNoZOrder = 0x14
-	if ok, _, err := procSetWindowPos.Call(hwnd, 0, uintptr(x), uintptr(y), uintptr(width), uintptr(height), noActivateNoZOrder); ok == 0 {
-		procDestroyWindow.Call(hwnd)
-		return 0, winRect{}, nil, fmt.Errorf("position lease status card: %w", err)
-	}
-	region, _, _ := procCreateRoundRectRgn.Call(0, 0, uintptr(width+1), uintptr(height+1), uintptr(content.radius*2), uintptr(content.radius*2))
-	if region != 0 {
-		if ok, _, _ := procSetWindowRgn.Call(hwnd, region, 0); ok == 0 {
-			procDeleteObject.Call(region)
-		}
-	}
-	if ok, _, err := procSetLayeredWindowAttributes.Call(hwnd, 0, 250, lwaAlpha); ok == 0 {
-		procDestroyWindow.Call(hwnd)
-		return 0, winRect{}, nil, fmt.Errorf("show lease status: %w", err)
-	}
-	return hwnd, actual, scale, nil
-}
-
-func measureLeaseText(dc, font uintptr, text string) int32 {
-	var size winPoint
-	u16, _ := windows.UTF16FromString(text)
-	old, _, _ := procSelectObject.Call(dc, font)
-	procGetTextExtent.Call(dc, uintptr(unsafe.Pointer(&u16[0])), uintptr(len(u16)-1), uintptr(unsafe.Pointer(&size)))
-	procSelectObject.Call(dc, old)
-	return size.X
-}
-
-func leaseOverlayProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
-	button, isButton := leaseEndButtons.Load(hwnd)
-	switch msg {
-	case wmPaint:
-		var ps paintStruct
-		dc, _, _ := procBeginPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
-		if saved, ok := leaseBanners.Load(hwnd); ok && dc != 0 {
-			saved.(leaseBanner).paint(hwnd, dc)
-		} else if isButton && dc != 0 {
-			paintLeaseEndButton(hwnd, dc, button.(leaseEndButton).font)
-		}
-		procEndPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
-		return 0
-	case wmTimer:
-		if overlay, ok := leaseRefreshers.Load(hwnd); ok {
-			overlay.(*leaseOverlay).refresh(false)
-		}
-		return 0
-	case wmNCHitTest:
-		if isButton {
-			return 1 // HTCLIENT
-		}
-		return ^uintptr(0) // HTTRANSPARENT
-	case 0x0021: // WM_MOUSEACTIVATE
-		return 3 // MA_NOACTIVATE
-	case 0x0202: // WM_LBUTTONUP
-		if isButton && button.(leaseEndButton).onEnd != nil {
-			go button.(leaseEndButton).onEnd()
-		}
-		return 0
-	case wmNCDestroy:
-		leaseEndButtons.Delete(hwnd)
-		leaseRefreshers.Delete(hwnd)
-		if saved, ok := leaseBanners.LoadAndDelete(hwnd); ok {
-			content := saved.(leaseBanner)
-			procDeleteObject.Call(content.titleFont)
-			procDeleteObject.Call(content.hintFont)
-		}
-	}
-	ret, _, _ := procDefWindowProcW.Call(hwnd, uintptr(msg), wParam, lParam)
-	return ret
-}
-
-func paintLeaseEndButton(hwnd, dc, font uintptr) {
-	var rect winRect
-	procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&rect)))
-	brush, _, _ := procCreateSolidBrush.Call(0x00483930)
-	procFillRect.Call(dc, uintptr(unsafe.Pointer(&rect)), brush)
-	procDeleteObject.Call(brush)
-	old, _, _ := procSelectObject.Call(dc, font)
-	procSetBkMode.Call(dc, transparentBk)
-	procSetTextColor.Call(dc, 0x00ffffff)
-	label := windows.StringToUTF16Ptr("结束")
-	procDrawTextW.Call(dc, uintptr(unsafe.Pointer(label)), 2, uintptr(unsafe.Pointer(&rect)), dtVCenter|dtSingleLine|1)
-	procSelectObject.Call(dc, old)
-}
-
-func (b leaseBanner) paint(hwnd, dc uintptr) {
-	var rect winRect
-	procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&rect)))
-	fill := func(r winRect, col uintptr) {
-		brush, _, _ := procCreateSolidBrush.Call(col)
-		procFillRect.Call(dc, uintptr(unsafe.Pointer(&r)), brush)
-		procDeleteObject.Call(brush)
-	}
-	fill(rect, 0x002b1c16)
-	fill(winRect{0, rect.Bottom - 1, rect.Right, rect.Bottom}, 0x00947753)
-	dot, _, _ := procCreateSolidBrush.Call(0x00dfeb81)
-	old, _, _ := procSelectObject.Call(dc, dot)
-	cy := rect.Bottom / 2
-	r := max(3, b.padding/4)
-	procEllipse.Call(dc, uintptr(b.padding), uintptr(cy-r), uintptr(b.padding+r*2), uintptr(cy+r))
-	procSelectObject.Call(dc, old)
-	procDeleteObject.Call(dot)
-
-	procSetBkMode.Call(dc, transparentBk)
-	draw := func(font uintptr, box winRect, col uintptr, text string) {
-		u16, _ := windows.UTF16FromString(text)
-		old, _, _ := procSelectObject.Call(dc, font)
-		procSetTextColor.Call(dc, col)
-		const vCenterSingleLineEllipsis = dtVCenter | dtSingleLine | 0x8000
-		procDrawTextW.Call(dc, uintptr(unsafe.Pointer(&u16[0])), uintptr(len(u16)-1), uintptr(unsafe.Pointer(&box)), vCenterSingleLineEllipsis)
-		procSelectObject.Call(dc, old)
-	}
-	left := b.padding*2 + r
-	right := rect.Right - b.buttonWidth
-	title := "AI 正在使用桌面"
-	if !b.expires.IsZero() {
-		title = "AI 正在操作桌面"
-	}
-	draw(b.titleFont, winRect{left, rect.Bottom / 10, right, rect.Bottom/2 + 2}, 0x00ffffff, title)
-	remaining := max(0, int((time.Until(b.expires)+time.Second-1)/time.Second))
-	draw(b.hintFont, winRect{left, rect.Bottom/2 + 2, right, rect.Bottom * 9 / 10}, 0x00d3cab8, b.hint(remaining))
 }

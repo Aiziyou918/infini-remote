@@ -59,6 +59,8 @@ func host() error {
 		return err
 	}
 	defer ln.Close()
+	notice := gui.NewBrowserNotice(func() { _ = ln.Close() })
+	defer notice.Close()
 
 	// One in-flight action. Never queue clicks that could outlive a timeout,
 	// reconnect, user takeover or the document that produced a reference.
@@ -95,7 +97,7 @@ func host() error {
 			go func(c net.Conn) {
 				defer c.Close()
 				defer func() { <-busy }()
-				if !exchange(c, replies) {
+				if !exchange(c, replies, notice) {
 					ln.Close()
 				}
 			}(conn)
@@ -106,7 +108,7 @@ func host() error {
 	}
 }
 
-func exchange(c net.Conn, replies <-chan gui.BrowserReply) bool {
+func exchange(c net.Conn, replies <-chan gui.BrowserReply, notice *gui.BrowserNotice) bool {
 	var p protocol.BrowserParams
 	if err := json.NewDecoder(io.LimitReader(c, 128*1024)).Decode(&p); err != nil {
 		return true
@@ -117,6 +119,11 @@ func exchange(c net.Conn, replies <-chan gui.BrowserReply) bool {
 		protocol.BrowserParams
 	}{id, p})
 	if err != nil || len(data) > 128*1024 {
+		return true
+	}
+	finish, err := notice.Begin(p)
+	if err != nil {
+		_ = json.NewEncoder(c).Encode(gui.BrowserReply{Error: err.Error()})
 		return true
 	}
 	if binary.Write(os.Stdout, binary.LittleEndian, uint32(len(data))) != nil {
@@ -130,7 +137,7 @@ func exchange(c net.Conn, replies <-chan gui.BrowserReply) bool {
 		if !ok || reply.ID != id {
 			return false
 		}
-		_ = json.NewEncoder(c).Encode(reply)
+		_ = json.NewEncoder(c).Encode(finish(reply))
 		return true
 	case <-time.After(11 * time.Second):
 		return false

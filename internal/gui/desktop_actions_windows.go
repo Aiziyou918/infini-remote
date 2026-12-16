@@ -526,8 +526,11 @@ func (b *windowsBackend) overlayRegions() []protocol.Rect {
 		return nil
 	}
 	var regions []protocol.Rect
-	for i, r := range b.overlay.regions {
-		hwnd := b.overlay.windows[i]
+	for _, hwnd := range b.overlay.windows {
+		r, ok := windowRect(hwnd)
+		if !ok {
+			continue
+		}
 		if visible, _, _ := procIsWindowVisible.Call(hwnd); visible == 0 || overlayExcludedFromCapture(hwnd) {
 			continue
 		}

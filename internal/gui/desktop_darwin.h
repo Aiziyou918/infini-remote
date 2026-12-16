@@ -35,6 +35,8 @@ void ir_capture_free(struct ir_capture_result result);
 void ir_run_app(void);
 void ir_stop_app(void);
 int ir_show_usage(uintptr_t handle);
+void ir_update_usage(const char *activity, const void *image, size_t size, uint64_t version,
+                     int watching, int hold, double marker_x, double marker_y);
 void ir_hide_usage(void);
 int ir_usage_visible(void);
 int ir_usage_active(void);

@@ -51,6 +51,8 @@ macOS 14 或更新版本的原生 worker 默认使用独立桌面（`isolated`�
 
 首次 `rw gui observe <host>` 会显示桌面使用提示。可以用 `rw gui begin <host>` 显式开始，用 `rw gui end <host> --usage-id <id>` 结束。真人从桌面提示上结束使用后，需要重新执行 `begin` 才能继续观察。
 
+在提示条上点「旁观」可展开只读预览，点「静默」收起。拖动标题可移位，拖动右下角可调整预览大小。点「暂停」或「接管」会停止更新画面并使旧快照失效。只有在该桌面点「继续」或「交还」后，Agent 才能重新观察。点「结束」可随时终止本次使用。用 `rw gui status <host>` 查看当前模式。独立会话内的提示条只在该会话中显示。详见 [Windows 后台操作](docs/windows-background.md) 和 [macOS 独立桌面](docs/mac-desktop.md)。
+
 macOS 锁屏时暂停截图和输入。安全输入开启时暂停远程键鼠输入。切换离开全屏前台窗口需要桌面空闲至少五分钟，可通过桌面工作进程的 `RW_GUI_FULLSCREEN_IDLE_SECONDS` 调整。前台应用请求保持显示器唤醒时，远程桌面操作会暂停。
 
 使用 launchd 用户服务托管 macOS 的 `rwd serve` 时，可在服务环境里把 `RWD_LAUNCHD_LABEL` 设为该服务的标签。`rw doctor` 核对服务的 PID 与当前服务器一致后，才会报告该托管模式支持 SSH 断线后的任务存活。macOS SSH 回归可通过 `RW_SSH_MACOS`、`RW_SSH_MACOS_RWD` 和 `RW_SSH_MACOS_STATE_DIR` 指定测试实例。设置 `RW_SSH_MACOS_WINDOW` 可额外测试指定窗口的截图。

@@ -16,6 +16,7 @@ import (
 	"runtime/cgo"
 	"strings"
 	"sync"
+	"time"
 	"unsafe"
 
 	"github.com/infini-remote/infini-remote/pkg/protocol"
@@ -90,9 +91,9 @@ func macCaptureCapability(status C.enum_ir_capture_status) protocol.CapabilitySt
 
 func (b *darwinBackend) Observe(params protocol.GUIObserveParams) (*CapturedSnapshot, error) {
 	generation := C.ir_desktop_generation()
-	if !b.captureMu.TryLock() {
-		return nil, protocol.NewError(protocol.ErrInternal, true, protocol.SideEffectNone, "another macOS screenshot is in progress", "Retry the observation.", nil)
-	}
+	// A local preview may be finishing. Queue the agent's request instead
+	// of rejecting an otherwise valid observation or input verification.
+	b.captureMu.Lock()
 	defer b.captureMu.Unlock()
 
 	if strings.ContainsRune(params.WindowTitle, 0) {
@@ -179,7 +180,11 @@ func (b *darwinBackend) runDesktop(serve func() error) error {
 }
 
 func (b *darwinBackend) StartUsage(onUserEnd func()) error {
-	handle := cgo.NewHandle(onUserEnd)
+	return b.startNotice(newNotice(onUserEnd))
+}
+
+func (b *darwinBackend) startNotice(n *usageNotice) error {
+	handle := cgo.NewHandle(n)
 	if C.ir_show_usage(C.uintptr_t(handle)) == 0 {
 		handle.Delete()
 		return fmt.Errorf("could not display the desktop usage notice")
@@ -206,6 +211,45 @@ func (b *darwinBackend) Close() {
 
 //export irDarwinEndUsage
 func irDarwinEndUsage(handle C.uintptr_t) {
-	onUserEnd := cgo.Handle(handle).Value().(func())
-	go onUserEnd()
+	n := cgo.Handle(handle).Value().(*usageNotice)
+	n.endLocally()
+}
+
+//export irDarwinNoticeCommand
+func irDarwinNoticeCommand(handle C.uintptr_t, button C.int) {
+	n := cgo.Handle(handle).Value().(*usageNotice)
+	switch button {
+	case 0, 1:
+		n.watch(button == 1)
+	case 2:
+		n.toggleHold("paused")
+	case 3:
+		n.toggleHold("takeover")
+	}
+}
+
+//export irDarwinRefreshNotice
+func irDarwinRefreshNotice(handle C.uintptr_t, version C.uint64_t) {
+	v := cgo.Handle(handle).Value().(*usageNotice).view()
+	hold := 0
+	if v.hold == "paused" {
+		hold = 1
+	} else if v.hold == "takeover" {
+		hold = 2
+	}
+	watch := 0
+	if v.watch {
+		watch = 1
+	}
+	var buf unsafe.Pointer
+	if v.version != uint64(version) && v.watch && len(v.image) > 0 {
+		buf = unsafe.Pointer(&v.image[0])
+	}
+	x, y := -1.0, -1.0
+	if time.Now().Before(v.markedUntil) {
+		x, y = v.markerX, v.markerY
+	}
+	s := C.CString(v.activity)
+	defer C.free(unsafe.Pointer(s))
+	C.ir_update_usage(s, buf, C.size_t(len(v.image)), C.uint64_t(v.version), C.int(watch), C.int(hold), C.double(x), C.double(y))
 }

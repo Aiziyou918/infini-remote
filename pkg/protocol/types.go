@@ -460,6 +460,7 @@ type GUILeaseParams struct {
 }
 
 type GUILeaseStatus struct {
+	NoticeMode         string     `json:"notice_mode,omitempty"`
 	DesktopMode        string     `json:"desktop_mode,omitempty"`
 	UsageID            string     `json:"usage_id,omitempty"`
 	UsageEndedByUser   bool       `json:"usage_ended_by_user,omitempty"`
