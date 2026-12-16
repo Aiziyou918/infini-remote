@@ -73,8 +73,11 @@ ingress:
 将 `cloudflared.exe` 和 `tunnel.yml` 放在上面创建的 `$dir` 目录下。先关闭手动启动的隧道和网关，在仓库根目录以平时使用桌面的 Windows 用户运行以下命令。示例开启完整权限，安装脚本默认只读。
 
 ```powershell
+go build -trimpath -ldflags="-H=windowsgui" -o "$dir\gemini-task.exe" ./cmd/gemini-task
 & .\scripts\Install-GeminiTasks.ps1 -PublicUrl $origin -Project $project -Directory $dir -Access full
 ```
+
+计划任务用 `gemini-task.exe` 在后台运行网关和隧道，启动或自动恢复时不会打开命令行窗口。桌面操作时仍会显示使用提示和结束按钮。
 
 脚本验证隧道配置，注册并启动两个计划任务。它们以当前用户的普通权限运行，用户登录后自动启动，每分钟尝试启动已退出的进程，已运行的实例不会重复启动。重启后要先登录此用户。系统休眠、关机或用户注销期间服务不可用。进程仍在运行但无响应时，需手动重启。
 

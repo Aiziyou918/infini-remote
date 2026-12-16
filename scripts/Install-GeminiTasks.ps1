@@ -15,10 +15,11 @@ if ($PublicUrl -notmatch '^https://[a-zA-Z0-9.-]+$') { throw 'Expected an HTTPS 
 if (!(Test-Path -LiteralPath $Project -PathType Container)) { throw 'Project directory missing.' }
 $state = Join-Path $Directory 'state'
 $rw = Join-Path $Directory 'rw.exe'
+$launcher = Join-Path $Directory 'gemini-task.exe'
 $rwd = Join-Path $Directory 'rwd.exe'
 $cf = Join-Path $Directory 'cloudflared.exe'
 $config = Join-Path $Directory 'tunnel.yml'
-foreach ($path in @($rw,$rwd,$cf,$config)) {
+foreach ($path in @($rw,$rwd,$cf,$config,$launcher)) {
     if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing $path" }
 }
 & $cf tunnel --config $config ingress validate
@@ -36,12 +37,13 @@ $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -Execution
 $gateway = 'mcp-http --listen 127.0.0.1:{0} --public-url "{1}" --local-root "{2}" --auth-dir "{3}" --access {4}' -f $Port,$PublicUrl,$Project,$state,$Access
 $tunnel = 'tunnel --no-autoupdate --config "{0}" run' -f $config
 $actions = [ordered]@{
-    'Infini Remote Gemini Gateway' = New-ScheduledTaskAction -Execute $rw -Argument $gateway -WorkingDirectory $Directory
-    'Infini Remote Gemini Tunnel' = New-ScheduledTaskAction -Execute $cf -Argument $tunnel -WorkingDirectory $Directory
+    'Infini Remote Gemini Gateway' = New-ScheduledTaskAction -Execute $launcher -Argument $gateway -WorkingDirectory $Directory
+    'Infini Remote Gemini Tunnel' = New-ScheduledTaskAction -Execute $launcher -Argument $tunnel -WorkingDirectory $Directory
 }
 foreach ($name in $actions.Keys) {
     $old = Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction SilentlyContinue
-    if ($old -and ($old.Actions.Execute -ne $actions[$name].Execute -or $old.State -eq 'Running')) {
+    $previous = if ($name -eq 'Infini Remote Gemini Gateway') { $rw } else { $cf }
+    if ($old -and ($old.Actions.Count -ne 1 -or $old.Actions.Execute -notin @($launcher,$previous) -or $old.State -eq 'Running')) {
         throw "Check the existing task before replacing it: $name"
     }
 }
