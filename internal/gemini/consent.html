@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>授权 Gemini · Infini Remote</title>
+<style>
+  * {box-sizing:border-box}
+  body {margin:0; background:#f5f6f8; color:#172434; font:16px/1.65 system-ui,sans-serif}
+  main {max-width:28rem; padding:2rem; margin:10vh auto; background:white; border-radius:1rem; box-shadow:0 3px 20px #24354910}
+  h1 {font-size:1.6rem; margin:.5rem 0}
+  strong {color:#17634e}
+  input,button {width:100%; font:inherit; border-radius:8px; padding:.65rem; margin:.4rem 0; border:1px solid #91a2ad}
+  button {background:#145847; color:white; border:none; cursor:pointer}
+  small {display:block; color:#516375}
+  [role=alert] {color:#a7311d}
+</style>
+<main>
+  <strong>Infini Remote</strong>
+  <h1>允许 Gemini 访问项目？</h1>
+  <p>{{.Permissions}}</p>
+  <p>仅当你刚在 Gemini 中添加了此应用，且浏览器地址与本机配置一致时才继续。授权会替换已有连接。</p>
+  <form method="post">
+    <label for="pair">本机一次性配对码</label>
+    <input id="pair" name="pairing_code" type="password" autocomplete="off" required autofocus>
+    {{if .Retry}}<p role="alert">配对码无效或已过期，请在本机重新生成。</p>{{end}}
+    <small>在运行网关的电脑上使用 rw mcp-pair 生成，有效期 10 分钟。不要把配对码发到聊天里。</small>
+    <button type="submit">授权并返回 Gemini</button>
+  </form>
+  <small>关闭此页可取消授权。</small>
+</main>
+</html>

@@ -73,6 +73,10 @@ func main() {
 		err = cmdGUI(cfg, args)
 	case "mcp-serve":
 		err = cmdMCPServe(cfg, args)
+	case "mcp-http":
+		err = cmdMCPHTTP(cfg, args)
+	case "mcp-pair":
+		err = cmdMCPPair(args)
 	case "-h", "--help", "help":
 		printUsage()
 		return
@@ -198,5 +202,7 @@ Commands:
   forward <host> <local_addr> <remote_addr>
   gui ...                Desktop observe, act, wait, lease management
   mcp-serve              Start multi-host MCP server on stdio
+  mcp-http               Serve one project over OAuth-protected Streamable HTTP
+  mcp-pair               Issue a local Gemini pairing code or revoke access
   version                Print version`)
 }
