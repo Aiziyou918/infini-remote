@@ -541,6 +541,9 @@ func (w *Worker) ReleaseLease() *protocol.GUILeaseStatus {
 }
 
 func (w *Worker) Observe(params protocol.GUIObserveParams) (*protocol.GUIObserveResult, []byte, error) {
+	if params.Quality < 0 || params.Quality > 100 {
+		return nil, nil, protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, "JPEG quality must be between 1 and 100", "", nil)
+	}
 	if capability := w.captureCapability(); capability.State != protocol.CapAvailable {
 		return nil, nil, protocol.CapabilityUnavailableError("gui_observe", capability)
 	}
@@ -905,6 +908,8 @@ func (w *Worker) finishAct(snap *StoredSnapshot, params protocol.GUIActParams, m
 	var rawImg []byte
 	if params.ObserveAfter && !yielded {
 		observe := snap.observeParams
+		// Inline delivery is opt-in for the original observation only.
+		observe.InlineImage = false
 		observe.UsageID = usageID
 		observe.IncludeControls = observe.IncludeControls || params.ControlRef != ""
 		var window uintptr

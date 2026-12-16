@@ -366,13 +366,18 @@ type BrowserParams struct {
 	Text   string `json:"text,omitempty"`
 }
 
+// Inline screenshots leave 56 KiB for the rest of a 256 KiB text response
+// after standard Base64 encoding.
+const MaxInlineImageBytes = 150 << 10
+
 type GUIObserveParams struct {
 	Desktop         string `json:"desktop,omitempty"`
 	UsageID         string `json:"usage_id,omitempty"`
 	WindowTitle     string `json:"window_title,omitempty"`
 	IncludeControls bool   `json:"include_controls,omitempty"`
 	MaxWidth        int    `json:"max_width,omitempty"`
-	Format          string `json:"format,omitempty"` // png or jpeg
+	Format          string `json:"format,omitempty"`  // png or jpeg
+	Quality         int    `json:"quality,omitempty"` // JPEG, 1..100
 	InlineImage     bool   `json:"inline_image,omitempty"`
 }
 

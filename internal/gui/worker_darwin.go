@@ -11,7 +11,9 @@ package gui
 import "C"
 
 import (
+	"bytes"
 	"fmt"
+	"image/png"
 	"runtime"
 	"runtime/cgo"
 	"strings"
@@ -109,7 +111,11 @@ func (b *darwinBackend) Observe(params protocol.GUIObserveParams) (*CapturedSnap
 	maxWidth = min(maxWidth, 4096)
 	mime := "image/png"
 	var jpeg C.int
-	if strings.EqualFold(params.Format, "jpeg") || strings.EqualFold(params.Format, "jpg") {
+	// For custom quality or bounded output, capture losslessly and use the
+	// same encoder as Windows. Keep native encoding for normal observations.
+	jpegRequested := strings.EqualFold(params.Format, "jpeg") || strings.EqualFold(params.Format, "jpg")
+	custom := params.InlineImage || params.Quality != 0
+	if jpegRequested && !custom {
 		jpeg = 1
 		mime = "image/jpeg"
 	}
@@ -137,6 +143,15 @@ func (b *darwinBackend) Observe(params protocol.GUIObserveParams) (*CapturedSnap
 		DPIScale:        float64(result.scale),
 		WindowProcessID: uint32(result.window_pid),
 		WindowMinimized: result.window_minimized != 0,
+	}
+	if len(snapshot.ImageBytes) > 0 && (custom && jpegRequested || params.InlineImage && len(snapshot.ImageBytes) > protocol.MaxInlineImageBytes) {
+		img, err := png.Decode(bytes.NewReader(snapshot.ImageBytes))
+		if err != nil {
+			return nil, err
+		}
+		if err := encodeScreenshot(snapshot, img, params); err != nil {
+			return nil, err
+		}
 	}
 	for _, window := range unsafe.Slice(result.desktop_windows, int(result.desktop_window_count)) {
 		target := window.target

@@ -3,13 +3,9 @@
 package gui
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"image"
-	"image/color"
-	"image/jpeg"
-	"image/png"
 	"slices"
 	"strconv"
 	"strings"
@@ -381,26 +377,13 @@ func (b *windowsBackend) previewSnapshot(params protocol.GUIObserveParams, targe
 		return nil, protocol.NewError(protocol.ErrInternal, true, protocol.SideEffectNone, fmt.Sprintf("capture failed: %v", err), "Ensure desktop session is unlocked and active.", nil)
 	}
 
-	maxW := params.MaxWidth
-	if maxW <= 0 {
-		maxW = 1280
+	snap := &CapturedSnapshot{
+		ScreenBounds: screenBounds, WindowHandle: targetHwnd, WindowProcessID: windowsProcessID(targetHwnd),
+		ForegroundWindow: foreground, OverlayRegions: overlayRegions, WindowTitle: winTitle,
+		WindowBounds: winBounds, DPIScale: dpi / 96.0,
 	}
-	if img.Bounds().Dx() > maxW {
-		img = downscaleImage(img, maxW)
-	}
-
-	format := strings.ToLower(params.Format)
-	var buf bytes.Buffer
-	mime := "image/png"
-	if format == "jpeg" || format == "jpg" {
-		mime = "image/jpeg"
-		if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 82}); err != nil {
-			return nil, err
-		}
-	} else {
-		if err := png.Encode(&buf, img); err != nil {
-			return nil, err
-		}
+	if err := encodeScreenshot(snap, img, params); err != nil {
+		return nil, err
 	}
 
 	var controls []StoredControl
@@ -410,8 +393,8 @@ func (b *windowsBackend) previewSnapshot(params protocol.GUIObserveParams, targe
 			enumRoot = foreground
 		}
 		if enumRoot != 0 {
-			controls = automationControls(enumRoot, captureRect, img.Bounds().Dx(), img.Bounds().Dy())
-			native := enumerateControls(enumRoot, captureRect, img.Bounds().Dx(), img.Bounds().Dy())
+			controls = automationControls(enumRoot, captureRect, snap.ImageWidth, snap.ImageHeight)
+			native := enumerateControls(enumRoot, captureRect, snap.ImageWidth, snap.ImageHeight)
 			seen := make(map[uintptr]bool, len(controls))
 			for _, ctrl := range controls {
 				seen[ctrl.Handle] = true
@@ -427,21 +410,8 @@ func (b *windowsBackend) previewSnapshot(params protocol.GUIObserveParams, targe
 	if b.child != nil && !b.child.active() {
 		return nil, protocol.StaleGUIRefError("Windows child session ended during capture", nil)
 	}
-	return &CapturedSnapshot{
-		ImageBytes:       buf.Bytes(),
-		ImageMime:        mime,
-		ImageWidth:       img.Bounds().Dx(),
-		ImageHeight:      img.Bounds().Dy(),
-		ScreenBounds:     screenBounds,
-		WindowHandle:     targetHwnd,
-		WindowProcessID:  windowsProcessID(targetHwnd),
-		ForegroundWindow: foreground,
-		OverlayRegions:   overlayRegions,
-		WindowTitle:      winTitle,
-		WindowBounds:     winBounds,
-		DPIScale:         dpi / 96.0,
-		Controls:         controls,
-	}, nil
+	snap.Controls = controls
+	return snap, nil
 }
 
 func (b *windowsBackend) ValidateSnapshotStillValid(snap *StoredSnapshot) error {
@@ -1085,29 +1055,6 @@ func captureBitmap(hwnd uintptr, rect protocol.Rect, allowScreenFallback bool) (
 		img.Pix[i+3] = 255
 	}
 	return img, nil
-}
-
-func downscaleImage(src *image.RGBA, maxW int) *image.RGBA {
-	sb := src.Bounds()
-	sw, sh := sb.Dx(), sb.Dy()
-	if sw <= maxW || sw <= 0 || sh <= 0 {
-		return src
-	}
-	dw := maxW
-	dh := int(float64(sh) * float64(dw) / float64(sw))
-	if dh < 1 {
-		dh = 1
-	}
-	dst := image.NewRGBA(image.Rect(0, 0, dw, dh))
-	for y := 0; y < dh; y++ {
-		sy := y * sh / dh
-		for x := 0; x < dw; x++ {
-			sx := x * sw / dw
-			c := src.RGBAAt(sx, sy)
-			dst.SetRGBA(x, y, color.RGBA{R: c.R, G: c.G, B: c.B, A: 255})
-		}
-	}
-	return dst
 }
 
 func mouseAbsoluteInput(x, y int, actionFlags, mouseData uint32) (winInput, error) {

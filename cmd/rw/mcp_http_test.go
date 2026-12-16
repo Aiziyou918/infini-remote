@@ -40,6 +40,9 @@ func TestMCPHTTPAccess(t *testing.T) {
 		if init.Error != nil || init.Result.(map[string]any)["protocolVersion"] != "2025-11-25" {
 			t.Fatalf("init: %+v", init)
 		}
+		if strings.Contains(init.Result.(map[string]any)["instructions"].(string), "include_image_base64") != (access == "full") {
+			t.Fatalf("image instructions exposed incorrectly: %s", access)
+		}
 		rpcHTTP(t, h, `{"jsonrpc":"2.0","method":"notifications/initialized"}`, 202)
 		list := rpcHTTP(t, h, `{"jsonrpc":"2.0","method":"tools/list","id":2}`, 200)
 		tools := list.Result.(map[string]any)["tools"].([]any)
@@ -49,6 +52,9 @@ func TestMCPHTTPAccess(t *testing.T) {
 		for _, raw := range tools {
 			tool := raw.(map[string]any)
 			props := tool["inputSchema"].(map[string]any)["properties"].(map[string]any)
+			if tool["name"] == "remote_gui_observe" && (props["include_image_base64"] == nil || props["quality"] == nil) {
+				t.Fatal("missing inline options")
+			}
 			if access != "full" && props["workspace"] != nil || props["host"] != nil {
 				t.Fatal("host/workspace exposed")
 			}

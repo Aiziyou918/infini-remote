@@ -51,6 +51,8 @@ macOS 14 或更新版本的原生 worker 默认使用独立桌面（`isolated`�
 
 首次 `rw gui observe <host>` 会显示桌面使用提示。可以用 `rw gui begin <host>` 显式开始，用 `rw gui end <host> --usage-id <id>` 结束。真人从桌面提示上结束使用后，需要重新执行 `begin` 才能继续观察。
 
+如果 MCP 客户端看不到图片块，调用 `remote_gui_observe` 时可传 `{"window_title":"目标窗口标题","include_image_base64":true,"format":"jpeg","max_width":1024,"quality":75}`。在可信的本地环境把返回文本中的 `image_base64` 解码成临时 JPEG 后查看。图片块仍保留，默认不在文本里重复图片。JPEG 质量可设为 1 到 100。开启文本回传时，截图最多 150 KiB，必要时会降低质量或缩小尺寸。坐标以实际返回的 `image_width` 和 `image_height` 为准。如果出现 `controls_truncated`，关闭文本图片回传再读完整控件树。截图包含敏感信息时不要将 Base64 写入日志或发到外部解码网站。
+
 在提示条上点「旁观」可展开只读预览，点「静默」收起。拖动标题可移位，拖动右下角可调整预览大小。点「暂停」或「接管」会停止更新画面并使旧快照失效。只有在该桌面点「继续」或「交还」后，Agent 才能重新观察。点「结束」可随时终止本次使用。用 `rw gui status <host>` 查看当前模式。独立会话内的提示条只在该会话中显示。详见 [Windows 后台操作](docs/windows-background.md) 和 [macOS 独立桌面](docs/mac-desktop.md)。
 
 macOS 锁屏时暂停截图和输入。安全输入开启时暂停远程键鼠输入。切换离开全屏前台窗口需要桌面空闲至少五分钟，可通过桌面工作进程的 `RW_GUI_FULLSCREEN_IDLE_SECONDS` 调整。前台应用请求保持显示器唤醒时，远程桌面操作会暂停。
