@@ -26,13 +26,17 @@ foreach ($path in @($exe, (Join-Path $PSScriptRoot 'rwd.exe'))) {
 }
 $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
-$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-# Only the console host has a logon trigger. The host starts the worker
+# Only the parent host has a logon trigger. The host starts the worker
 # explicitly inside its verified child session. A tray stop stays stopped.
 foreach ($name in $modes.Keys) {
     $action = New-ScheduledTaskAction -Execute $exe -Argument $modes[$name] -WorkingDirectory $PSScriptRoot
     $options = @{}
-    if ($name -eq $desktop) { $options.Trigger = New-ScheduledTaskTrigger -AtLogOn -User $user }
+    $retry = @{}
+    if ($name -eq $desktop) {
+        $options.Trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+        $retry = @{ RestartCount = 3; RestartInterval = New-TimeSpan -Minutes 1 }
+    }
+    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries @retry
     Register-ScheduledTask -TaskName $name -TaskPath '\' -Action $action -Principal $principal -Settings $settings @options -Force | Out-Null
 }
 Start-ScheduledTask -TaskPath '\' -TaskName $desktop

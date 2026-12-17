@@ -189,7 +189,11 @@ func Handler(origin, dir, target, permissions string, mcp http.Handler, prior ..
 		v := g.current()
 		g.mu.Unlock()
 		if !strings.EqualFold(scheme, "Bearer") || !time.Now().Before(v.AccessUntil) || !matches(key, v.AccessHash) {
-			w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="`+origin+`/.well-known/oauth-protected-resource/mcp", scope="mcp"`)
+			challenge := `Bearer resource_metadata="` + origin + `/.well-known/oauth-protected-resource/mcp", scope="mcp"`
+			if strings.EqualFold(scheme, "Bearer") && key != "" {
+				challenge += `, error="invalid_token"`
+			}
+			w.Header().Set("WWW-Authenticate", challenge)
 			fail(w, 401, "invalid_token")
 			return
 		}
@@ -335,6 +339,11 @@ func (c client) authenticates(r *http.Request) bool {
 	return false
 }
 
+// Only retain the most recent result. Never log form data or credentials.
+func (g *gateway) refreshStatus(result string) {
+	_ = save(g.dir, "refresh-status.json", map[string]any{"at": time.Now().UTC(), "result": result})
+}
+
 func (g *gateway) token(w http.ResponseWriter, r *http.Request) {
 	if r.ParseForm() != nil || !g.validTarget(r.PostForm) {
 		fail(w, 400, "invalid_request")
@@ -355,6 +364,7 @@ func (g *gateway) token(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(200)
 		return
 	}
+	var refresh string
 	switch p.Get("grant_type") {
 	case "authorization_code":
 		a := g.approved
@@ -377,20 +387,40 @@ func (g *gateway) token(w http.ResponseWriter, r *http.Request) {
 		v = grant{Binding: g.binding, Client: a.client}
 	case "refresh_token":
 		v = g.current()
-		if !v.Client.authenticates(r) || !matches(p.Get("refresh_token"), v.RefreshHash) {
+		if !v.Client.authenticates(r) {
+			g.refreshStatus("no_active_grant_or_client_mismatch")
 			fail(w, 400, "invalid_grant")
 			return
+		}
+		if !matches(p.Get("refresh_token"), v.RefreshHash) {
+			g.refreshStatus("refresh_token_mismatch")
+			fail(w, 400, "invalid_grant")
+			return
+		}
+		// Google persistent linking: a lost response must not strand a
+		// confidential client. Keep rotation for unauthenticated public clients.
+		if v.Client.Method == "client_secret_post" || v.Client.Method == "client_secret_basic" {
+			refresh = p.Get("refresh_token")
 		}
 	default:
 		fail(w, 400, "unsupported_grant_type")
 		return
 	}
-	access, refresh := rand.Text()+rand.Text(), rand.Text()+rand.Text()
+	access := rand.Text() + rand.Text()
+	if refresh == "" {
+		refresh = rand.Text() + rand.Text()
+	}
 	v.AccessHash, v.RefreshHash = digest(access), digest(refresh)
 	v.AccessUntil, v.RefreshUntil = time.Now().Add(accessTTL), time.Now().Add(refreshTTL)
 	if err := save(g.dir, "grant.json", v); err != nil {
+		if p.Get("grant_type") == "refresh_token" {
+			g.refreshStatus("save_failed")
+		}
 		fail(w, 500, "server_error")
 		return
+	}
+	if p.Get("grant_type") == "refresh_token" {
+		g.refreshStatus("refreshed")
 	}
 	respond(w, 200, map[string]any{"access_token": access, "refresh_token": refresh, "token_type": "Bearer", "expires_in": int(accessTTL.Seconds()), "scope": "mcp"})
 }

@@ -149,12 +149,65 @@ func TestGoogleAccountLinking(t *testing.T) {
 	request(t, h, 204, "/mcp", "{}", token)
 	rf := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {refresh}, "client_id": {id}, "client_secret": {secret}}
 	next := request(t, h, 200, "/token", rf.Encode(), "")
-	request(t, h, 400, "/token", rf.Encode(), "")
+	if field(t, next, "refresh_token") != refresh {
+		t.Fatal("confidential client lost its refresh token")
+	}
 	request(t, h, 401, "/mcp", "{}", token)
 	request(t, h, 204, "/mcp", "{}", field(t, next, "access_token"))
+	// Simulate a lost response, then retry with the same refresh token.
+	retry := request(t, h, 200, "/token", rf.Encode(), "")
+	if field(t, retry, "refresh_token") != refresh || field(t, retry, "access_token") == field(t, next, "access_token") {
+		t.Fatal("persistent retry must only replace the access token")
+	}
+	request(t, h, 204, "/mcp", "{}", field(t, retry, "access_token"))
 	rf.Set("token", field(t, next, "refresh_token"))
 	request(t, h, 200, "/revoke", rf.Encode(), "")
-	request(t, h, 401, "/mcp", "{}", field(t, next, "access_token"))
+	request(t, h, 401, "/mcp", "{}", field(t, retry, "access_token"))
+	request(t, h, 400, "/token", rf.Encode(), "")
+}
+
+func TestRefreshAfterExpiryAndRestart(t *testing.T) {
+	for _, method := range []string{"client_secret_post", "none"} {
+		t.Run(method, func(t *testing.T) {
+			dir := t.TempDir()
+			v := grant{
+				Binding:    digest(origin + "\x00target\x00read"),
+				Client:     client{ID: "client", Method: method, SecretHash: digest("test-password")},
+				AccessHash: digest("expired-access"), AccessUntil: time.Now().Add(-time.Hour),
+				RefreshHash: digest("test-refresh"), RefreshUntil: time.Now().Add(time.Hour),
+			}
+			if err := save(dir, "grant.json", v); err != nil {
+				t.Fatal(err)
+			}
+			h := newHandler(t, dir, "target")
+			expired := request(t, h, 401, "/mcp", "{}", "expired-access")
+			if !strings.Contains(expired.Header().Get("WWW-Authenticate"), `error="invalid_token"`) {
+				t.Fatal("missing expired bearer challenge")
+			}
+			form := url.Values{"client_id": {"client"}, "grant_type": {"refresh_token"}, "refresh_token": {"test-refresh"}}
+			if method != "none" {
+				request(t, h, 400, "/token", form.Encode(), "")
+				form.Set("client_secret", "test-password")
+			}
+			reply := request(t, h, 200, "/token", form.Encode(), "")
+			h = newHandler(t, dir, "target")
+			request(t, h, 204, "/mcp", "{}", field(t, reply, "access_token"))
+			if method == "none" {
+				request(t, h, 400, "/token", form.Encode(), "")
+			} else {
+				request(t, h, 200, "/token", form.Encode(), "")
+			}
+			var stored grant
+			b, err := os.ReadFile(filepath.Join(dir, "grant.json"))
+			if err != nil || json.Unmarshal(b, &stored) != nil || !stored.RefreshUntil.After(v.RefreshUntil) {
+				t.Fatal("refresh deadline did not slide")
+			}
+			log, err := os.ReadFile(filepath.Join(dir, "refresh-status.json"))
+			if err != nil || strings.Contains(string(log), "test-") || strings.Contains(string(log), field(t, reply, "access_token")) {
+				t.Fatal("diagnostic missing or contains credentials")
+			}
+		})
+	}
 }
 
 func TestPairExpiresAndRevoke(t *testing.T) {

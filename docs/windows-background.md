@@ -56,6 +56,8 @@ $state = Join-Path $env:LOCALAPPDATA 'InfiniRemote\Gemini\state\rwd'
 
 **登录时自动连接**。确认系统已启用子会话，并按上面的说明配置好状态目录。关闭手动启动的子会话窗口后，在安装目录运行 `.\Register-InfiniSession.ps1`。它会以当前用户的普通权限注册两个计划任务，并立即启动托盘程序。下次登录时，`Infini Remote Gemini Desktop` 连接本机子会话，确认会话 ID 后才在该桌面启动 `Infini Remote Gemini Child Worker`。无需保存 Windows 密码。连接失败时可双击托盘查看状态，或手动打开程序排查。
 
+切换 Windows 会话时，托盘程序会等待主会话和子会话都处于活动状态，再尝试启动 worker。前两次启动后各等待 8 秒，仍未连接时改为每分钟重试。托盘程序异常退出时，计划任务每分钟重启一次，最多重试 3 次。
+
 托盘中的「停止并断开」会保持断开，直到下次登录或手动启动 `Infini Remote Gemini Desktop`。要取消自动连接，先停止并断开，再运行 `.\Register-InfiniSession.ps1 -Unregister`。此操作只移除这两个计划任务。
 
 **手动连接**。如果没有注册自动连接，可以按以下步骤启动。自动连接成功后从第 3 步开始。

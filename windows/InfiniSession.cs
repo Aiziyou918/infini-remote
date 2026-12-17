@@ -57,7 +57,7 @@ sealed class InfiniSession : Form {
     static extern bool QuerySession(IntPtr server, uint id, int field, out IntPtr buffer, out uint length);
     [DllImport("wtsapi32.dll")] static extern void WTSFreeMemory(IntPtr buffer);
 
-    static bool ActiveParent(uint id) {
+    static bool ActiveSession(uint id) {
         const int connectionState = 8, active = 0;
         IntPtr data;
         uint size;
@@ -116,7 +116,7 @@ sealed class InfiniSession : Form {
                 }
                 return 0;
             }
-            if (workerMode || !ActiveParent(current)) return 1;
+            if (workerMode || !ActiveSession(current)) return 1;
             bool enabled;
             if (!WTSIsChildSessionsEnabled(out enabled) || !enabled)
                 throw new InvalidOperationException("此电脑尚未启用 Windows 子会话。未更改系统设置。");
@@ -166,22 +166,25 @@ sealed class InfiniSession : Form {
         timer.Interval = 250;
         timer.Tick += delegate {
             uint id = 0;
-            bool valid = ActiveParent(parent) && (int)view.Client.Connected == 1 &&
+            bool valid = ActiveSession(parent) && (int)view.Client.Connected == 1 &&
                          WTSGetChildSessionId(out id) && id != 0 && id != parent && id != UInt32.MaxValue &&
-                         id != WTSGetActiveConsoleSessionId();
-            if (child != id) attempts = 0;
+                         id != WTSGetActiveConsoleSessionId() && ActiveSession(id);
+            if (child != (valid ? id : 0)) {
+                attempts = 0;
+                retryAfter = DateTime.MinValue;
+            }
             child = valid ? id : 0;
             lastTick = Environment.TickCount;
             if (linked) attempts = 0;
-            if (automatic && valid && !linked && !startingWorker && attempts < 3 && DateTime.UtcNow >= retryAfter) {
+            if (automatic && valid && !linked && !startingWorker && DateTime.UtcNow >= retryAfter) {
                 startingWorker = true;
-                attempts++;
-                retryAfter = DateTime.UtcNow.AddSeconds(8);
+                attempts = Math.Min(attempts + 1, 4);
+                retryAfter = DateTime.UtcNow.AddSeconds(attempts < 3 ? 8 : 60);
                 ThreadPool.QueueUserWorkItem(delegate { StartWorker(id); });
             }
             status.Text = !valid ? "等待 Windows 确认子会话…" : linked ?
                 "子会话已连接 · 关闭窗口即可停止 Agent 桌面操作" :
-                automatic && (attempts < 3 || startingWorker) ? "正在启动子会话 worker…" :
+                automatic ? (attempts < 3 || startingWorker ? "正在启动子会话 worker…" : "正在等待子会话就绪，稍后自动重试") :
                 "请在下方桌面中打开同一份 InfiniSession.exe，启动子会话 worker";
         };
         Shown += delegate {
@@ -224,9 +227,13 @@ sealed class InfiniSession : Form {
             dynamic action = actions.Item(1);
             if (!String.Equals((string)action.Path, Application.ExecutablePath, StringComparison.OrdinalIgnoreCase)
                 || (string)action.Arguments != "--child-worker") return;
-            if (stopping || linked || child != id || !ActiveParent(parent) || id == WTSGetActiveConsoleSessionId()) return;
+            if (stopping || linked || child != id || !ActiveSession(parent) || !ActiveSession(id) || id == WTSGetActiveConsoleSessionId()) return;
             const int useSessionId = 4;
             task.RunEx(null, useSessionId, (int)id, null);
+        } catch (ArgumentException) {
+            // RunEx can return E_INVALIDARG during logon before Task Scheduler
+            // can target this session. The COM binder maps it to ArgumentException.
+            // Leave the tray host alive and retry only the verified child.
         } catch (COMException) {
             // A missing or unavailable task leaves manual startup available.
         } finally {

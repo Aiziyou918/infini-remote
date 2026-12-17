@@ -137,4 +137,8 @@ $dir = Join-Path $env:LOCALAPPDATA 'InfiniRemote\Gemini'
 | HTTP 403 | 核对 Host、来源、HTTPS 转发头。授权表单还要检查配对码是否过期 |
 | HTTP 502 或 Cloudflare 1033 | 确认网关监听端口和隧道连接状态 |
 
-按 [Google MCP 规范](https://developers.google.com/connected-apps/mcp/server-optimization)支持 `2025-03-26`、`2025-06-18` 和 `2025-11-25`。使用[授权码与 PKCE S256](https://developers.google.com/connected-apps/mcp/oauth)，动态注册只接受 Google 的账户关联回调地址。访问令牌有效期 1 小时，刷新令牌有效期 30 天，每次刷新均轮换。授权目录保存令牌摘要，网关重启后可继续验证。
+按 [Google MCP 规范](https://developers.google.com/connected-apps/mcp/server-optimization)支持 `2025-03-26`、`2025-06-18` 和 `2025-11-25`。使用[授权码与 PKCE S256](https://developers.google.com/connected-apps/mcp/oauth)，动态注册只接受 Google 的账户关联回调地址。
+
+访问令牌有效期 1 小时，到期后由客户端续期。每次成功续期都会签发新访问令牌，并将刷新令牌的有效期从当次续期起延长 30 天。通过客户端密钥验证的 Gemini 连接可重复使用同一刷新令牌，网络中断丢失响应后仍能重试。无密钥的公开客户端每次续期仍会轮换刷新令牌。授权目录只保存令牌摘要，网关重启后可继续验证。
+
+若 Gemini 提示授权过期，先检查上表中的公网地址，恢复网络后重试。授权目录中的 `refresh-status.json` 仅记录最近一次进入续期处理的时间和结果，不含凭据。没有记录时，不能据此判断授权已失效。`refreshed` 表示网关已签发令牌，`save_failed` 时检查授权目录能否写入。`no_active_grant_or_client_mismatch` 表示缺少有效授权或客户端验证失败，`refresh_token_mismatch` 表示刷新令牌不匹配。若持续不匹配，请核对 Google 账户并从 Gemini 重新配对。
