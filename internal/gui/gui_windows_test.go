@@ -771,8 +771,16 @@ func TestWindowsLeaseRestoresForegroundAndStacking(t *testing.T) {
 		}
 		editClass := windows.StringToUTF16Ptr("Edit")
 		empty := windows.StringToUTF16Ptr("")
+		// The fixture keeps earlier chunks. Without ES_AUTOVSCROLL a wrapped
+		// line or Enter can exceed its height and Edit rejects further input.
+		const (
+			wsChild, wsVisible           = 0x40000000, 0x10000000
+			esMultiline, esWantReturn    = 0x0004, 0x1000
+			esAutoHScroll, esAutoVScroll = 0x0080, 0x0040
+			editStyle                    = wsChild | wsVisible | esMultiline | esWantReturn | esAutoHScroll | esAutoVScroll
+		)
 		fixture.edit, _, _ = procCreateWindowExW.Call(0, uintptr(unsafe.Pointer(editClass)), uintptr(unsafe.Pointer(empty)),
-			0x50001084, 5, 5, 120, 26, fixture.hwnd[0], 0, 0, 0) // ES_MULTILINE | ES_WANTRETURN
+			editStyle, 5, 5, 120, 26, fixture.hwnd[0], 0, 0, 0)
 		started <- fixture
 		var msg winMsg
 		for {
