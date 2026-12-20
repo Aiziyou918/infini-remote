@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -138,21 +139,22 @@ func testGeminiAccess(t *testing.T, rw, rwd, access string) {
 		Result struct{ Tools []struct{ Name string } }
 	}
 	post("/mcp", `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`, 200, &list)
-	want := 7
+	want := []string{
+		"remote_read", "remote_search", "remote_glob", "remote_edit", "remote_write",
+		"remote_run", "remote_job",
+	}
 	if access == "full" {
-		want = 15
+		want = append(want, "remote_hosts", "remote_workspace", "remote_transfer", "remote_forward",
+			"remote_gui_observe", "remote_gui_act", "remote_gui_wait", "remote_gui_lease", "remote_gui_browser")
 	}
-	if len(list.Result.Tools) != want {
-		t.Fatalf("%s grant: expected %d tools, got %+v", access, want, list.Result.Tools)
-	}
-	gui := 0
+	var got []string
 	for _, tool := range list.Result.Tools {
-		if strings.HasPrefix(tool.Name, "remote_gui_") {
-			gui++
-		}
+		got = append(got, tool.Name)
 	}
-	if access == "project" && gui != 0 || access == "full" && gui != 4 {
-		t.Fatalf("%s grant: unexpected GUI count %d", access, gui)
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("%s grant: expected tools %v, got %v", access, want, got)
 	}
 	call := func(tool, args string, wantError bool) string {
 		t.Helper()
@@ -242,7 +244,10 @@ func testGeminiDesktop(t *testing.T, dir, rwd string, post func(string, string, 
 			var result any
 			switch req.Method {
 			case "worker.ping":
-				result = map[string]any{"available": true, "rwd_hash": hash, "rwd_version": protocol.BuildVersion}
+				result = map[string]any{
+					"available": true, "desktop_mode": "background", "session_epoch": snapshot.SessionEpoch,
+					"rwd_hash": hash, "rwd_version": protocol.BuildVersion,
+				}
 			case "gui.observe":
 				result = map[string]any{"result": snapshot, "raw_image": img}
 			case "gui.act":
