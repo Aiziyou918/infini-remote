@@ -149,16 +149,17 @@ func typeDesktopTextWithSender(
 	if known {
 		perUnitDelay = 2 * time.Millisecond
 	}
-	readConfirmed := func(injected int) (int, bool) {
+	readConfirmed := func(injected int) (count int, trackable, partialPair bool) {
 		after, ok := read()
 		if !ok {
-			return 0, false
+			return 0, false, false
 		}
 		afterRunes := []rune(normalizeControlText(after))
 		if slices.Equal(baseline, afterRunes) {
-			return 0, true
+			return 0, true, false
 		}
-		return confirmedTextPrefix(baseline, afterRunes, want[:injected])
+		count, trackable = confirmedTextPrefix(baseline, afterRunes, want[:injected])
+		return count, trackable, !trackable && slices.Contains(afterRunes, '\uFFFD')
 	}
 
 	lastConfirmed, previousClass := 0, -1
@@ -167,11 +168,21 @@ func typeDesktopTextWithSender(
 	unitsSubmitted := 0
 	var sendErr error
 	waitForReadback := func(maxInFlight int, deadline time.Time) error {
+		pairRetries := 2
 		for {
 			if err := guard(); err != nil {
 				return err
 			}
-			count, trackable := readConfirmed(progress.injected)
+			count, trackable, partialPair := readConfirmed(progress.injected)
+			// A native Edit can answer WM_GETTEXT between the two UTF-16
+			// messages of one non-BMP character. Never confirm a replacement
+			// character or inject more input while that read is ambiguous.
+			if partialPair && pairRetries > 0 && time.Until(deadline) > 8*time.Millisecond &&
+				slices.ContainsFunc(want[lastConfirmed:progress.injected], func(r rune) bool { return r > 0xffff }) {
+				pairRetries--
+				time.Sleep(8 * time.Millisecond)
+				continue
+			}
 			if !trackable || count < lastConfirmed {
 				return errTextReadbackChanged
 			}

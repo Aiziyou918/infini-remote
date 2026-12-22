@@ -405,6 +405,36 @@ func TestWindowsTextDivergenceStopsAtLastMatchingPrefix(t *testing.T) {
 	}
 }
 
+func TestWindowsReadbackDuringSurrogatePair(t *testing.T) {
+	for _, persistent := range []bool{false, true} {
+		var progress textInputProgress
+		var visible string
+		reads, batches := 0, 0
+		err := typeDesktopTextWithSender([]rune("行🙂abc"), time.Now().Add(2*time.Second), &progress, func() error { return nil },
+			func() (string, bool) {
+				if batches == 1 {
+					reads++
+					if persistent || reads == 1 {
+						return "行\uFFFD", true
+					}
+				}
+				return visible, true
+			},
+			func(units []uint16) (int, error) {
+				batches++
+				visible += string(utf16.Decode(units))
+				return len(units), nil
+			})
+		if persistent {
+			if err == nil || batches != 1 || progress.injected != 2 {
+				t.Fatalf("continued on malformed text: %d batches, %+v, %v", batches, progress, err)
+			}
+		} else if err != nil || reads < 2 || visible != "行🙂abc" || progress.confirmed == nil || *progress.confirmed != 5 {
+			t.Fatalf("partial pair readback: %d reads, %q, %+v, %v", reads, visible, progress, err)
+		}
+	}
+}
+
 func TestWindowsMixedTextSeparatesGroupsAndNormalizesNewlines(t *testing.T) {
 	var visible string
 	var batches []string
@@ -921,6 +951,15 @@ func TestWindowsLeaseRestoresForegroundAndStacking(t *testing.T) {
 	err := typeDesktopText(target, "abcdefghijklmnopqrst", lease.expires, &part, func() error {
 		calls++
 		if calls > 1 {
+			// Simulate takeover after the first batch lands. SendInput only
+			// queues the messages. Releasing focus immediately on a slow
+			// desktop can otherwise deliver the tail to the front window.
+			if err := waitForActivation(func() bool {
+				value, _ := getControlTextBounded(fixture.edit, maxObservedControlValue)
+				return normalizeControlText(value) == text+"abcdefgh"
+			}, guard, 500*time.Millisecond); err != nil {
+				return err
+			}
 			return desktopBusy()
 		}
 		return guard()
@@ -928,7 +967,12 @@ func TestWindowsLeaseRestoresForegroundAndStacking(t *testing.T) {
 	value, _ := getControlTextBounded(fixture.edit, maxObservedControlValue)
 	value = normalizeControlText(value)
 	if err == nil || part.injected != 8 || part.confirmed == nil || *part.confirmed != 8 || value != text+"abcdefgh" {
-		t.Fatalf("partial progress and the edit value differ: injected=%d confirmed=%v value length=%d err=%v", part.injected, part.confirmed, len(value), err)
+		confirmed := -1
+		if part.confirmed != nil {
+			confirmed = *part.confirmed
+		}
+		suffix := []rune(value)
+		t.Fatalf("partial progress and the edit value differ: injected=%d confirmed=%d length=%d want=%d suffix=%q err=%v", part.injected, confirmed, len(value), len(text)+8, string(suffix[max(0, len(suffix)-35):]), err)
 	}
 	verifyRestored()
 	fresh, err := backend.Observe(protocol.GUIObserveParams{WindowTitle: targetTitle, IncludeControls: true})
