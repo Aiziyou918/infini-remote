@@ -22,6 +22,8 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go vet ./...
+      - if: runner.os == 'Windows'
+        run: .\windows\Test-InfiniSession.ps1
       - run: go test ./... -count=1 -timeout=3m
       - if: runner.os == 'Linux'
         run: go test -race ./internal/core ./internal/gui ./internal/platform ./internal/workspace ./pkg/transport ./cmd/rw -count=1 -timeout=3m

@@ -142,8 +142,12 @@ type StoredSnapshot struct {
 
 // Worker serves desktop observation, action, condition wait, and shared-desktop lease over user-private LocalIPC.
 type Worker struct {
-	backend Backend
-	ipc     platform.LocalIPC
+	childGate    sync.RWMutex
+	retiring     bool
+	draining     bool
+	releaseState string
+	backend      Backend
+	ipc          platform.LocalIPC
 
 	mu                 sync.Mutex
 	actMu              sync.Mutex
@@ -309,12 +313,20 @@ func (w *Worker) handleConn(ctx context.Context, conn net.Conn, managed bool, sh
 }
 
 func (w *Worker) dispatch(ctx context.Context, method string, raw json.RawMessage, managed bool) (any, error) {
+	if w.desktopMode() == "child" {
+		w.childGate.RLock()
+		defer w.childGate.RUnlock()
+		if w.retiring || (w.draining && method != "gui.use_end" && method != "gui.lease_release" && method != "gui.status" && method != "worker.ping") {
+			return nil, desktopUsageEnded()
+		}
+	}
 	switch method {
 	case "worker.ping":
 		capture := w.captureCapability()
 		status := workerStatus{
-			DesktopMode: w.desktopMode(),
-			Available:   capture.State == protocol.CapAvailable, Reason: capture.Reason, Backend: w.backend.Name(), SessionEpoch: w.SessionEpoch(),
+			ReleaseBlocker: w.releaseState,
+			DesktopMode:    w.desktopMode(),
+			Available:      capture.State == protocol.CapAvailable, Reason: capture.Reason, Backend: w.backend.Name(), SessionEpoch: w.SessionEpoch(),
 			Version: protocol.BuildVersion, Hash: platform.SelfBinaryHash(), Managed: managed,
 		}
 		if _, ok := w.backend.(captureBackend); ok {

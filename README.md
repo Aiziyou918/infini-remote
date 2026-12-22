@@ -32,7 +32,7 @@ Windows 上，Agent 可以在已授权的 Chrome 后台标签页里沿用你的�
 
 *以上界面由项目的 Windows 提示条和 Chrome 扩展渲染，订单与网站均为演示数据。*
 
-需要让 AI 独立使用键鼠时，可配置 [Windows 子会话](docs/windows-background.md#windows-子会话) 或 [macOS 独立桌面](docs/mac-desktop.md)。仅在主桌面打开的窗口仍需通过主桌面操作，自动模式下可能短暂切换焦点。
+需要让 AI 独立使用键鼠时，可配置 [Windows 子会话](docs/windows-background.md#windows-子会话) 或 [macOS 独立桌面](docs/mac-desktop.md)。Windows 子会话默认按需创建，空闲后安全注销。使用网易 UU 远程时，可切换到 `off` 避免新建子会话。仅在主桌面打开的窗口仍需通过主桌面操作，自动模式下可能短暂切换焦点。
 
 ## 快速开始
 

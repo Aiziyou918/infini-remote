@@ -39,17 +39,18 @@ type workerWaitResult struct {
 }
 
 type workerStatus struct {
-	DesktopMode  string                     `json:"desktop_mode,omitempty"`
-	Available    bool                       `json:"available"`
-	SessionEpoch string                     `json:"session_epoch"`
-	Reason       string                     `json:"reason"`
-	Backend      string                     `json:"backend"`
-	Version      string                     `json:"rwd_version"`
-	Hash         string                     `json:"rwd_hash"`
-	Managed      bool                       `json:"managed"`
-	CaptureOnly  bool                       `json:"capture_only,omitempty"`
-	CaptureState protocol.CapabilityState   `json:"capture_state,omitempty"`
-	Input        *protocol.CapabilityStatus `json:"input,omitempty"`
+	ReleaseBlocker string                     `json:"release_blocker,omitempty"`
+	DesktopMode    string                     `json:"desktop_mode,omitempty"`
+	Available      bool                       `json:"available"`
+	SessionEpoch   string                     `json:"session_epoch"`
+	Reason         string                     `json:"reason"`
+	Backend        string                     `json:"backend"`
+	Version        string                     `json:"rwd_version"`
+	Hash           string                     `json:"rwd_hash"`
+	Managed        bool                       `json:"managed"`
+	CaptureOnly    bool                       `json:"capture_only,omitempty"`
+	CaptureState   protocol.CapabilityState   `json:"capture_state,omitempty"`
+	Input          *protocol.CapabilityStatus `json:"input,omitempty"`
 }
 
 var captureOnlyInput = protocol.CapabilityStatus{
@@ -105,7 +106,7 @@ func childRequested(params any) (bool, error) {
 }
 
 func (m *Manager) checkChild(ctx context.Context, ep string) protocol.CapabilityStatus {
-	unavailable := protocol.CapabilityStatus{State: protocol.CapSessionUnavailable, Reason: "open InfiniSession and start the matching worker inside the Windows child desktop"}
+	unavailable := protocol.CapabilityStatus{State: protocol.CapSessionUnavailable, Reason: "Windows child idle or unavailable; a fresh desktop=child observation can start InfiniSession in auto mode"}
 	status, err := m.pingWorker(ctx, ep+"-child")
 	if err != nil || status.DesktopMode != "child" || status.Hash != platform.SelfBinaryHash() || status.Version != protocol.BuildVersion {
 		return unavailable
@@ -115,6 +116,72 @@ func (m *Manager) checkChild(ctx context.Context, ep string) protocol.Capability
 		return unavailable
 	}
 	return protocol.CapabilityStatus{State: protocol.CapAvailable, Reason: "verified Windows child session", Details: map[string]any{"desktop_mode": "child", "session_epoch": status.SessionEpoch}}
+}
+
+// Only a fresh explicit request may create a session. Polling doctor, ending
+// use or acting on a stale snapshot must never log the user in again.
+func freshChildRequest(method string, params any) bool {
+	switch p := params.(type) {
+	case protocol.GUIObserveParams:
+		return method == "gui.observe" && p.Desktop == "child" && p.UsageID == ""
+	case protocol.GUIWaitParams:
+		return method == "gui.wait" && p.Desktop == "child" && p.UsageID == ""
+	case protocol.GUILeaseParams:
+		return method == "gui.use_begin" && p.Desktop == "child" && p.UsageID == ""
+	}
+	return false
+}
+
+func (m *Manager) ensureChild(ctx context.Context, ep string) protocol.CapabilityStatus {
+	fail := func(reason string) protocol.CapabilityStatus {
+		return protocol.CapabilityStatus{State: protocol.CapSessionUnavailable, Reason: reason}
+	}
+	// LocalIPC verifies the server SID. The tray accepts only a wake-up,
+	// never an executable, a target session ID or a request to log off.
+	ctx, cancel := context.WithTimeout(ctx, 40*time.Second)
+	defer cancel()
+	dial, stop := context.WithTimeout(ctx, time.Second)
+	conn, err := m.ipc.Dial(dial, ep+"-demand")
+	stop()
+	if err != nil {
+		return fail("InfiniSession tray is not available for this state directory; check registration or start manually")
+	}
+	defer conn.Close()
+	closeOnCancel := context.AfterFunc(ctx, func() { conn.Close() })
+	defer closeOnCancel()
+	_ = conn.SetDeadline(time.Now().Add(6 * time.Second))
+	if _, err = conn.Write([]byte{'W'}); err != nil {
+		return fail("InfiniSession wake request failed")
+	}
+	var reply [1]byte
+	if _, err = conn.Read(reply[:]); err != nil {
+		return fail("InfiniSession did not acknowledge the child request")
+	}
+	switch reply[0] {
+	case 'A':
+	case 'U':
+		return fail("UU Remote may be streaming or bound to another session; child startup paused")
+	case 'M':
+		return fail("InfiniSession manual mode: start the child locally from the tray")
+	case 'D':
+		return fail("InfiniSession child desktops disabled (off)")
+	case 'R':
+		return fail("existing Windows child not owned by this host; inspect locally before reconnecting")
+	default:
+		return fail("InfiniSession cannot start a child now; check the console tray")
+	}
+	tick := time.NewTicker(250 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return fail("child did not become ready in time; check InfiniSession in the tray")
+		case <-tick.C:
+			if st := m.checkChild(ctx, ep); st.State == protocol.CapAvailable {
+				return st
+			}
+		}
+	}
 }
 
 // ProbeCapabilities queries the live GUI worker (if running) and reports honest desktop capabilities.
@@ -334,7 +401,11 @@ func (m *Manager) callWorker(ctx context.Context, endpoint, method string, param
 		if runtime.GOOS != "windows" {
 			return protocol.StaleGUIRefError("child references require a Windows target", nil)
 		}
-		if st := m.checkChild(ctx, endpoint); st.State != protocol.CapAvailable {
+		st := m.checkChild(ctx, endpoint)
+		if st.State != protocol.CapAvailable && freshChildRequest(method, params) && ctx.Err() == nil {
+			st = m.ensureChild(ctx, endpoint)
+		}
+		if st.State != protocol.CapAvailable {
 			return protocol.CapabilityUnavailableError("gui_isolated_input", st)
 		}
 		endpoint += "-child"

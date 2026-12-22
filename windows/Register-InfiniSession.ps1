@@ -1,6 +1,9 @@
 #Requires -Version 5.1
 [CmdletBinding()]
-param([switch]$Unregister)
+param(
+    [switch]$Unregister,
+    [ValidateSet('auto','always','manual','off')][string]$Mode = 'auto'
+)
 $ErrorActionPreference = 'Stop'
 $exe = Join-Path $PSScriptRoot 'InfiniSession.exe'
 $worker = 'Infini Remote Gemini Child Worker'
@@ -12,7 +15,7 @@ foreach ($name in $modes.Keys) {
     if ($old.Actions.Count -ne 1 -or $old.Actions.Execute -ne $exe -or $old.Actions.Arguments -cne $modes[$name]) {
         throw "Another installation owns $name"
     }
-    if ($old.State -eq 'Running') { throw 'Stop the desktop from the tray first.' }
+    if ($old.State -eq 'Running') { throw 'Safely sign out the child, then exit the desktop tray first.' }
 }
 if ($Unregister) {
     foreach ($name in $modes.Keys) {
@@ -23,6 +26,10 @@ if ($Unregister) {
 }
 foreach ($path in @($exe, (Join-Path $PSScriptRoot 'rwd.exe'))) {
     if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing $path" }
+}
+$modeFile = Join-Path $PSScriptRoot 'session-mode.txt'
+if ($PSBoundParameters.ContainsKey('Mode') -or !(Test-Path -LiteralPath $modeFile)) {
+    Set-Content -LiteralPath $modeFile -Value $Mode.ToLowerInvariant() -Encoding ascii
 }
 $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited

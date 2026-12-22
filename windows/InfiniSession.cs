@@ -51,7 +51,7 @@ sealed class ChildControl : AxHost {
 
 sealed class InfiniSession : Form {
     [DllImport("kernel32.dll")] static extern uint WTSGetActiveConsoleSessionId();
-    [DllImport("wtsapi32.dll")] static extern bool WTSGetChildSessionId(out uint session);
+    [DllImport("wtsapi32.dll", SetLastError = true)] static extern bool WTSGetChildSessionId(out uint session);
     [DllImport("wtsapi32.dll")] static extern bool WTSIsChildSessionsEnabled(out bool enabled);
     [DllImport("wtsapi32.dll", EntryPoint = "WTSQuerySessionInformationW")]
     static extern bool QuerySession(IntPtr server, uint id, int field, out IntPtr buffer, out uint length);
@@ -116,7 +116,7 @@ sealed class InfiniSession : Form {
                 }
                 return 0;
             }
-            if (workerMode || !ActiveSession(current)) return 1;
+            if (workerMode || current != console || !ActiveSession(current)) return 1;
             bool enabled;
             if (!WTSIsChildSessionsEnabled(out enabled) || !enabled)
                 throw new InvalidOperationException("此电脑尚未启用 Windows 子会话。未更改系统设置。");
@@ -158,54 +158,284 @@ sealed class InfiniSession : Form {
         Controls.Add(top);
         tray.Icon = SystemIcons.Application;
         tray.Text = "Infini Remote · 双击查看子会话";
-        tray.DoubleClick += delegate { Reveal(); };
         tray.ContextMenu = new ContextMenu();
-        tray.ContextMenu.MenuItems.Add("查看子会话", delegate { Reveal(); });
-        tray.ContextMenu.MenuItems.Add("停止并断开", delegate { Close(); });
+        InitTray();
         tray.Visible = true;
         timer.Interval = 250;
-        timer.Tick += delegate {
-            uint id = 0;
-            bool valid = ActiveSession(parent) && (int)view.Client.Connected == 1 &&
-                         WTSGetChildSessionId(out id) && id != 0 && id != parent && id != UInt32.MaxValue &&
-                         id != WTSGetActiveConsoleSessionId() && ActiveSession(id);
-            if (child != (valid ? id : 0)) {
-                attempts = 0;
-                retryAfter = DateTime.MinValue;
-            }
-            child = valid ? id : 0;
-            lastTick = Environment.TickCount;
-            if (linked) attempts = 0;
-            if (automatic && valid && !linked && !startingWorker && DateTime.UtcNow >= retryAfter) {
-                startingWorker = true;
-                attempts = Math.Min(attempts + 1, 4);
-                retryAfter = DateTime.UtcNow.AddSeconds(attempts < 3 ? 8 : 60);
-                ThreadPool.QueueUserWorkItem(delegate { StartWorker(id); });
-            }
-            status.Text = !valid ? "等待 Windows 确认子会话…" : linked ?
-                "子会话已连接 · 关闭窗口即可停止 Agent 桌面操作" :
-                automatic ? (attempts < 3 || startingWorker ? "正在启动子会话 worker…" : "正在等待子会话就绪，稍后自动重试") :
-                "请在下方桌面中打开同一份 InfiniSession.exe，启动子会话 worker";
-        };
+        timer.Tick += delegate { Tick(); };
         Shown += delegate {
-            try {
-                view.Connect(1440, 900);
-                timer.Start();
-                new Thread(ServeWorker) { IsBackground = true }.Start();
-                if (automatic) Hide();
-            } catch (Exception ex) {
-                Environment.ExitCode = 1;
-                if (!automatic) MessageBox.Show(this, ex.Message, "无法建立子会话");
-                Close();
-            }
+            new Thread(ServeWorker) { IsBackground = true }.Start();
+            new Thread(ServeDemand) { IsBackground = true }.Start(DemandPipe());
+            timer.Start();
+            if (automatic) Hide();
+            else OpenLocal();
         };
-        FormClosing += delegate {
+        FormClosing += delegate(object sender, FormClosingEventArgs e) {
+            if (e.CloseReason == CloseReason.UserClosing && (connecting || connectedId != 0)) {
+                e.Cancel = true;
+                RequestRelease(true);
+                Hide();
+                return;
+            }
             stopping = true;
             child = 0;
             timer.Stop();
             tray.Dispose();
-            try { if ((int)view.Client.Connected == 1) view.Client.Disconnect(); } catch (COMException) {}
         };
+    }
+
+    readonly string modeFile = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "session-mode.txt");
+    string mode;
+    bool connecting, owned, release, exitAfterRelease, suppressAlways;
+    uint connectedId;
+    volatile byte policy = (byte)'K';
+    volatile int workerState;
+    DateTime started, nextAttempt, nextUU;
+    bool uuConflict;
+    readonly MenuItem modes = new MenuItem("子会话模式");
+    readonly MenuItem info = new MenuItem("待机") { Enabled = false };
+
+    static string StateDir() {
+        var config = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "state-dir.txt");
+        string path = File.Exists(config) ? File.ReadAllText(config).Trim() :
+            (Environment.GetEnvironmentVariable("RWD_STATE_DIR") ??
+             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "infini-remote"));
+        if (!Path.IsPathRooted(path)) throw new InvalidDataException("需要绝对状态路径");
+        return Path.GetFullPath(path);
+    }
+
+    string DemandPipe() {
+        string path = StateDir();
+        if (path.Length > Path.GetPathRoot(path).Length) path = path.TrimEnd('\\');
+        using (var hash = System.Security.Cryptography.SHA256.Create()) {
+            var bytes = hash.ComputeHash(System.Text.Encoding.UTF8.GetBytes(path.ToLowerInvariant()));
+            return "infini-remote-" + sid.Value + "-" + BitConverter.ToString(bytes, 0, 6).Replace("-", "").ToLowerInvariant() + "-gui-demand";
+        }
+    }
+
+    void InitTray() {
+        mode = File.Exists(modeFile) ? File.ReadAllText(modeFile).Trim() : "auto";
+        if (!SessionPolicy.Valid(mode)) mode = "off";
+        tray.ContextMenu.MenuItems.Add(info);
+        foreach (var option in new [] { "auto", "always", "manual", "off" }) {
+            string value = option;
+            var item = new MenuItem(value, delegate {
+                if (connecting || connectedId != 0) {
+                    SetStatus("请先安全注销子会话，再切换模式");
+                    return;
+                }
+                try {
+                    File.WriteAllText(modeFile, value);
+                    mode = value;
+                    suppressAlways = false;
+                    foreach (MenuItem other in modes.MenuItems) other.Checked = other.Text == mode;
+                    SetStatus("待机");
+                } catch (Exception) { SetStatus("无法保存模式"); }
+            });
+            item.Checked = mode == option;
+            modes.MenuItems.Add(item);
+        }
+        tray.ContextMenu.MenuItems.Add(modes);
+        tray.ContextMenu.MenuItems.Add("启动或查看子会话", delegate { OpenLocal(); });
+        tray.ContextMenu.MenuItems.Add("安全注销子会话", delegate { RequestRelease(false); });
+        tray.ContextMenu.MenuItems.Add("退出托盘", delegate { Close(); });
+        tray.DoubleClick += delegate { OpenLocal(); };
+        SetStatus("待机");
+    }
+
+    void SetStatus(string value) {
+        string text = mode + " · " + value;
+        if (status.Text == text) return;
+        status.Text = info.Text = text;
+        tray.Text = "Infini Remote · " + text.Substring(0, Math.Min(45, text.Length));
+    }
+
+    void RequestRelease(bool exit) {
+        suppressAlways = true;
+        if (!connecting && connectedId == 0) { SetStatus("待机"); return; }
+        release = true;
+        exitAfterRelease = exit;
+        SetStatus("正在等待安全注销");
+    }
+
+    void OpenLocal() {
+        if (mode == "off") { SetStatus("请先切换模式"); return; }
+        if (workerState == 'S') { SetStatus("正在验证注销"); return; }
+        release = exitAfterRelease = false;
+        policy = (byte)'K';
+        if (!connecting && connectedId != 0 && (int)view.Client.Connected == 0) {
+            uint id;
+            if (!WTSGetChildSessionId(out id) || id != connectedId) {
+                SetStatus("无法确认原子会话，请在 Windows 中检查");
+                return;
+            }
+            connectedId = 0;
+        }
+        if (!connecting && connectedId == 0) {
+            // A local user can inspect a previously disconnected desktop.
+            // Merely reconnecting never transfers automatic logoff ownership.
+            StartConnection(true);
+        }
+        Reveal();
+    }
+
+    byte StartConnection(bool local) {
+        if (stopping || mode == "off") return (byte)'D';
+        if (release || parent != WTSGetActiveConsoleSessionId() || !ActiveSession(parent)) return (byte)'E';
+        if (connecting || connectedId != 0) return (byte)'A';
+        if (!local && mode == "manual") return (byte)'M';
+        uint existing;
+        bool found = WTSGetChildSessionId(out existing);
+        const int notFound = 1168;
+        bool fresh = existing == UInt32.MaxValue && (found || Marshal.GetLastWin32Error() == notFound);
+        if (!fresh && (!found || existing == 0 || existing == parent)) {
+            SetStatus("无法确认子会话状态，已取消启动");
+            return (byte)'E';
+        }
+        if (!fresh && !local) {
+            SetStatus("发现已有子会话，请本机检查");
+            return (byte)'R';
+        }
+        try {
+            if ((int)view.Client.Connected != 0) return (byte)'E';
+            connecting = true;
+            owned = fresh;
+            started = DateTime.UtcNow;
+            suppressAlways = false;
+            workerState = 0;
+            uuConflict = false;
+            SetStatus("正在连接");
+            view.Connect(1440, 900);
+            return (byte)'A';
+        } catch (Exception) {
+            connecting = owned = false;
+            SetStatus("连接失败，请检查桌面和系统设置");
+            return (byte)'E';
+        }
+    }
+
+    void Finished() {
+        child = connectedId = 0;
+        policy = (byte)'K';
+        connecting = owned = release = uuConflict = false;
+        workerState = 0;
+        nextAttempt = DateTime.UtcNow.AddSeconds(10);
+        if (exitAfterRelease || !automatic) { Close(); return; }
+        Hide();
+        SetStatus("子会话已注销，待机");
+    }
+
+    void Tick() {
+        var now = DateTime.UtcNow;
+        if (!connecting && connectedId == 0) {
+            if (mode == "always" && !suppressAlways && now >= nextAttempt) {
+                nextAttempt = now.AddSeconds(30);
+                StartConnection(false);
+            }
+            return;
+        }
+        uint id;
+        bool found = WTSGetChildSessionId(out id) && id != 0 && id != UInt32.MaxValue && id != parent;
+        int state = (int)view.Client.Connected;
+        bool valid = found && state == 1 && parent == WTSGetActiveConsoleSessionId() &&
+                     ActiveSession(parent) && ActiveSession(id);
+        if (connecting && valid) {
+            connectedId = id;
+            connecting = false;
+        }
+        if (connectedId != 0 && state == 0) {
+            // Disconnect can precede completion of a sign-out. Only report
+            // success after Windows no longer reports the previous session.
+            if (SessionGone(connectedId)) { Finished(); return; }
+            child = 0;
+            SetStatus("连接已断开，子会话仍在，请本机检查");
+            return;
+        }
+        if (connecting && !valid && state == 0 && (now - started).TotalSeconds > 35) {
+            connecting = owned = release = false;
+            SetStatus("连接超时，请在本机检查");
+            return;
+        }
+        valid = valid && connectedId == id;
+        if (child != (valid ? id : 0)) {
+            attempts = 0;
+            retryAfter = DateTime.MinValue;
+        }
+        child = valid ? id : 0;
+        lastTick = Environment.TickCount;
+        if (!valid) { SetStatus("等待 Windows 确认子会话"); return; }
+        if (now >= nextUU) {
+            nextUU = now.AddSeconds(4);
+            uuConflict = SessionPolicy.MisplacedUU(parent);
+        }
+        policy = SessionPolicy.Policy(mode, owned, Visible, release, uuConflict);
+        if (linked) attempts = 0;
+        // During sign-out Windows tears down the worker before ActiveX
+        // disconnects. Do not schedule another worker into a dying session.
+        if (automatic && !linked && workerState != 'S' && !startingWorker && now >= retryAfter) {
+            startingWorker = true;
+            attempts = Math.Min(attempts + 1, 4);
+            retryAfter = now.AddSeconds(attempts < 3 ? 8 : 60);
+            ThreadPool.QueueUserWorkItem(delegate { StartWorker(id); });
+        }
+        if (workerState == 'F') {
+            release = exitAfterRelease = false;
+            owned = false;
+            SetStatus("注销被取消，请在子会话内保存并注销");
+        } else if (workerState == 'S') SetStatus("正在验证注销");
+        else if (workerState == 'W') SetStatus("有输入、窗口或后台工作，暂缓注销");
+        else if (uuConflict) SetStatus("UU 会话冲突，请保存工作并安全注销");
+        else if (release) SetStatus("等待使用结束后注销");
+        else if (!linked) SetStatus("等待子会话 worker");
+        else SetStatus(owned ? "已连接" : "已接管旧会话，仅手动注销");
+    }
+
+    static bool SessionGone(uint id) {
+        IntPtr buffer;
+        int count;
+        if (!WTSEnumerateSessions(IntPtr.Zero, 0, 1, out buffer, out count)) return false;
+        try {
+            int stride = Marshal.SizeOf(typeof(SessionInfo));
+            for (int i = 0; i < count; i++)
+                if ((uint)Marshal.ReadInt32(buffer, i * stride) == id) return false;
+            return count > 0;
+        } finally { WTSFreeMemory(buffer); }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct SessionInfo { public uint id; public IntPtr name; public int state; }
+    [DllImport("wtsapi32.dll", EntryPoint="WTSEnumerateSessionsW")]
+    static extern bool WTSEnumerateSessions(IntPtr server, int reserved, int version, out IntPtr data, out int count);
+
+    static int ReadCommand(NamedPipeServerStream pipe) {
+        byte[] data = new byte[1];
+        var read = pipe.ReadAsync(data, 0, 1);
+        try { return read.Wait(3000) && read.Result == 1 ? data[0] : -1; }
+        catch (AggregateException) { return -1; }
+    }
+
+    void ServeDemand(object name) {
+        while (!stopping) {
+            try {
+                using (var pipe = new NamedPipeServerStream((string)name, PipeDirection.InOut, 1,
+                    PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 1024, 1024, PipeACL())) {
+                    pipe.WaitForConnection();
+                    if (ReadCommand(pipe) != 'W') continue;
+                    byte response = (byte)Invoke(new Func<byte>(delegate {
+                        return SessionPolicy.Demand(mode, connecting || connectedId != 0, release, uuConflict);
+                    }));
+                    if (response == 'P') {
+                        bool busy = SessionPolicy.ProbeUU(parent);
+                        response = (byte)Invoke(new Func<byte>(delegate {
+                            if (busy) { SetStatus("UU 可能正在远控，暂停创建"); return (byte)'U'; }
+                            return StartConnection(false);
+                        }));
+                    }
+                    pipe.WriteByte(response);
+                }
+            } catch (IOException) { Thread.Sleep(100); }
+              catch (InvalidOperationException) { return; }
+        }
     }
 
     void Reveal() {
@@ -227,7 +457,7 @@ sealed class InfiniSession : Form {
             dynamic action = actions.Item(1);
             if (!String.Equals((string)action.Path, Application.ExecutablePath, StringComparison.OrdinalIgnoreCase)
                 || (string)action.Arguments != "--child-worker") return;
-            if (stopping || linked || child != id || !ActiveSession(parent) || !ActiveSession(id) || id == WTSGetActiveConsoleSessionId()) return;
+            if (stopping || linked || workerState == 'S' || child != id || !ActiveSession(parent) || !ActiveSession(id) || parent != WTSGetActiveConsoleSessionId()) return;
             const int useSessionId = 4;
             task.RunEx(null, useSessionId, (int)id, null);
         } catch (ArgumentException) {
@@ -243,21 +473,35 @@ sealed class InfiniSession : Form {
 
     // Advertise the parent and child only while the local RDP control is live.
     // Stall, disconnect, fast user switching or host exit invalidate the worker.
-    void ServeWorker() {
+    PipeSecurity PipeACL() {
         var acl = new PipeSecurity();
         acl.SetAccessRuleProtection(true, false);
         acl.AddAccessRule(new PipeAccessRule(sid, PipeAccessRights.FullControl, AccessControlType.Allow));
+        return acl;
+    }
+
+    [DllImport("kernel32.dll")]
+    static extern bool GetNamedPipeClientSessionId(Microsoft.Win32.SafeHandles.SafePipeHandle pipe, out uint session);
+
+    void ServeWorker() {
+        var acl = PipeACL();
         while (!stopping) {
             try {
-                using (var pipe = new NamedPipeServerStream("infini-session-" + sid.Value,
-                    PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.None, 1024, 1024, acl)) {
+                using (var pipe = new NamedPipeServerStream("infini-session-v2-" + sid.Value,
+                    PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 1024, 1024, acl)) {
                     pipe.WaitForConnection();
                     uint id = child;
+                    uint clientSession;
+                    if (!GetNamedPipeClientSessionId(pipe.SafePipeHandle, out clientSession) || clientSession != id) continue;
                     using (var writer = new BinaryWriter(pipe)) {
                         while (!stopping && id != 0 && id == child && unchecked((uint)(Environment.TickCount - lastTick)) < 1500) {
                             writer.Write(parent);
                             writer.Write(id);
+                            writer.Write(policy);
                             writer.Flush();
+                            int response = ReadCommand(pipe);
+                            if (response < 0) break;
+                            workerState = response;
                             linked = true;
                             Thread.Sleep(250);
                         }
@@ -269,5 +513,77 @@ sealed class InfiniSession : Form {
                 linked = false;
             }
         }
+    }
+}
+
+
+// Keep policy independent of ActiveX for deterministic tests.
+static class SessionPolicy {
+    public static bool Valid(string mode) {
+        return mode == "auto" || mode == "always" || mode == "manual" || mode == "off";
+    }
+
+    public static byte Demand(string mode, bool running, bool release, bool conflict) {
+        if (!Valid(mode) || mode == "off") return (byte)'D';
+        if (conflict) return (byte)'U';
+        if (release) return (byte)'E';
+        if (running) return (byte)'A';
+        if (mode == "manual") return (byte)'M';
+        return (byte)'P';
+    }
+
+    public static byte Policy(string mode, bool owned, bool visible, bool release, bool conflict) {
+        if (release) return (byte)'L';
+        if (mode == "auto" && owned && !visible) return (byte)(conflict ? 'U' : 'A');
+        return (byte)'K';
+    }
+
+    public static bool MisplacedUU(uint console) {
+        foreach (string name in new [] { "GameViewerServer", "GameViewerHealthd" }) {
+            foreach (var p in Process.GetProcessesByName(name)) {
+                using (p) {
+                    try { if (p.SessionId != console) return true; }
+                    catch (InvalidOperationException) { return true; }
+                    catch (System.ComponentModel.Win32Exception) { return true; }
+                }
+            }
+        }
+        return false;
+    }
+
+    // The UU service and TCP listeners also run at idle. Look for sustained
+    // output from the server, not the presence of the desktop client.
+    static bool Sample(uint console, out uint pid, out ulong bytes) {
+        pid = 0;
+        bytes = 0;
+        if (MisplacedUU(console)) return false;
+        using (var query = new System.Management.ManagementObjectSearcher(
+            "SELECT ProcessId, SessionId, WriteTransferCount FROM Win32_Process WHERE Name='GameViewerServer.exe'"))
+        using (var rows = query.Get()) {
+            foreach (var row in rows) using (row) {
+                if (pid != 0 || (uint)row["SessionId"] != console || row["WriteTransferCount"] == null) return false;
+                pid = (uint)row["ProcessId"];
+                bytes = Convert.ToUInt64(row["WriteTransferCount"]);
+            }
+        }
+        return pid != 0;
+    }
+
+    public static bool Busy(uint before, uint after, ulong start, ulong end) {
+        return before == 0 || before != after || end < start || end - start >= 16384;
+    }
+
+    public static bool ProbeUU(uint console) {
+        try {
+            bool running = false;
+            foreach (string name in new [] { "GameViewerServer", "GameViewerService", "GameViewerHealthd" })
+                foreach (var p in Process.GetProcessesByName(name)) using (p) { running = true; }
+            if (!running) return false;
+            uint before, after;
+            ulong start, end;
+            if (!Sample(console, out before, out start)) return true;
+            Thread.Sleep(1250);
+            return !Sample(console, out after, out end) || Busy(before, after, start, end);
+        } catch (Exception) { return true; } // Never guess idle when UU cannot be queried.
     }
 }

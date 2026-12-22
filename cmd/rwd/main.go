@@ -173,20 +173,20 @@ func cmdGUIWorker(args []string) error {
 		return err
 	}
 	backend := gui.NewPlatformBackend()
+	worker := gui.NewWorker(backend, platform.NewLocalIPC())
 	if child {
 		childBackend, ok := backend.(interface {
-			ConnectChild(context.Context) (context.Context, error)
+			ConnectChild(context.Context, *gui.Worker) (context.Context, error)
 		})
 		if !ok {
 			return fmt.Errorf("Windows child sessions are unavailable")
 		}
-		ctx, err = childBackend.ConnectChild(ctx)
+		ctx, err = childBackend.ConnectChild(ctx, worker)
 		if err != nil {
 			return err
 		}
 		ep += "-child"
 	}
-	worker := gui.NewWorker(backend, platform.NewLocalIPC())
 	var log io.Writer = os.Stderr
 	if *background {
 		if err := platform.EnsureStateDir(sd); err != nil {

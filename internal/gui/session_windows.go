@@ -7,6 +7,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -21,10 +23,15 @@ import (
 // The parent owns the local RDP control. Only it can identify its child via
 // WTSGetChildSessionId. A worker must also independently reject the console.
 type childLink struct {
-	session uint32
-	parent  uint32
-	conn    net.Conn
-	live    atomic.Bool
+	session    uint32
+	parent     uint32
+	conn       net.Conn
+	live       atomic.Bool
+	policy     byte
+	idleSince  time.Time
+	nextCheck  time.Time
+	lastResult byte
+	blocker    string
 }
 
 func (b *windowsBackend) desktopMode() string {
@@ -53,6 +60,15 @@ func parentSession(conn net.Conn) (uint32, error) {
 	}
 	if err := windows.ProcessIdToSessionId(pid, &session); err != nil {
 		return 0, err
+	}
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return 0, err
+	}
+	defer windows.CloseHandle(h)
+	exe, err := os.Executable()
+	if err != nil || !strings.EqualFold(processImagePath(h), normalizeTaskbarPath(filepath.Join(filepath.Dir(exe), "InfiniSession.exe"))) {
+		return 0, fmt.Errorf("InfiniSession must be the companion next to rwd")
 	}
 	return session, nil
 }
@@ -90,10 +106,15 @@ func (c *childLink) heartbeat() error {
 	if ids[0] != c.parent || ids[1] != c.session || !activeParent(c.parent, c.session) {
 		return fmt.Errorf("InfiniSession did not confirm this Windows child desktop")
 	}
+	var policy [1]byte
+	if _, err := c.conn.Read(policy[:]); err != nil {
+		return err
+	}
+	c.policy = policy[0]
 	return nil
 }
 
-func (b *windowsBackend) ConnectChild(ctx context.Context) (context.Context, error) {
+func (b *windowsBackend) ConnectChild(ctx context.Context, worker *Worker) (context.Context, error) {
 	session, err := platform.CurrentWindowsSessionID()
 	if err != nil {
 		return nil, err
@@ -107,7 +128,7 @@ func (b *windowsBackend) ConnectChild(ctx context.Context) (context.Context, err
 	}
 	dial, done := context.WithTimeout(ctx, 3*time.Second)
 	defer done()
-	conn, err := platform.NewLocalIPC().Dial(dial, `\\.\pipe\infini-session-`+id.UserID)
+	conn, err := platform.NewLocalIPC().Dial(dial, `\\.\pipe\infini-session-v2-`+id.UserID)
 	if err != nil {
 		return nil, fmt.Errorf("connect to InfiniSession: %w", err)
 	}
@@ -128,7 +149,12 @@ func (b *windowsBackend) ConnectChild(ctx context.Context) (context.Context, err
 		defer cancel()
 		defer conn.Close()
 		defer link.live.Store(false)
-		for lifetime.Err() == nil && link.heartbeat() == nil {
+		for lifetime.Err() == nil {
+			result := link.releaseIfIdle(worker, time.Now())
+			_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
+			if _, err := conn.Write([]byte{result}); err != nil || link.heartbeat() != nil {
+				return
+			}
 		}
 	}()
 	return lifetime, nil
