@@ -241,13 +241,14 @@ static id captureTiles(NSArray<SCContentFilter *> *filters, NSArray<NSValue *> *
     return image;
 }
 
-static NSData *encodeScreenshot(CGImageRef image, BOOL jpeg) {
+static NSData *encodeScreenshot(CGImageRef image, int quality) {
     NSMutableData *output = [NSMutableData data];
-    NSString *format = jpeg ? UTTypeJPEG.identifier : UTTypePNG.identifier;
+    NSString *format = quality ? UTTypeJPEG.identifier : UTTypePNG.identifier;
     CGImageDestinationRef destination = CGImageDestinationCreateWithData(
         (__bridge CFMutableDataRef)output, (__bridge CFStringRef)format, 1, NULL);
     if (destination == NULL) return nil;
-    NSDictionary *properties = jpeg ? @{(__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @0.82} : @{};
+    NSDictionary *properties = quality ?
+        @{(__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @(quality / 100.0)} : @{};
     CGImageDestinationAddImage(destination, image, (__bridge CFDictionaryRef)properties);
     BOOL encoded = CGImageDestinationFinalize(destination);
     CFRelease(destination);
@@ -276,7 +277,7 @@ static SCShareableContent *listShareableContent(dispatch_time_t deadline, NSStri
 }
 
 API_AVAILABLE(macos(14.0))
-static struct ir_capture_result captureImage(NSString *title, int maxWidth, BOOL jpeg) {
+static struct ir_capture_result captureImage(NSString *title, int maxWidth, int quality, size_t byteLimit) {
     NSString *failure = nil;
     SCShareableContent *content = listShareableContent(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), &failure);
     if (content == nil) return captureFailure(failure);
@@ -367,7 +368,13 @@ static struct ir_capture_result captureImage(NSString *title, int maxWidth, BOOL
         return captureFailure(@"the macOS desktop notice changed during screenshot capture. Retry the observation");
     }
     CGImageRef image = (__bridge CGImageRef)screenshot;
-    NSData *encoded = encodeScreenshot(image, jpeg);
+    NSData *encoded = encodeScreenshot(image, quality);
+    while (quality && byteLimit && encoded.length > byteLimit) {
+        // Match the inline quality steps in screenshot.go. If even the last
+        // JPEG is too large, pass the original frame as PNG for resizing.
+        quality = quality > 50 ? MAX(50, quality - 25) : 0;
+        encoded = encodeScreenshot(image, quality);
+    }
     if (encoded.length == 0) {
         return captureFailure(@"ScreenCaptureKit could not encode a screenshot");
     }
@@ -395,7 +402,7 @@ static struct ir_capture_result captureImage(NSString *title, int maxWidth, BOOL
         break;
     }
     struct ir_capture_result result = {
-        .status = IR_CAPTURE_OK, .data = data, .size = encoded.length,
+        .status = IR_CAPTURE_OK, .data = data, .size = encoded.length, .jpeg_quality = quality,
         .x = (int)bounds.origin.x, .y = (int)bounds.origin.y,
         .width = (int)bounds.size.width, .height = (int)bounds.size.height,
         .image_width = (int)CGImageGetWidth(image), .image_height = (int)CGImageGetHeight(image), .scale = pixelScale,
@@ -408,7 +415,7 @@ static struct ir_capture_result captureImage(NSString *title, int maxWidth, BOOL
     return result;
 }
 
-struct ir_capture_result ir_capture(const char *title, int max_width, int jpeg) {
+struct ir_capture_result ir_capture(const char *title, int max_width, int jpeg_quality, size_t byte_limit) {
     @autoreleasepool {
         enum ir_capture_status status = ir_screen_status();
         if (status != IR_CAPTURE_OK) {
@@ -419,7 +426,7 @@ struct ir_capture_result ir_capture(const char *title, int max_width, int jpeg) 
             if (windowTitle == nil) {
                 return captureFailure(@"window title is not valid UTF-8");
             }
-            return captureImage(windowTitle, max_width, jpeg != 0);
+            return captureImage(windowTitle, max_width, jpeg_quality, byte_limit);
         }
         return (struct ir_capture_result){.status = IR_CAPTURE_UNSUPPORTED};
     }

@@ -52,7 +52,7 @@ func TestScreenshotJPEGQuality(t *testing.T) {
 		if err := jpeg.Encode(&expected, frame, &jpeg.Options{Quality: tc.want}); err != nil {
 			t.Fatal(err)
 		}
-		if !bytes.Equal(expected.Bytes(), s.ImageBytes) {
+		if !bytes.Equal(expected.Bytes(), s.ImageBytes) || s.jpegQuality != tc.want {
 			t.Fatalf("wrong quality for %+v", tc)
 		}
 	}

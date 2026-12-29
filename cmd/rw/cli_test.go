@@ -21,7 +21,12 @@ func TestCLIFlagValidationAndHelp(t *testing.T) {
 		name string
 		fn   func() error
 	}{
-		{"gui observe unknown flag", func() error { return cmdGUI(cfg, []string{"observe", "host", "--max-width", "800"}) }},
+		{"gui observe unknown flag", func() error { return cmdGUI(cfg, []string{"observe", "host", "--bogus", "800"}) }},
+		{"gui observe invalid format", func() error { return cmdGUI(cfg, []string{"observe", "host", "--format", "bmp"}) }},
+		{"gui observe negative width", func() error { return cmdGUI(cfg, []string{"observe", "host", "--max-width", "-1"}) }},
+		{"gui observe zero quality", func() error { return cmdGUI(cfg, []string{"observe", "host", "--quality", "0"}) }},
+		{"gui observe high quality", func() error { return cmdGUI(cfg, []string{"observe", "host", "--quality", "101"}) }},
+		{"gui observe png quality", func() error { return cmdGUI(cfg, []string{"observe", "host", "--format", "png", "--quality", "80"}) }},
 		{"gui observe extra positional", func() error { return cmdGUI(cfg, []string{"observe", "host", "extra"}) }},
 		{"gui act unknown flag", func() error { return cmdGUI(cfg, []string{"act", "host", "--bogus", "1"}) }},
 		{"gui status unknown flag", func() error { return cmdGUI(cfg, []string{"status", "host", "--bogus"}) }},
@@ -66,6 +71,7 @@ func TestCLIFlagValidationAndHelp(t *testing.T) {
 		{"gui observe --help", func() error { return cmdGUI(cfg, []string{"observe", "--help"}) }},
 		{"gui observe host --help", func() error { return cmdGUI(cfg, []string{"observe", "host", "--help"}) }},
 		{"gui act --help", func() error { return cmdGUI(cfg, []string{"act", "--help"}) }},
+		{"gui act observe after", func() error { return cmdGUI(cfg, []string{"act", "host", "--observe-after", "--help"}) }},
 		{"mcp-serve --help", func() error { return cmdMCPServe(cfg, []string{"--help"}) }},
 	}
 	for _, tc := range helpCases {
@@ -74,6 +80,46 @@ func TestCLIFlagValidationAndHelp(t *testing.T) {
 				t.Fatalf("expected flag.ErrHelp, got %v", err)
 			}
 		})
+	}
+}
+
+func TestGUIObserveFlags(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want protocol.GUIObserveParams
+		file string
+	}{
+		{nil, protocol.GUIObserveParams{IncludeControls: true}, ""},
+		{[]string{"--format", "jpeg"}, protocol.GUIObserveParams{Format: "jpeg", Quality: 75, IncludeControls: true}, ""},
+		{[]string{"--quality", "63"}, protocol.GUIObserveParams{Format: "jpeg", Quality: 63, IncludeControls: true}, ""},
+		{[]string{"--format", "png", "--max-width", "900"}, protocol.GUIObserveParams{Format: "png", MaxWidth: 900, IncludeControls: true}, ""},
+		{[]string{"--window", "Editor", "--controls=false", "--usage-id", "u", "--format", "JPG", "--max-width", "800", "--quality", "64", "--out", "shot.jpg"},
+			protocol.GUIObserveParams{WindowTitle: "Editor", UsageID: "u", Format: "jpeg", MaxWidth: 800, Quality: 64}, "shot.jpg"},
+	} {
+		got, file, err := parseGUIObserveFlags(tc.args)
+		if err != nil || got != tc.want || file != tc.file {
+			t.Errorf("args %v: got %+v, %q, %v", tc.args, got, file, err)
+		}
+	}
+}
+
+func TestGUIActDisplayFollowUp(t *testing.T) {
+	out := protocol.GUIActResult{Delivered: true, Mechanism: "control_api"}
+	if got := guiActDisplay(out, false); got != "delivered=true mechanism=control_api real_input=false" {
+		t.Errorf("unexpected default output: %q", got)
+	}
+	out.ObservedAfter = &protocol.GUIObserveResult{SnapshotID: "fresh", SessionEpoch: "e", UsageID: "u"}
+	if got := guiActDisplay(out, true); !strings.Contains(got, "snapshot=fresh epoch=e usage=u") {
+		t.Errorf("missing follow-up snapshot: %q", got)
+	}
+	out.ObservedAfter = nil
+	out.Warning = "Follow-up capture failed"
+	if got := guiActDisplay(out, true); !strings.Contains(got, "[WARN] "+out.Warning) {
+		t.Errorf("missing warning: %q", got)
+	}
+	out.Warning, out.HumanYielded = "", true
+	if got := guiActDisplay(out, true); !strings.Contains(got, "human_yielded=true") || !strings.Contains(got, "[WARN]") {
+		t.Errorf("missing yield status: %q", got)
 	}
 }
 

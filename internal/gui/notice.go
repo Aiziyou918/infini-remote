@@ -15,6 +15,8 @@ type noticeBackend interface {
 }
 
 type noticeView struct {
+	windowID         uint32
+	windowPID        uint32
 	watch            bool
 	hold             string
 	activity         string
@@ -66,6 +68,7 @@ func (n *usageNotice) close() {
 	if !n.closed {
 		n.closed = true
 		n.target = nil
+		n.state.windowID, n.state.windowPID = 0, 0
 		n.state.image = nil
 		close(n.done)
 	}
@@ -108,6 +111,7 @@ func (n *usageNotice) toggleHold(mode string) {
 	n.state.version++
 	n.state.markedUntil = time.Time{}
 	n.state.image = nil
+	n.state.windowID, n.state.windowPID = 0, 0
 	n.target = nil
 	n.state.activity = "等待重新观察"
 	n.mu.Unlock()
@@ -127,6 +131,17 @@ func (n *usageNotice) observed(s *StoredSnapshot) {
 	}
 	n.target = s
 	if time.Now().After(n.state.markedUntil) {
+		// An immediate follow-up desktop capture keeps the action marker
+		// even if the system has already restored the old keyboard focus.
+		if nativeDarwinDesktop {
+			n.state.windowID, n.state.windowPID = uint32(s.Captured.WindowHandle), s.Captured.WindowProcessID
+			if n.state.windowID == 0 && s.observeParams.IncludeControls {
+				n.state.windowID = uint32(s.Captured.ForegroundWindow)
+			}
+			if s.Captured.WindowMinimized || n.state.windowID == 0 {
+				n.state.windowID, n.state.windowPID = 0, 0
+			}
+		}
 		n.state.activity = "正在观察桌面"
 		if s.Captured.WindowHandle != 0 {
 			n.state.activity = "正在观察窗口"

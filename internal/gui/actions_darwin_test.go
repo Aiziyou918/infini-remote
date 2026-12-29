@@ -5,10 +5,24 @@ package gui
 import (
 	"image"
 	"image/color"
+	"os/exec"
+	"path/filepath"
 	"testing"
 
 	"github.com/infini-remote/infini-remote/pkg/protocol"
 )
+
+func TestMacAXBatchReads(t *testing.T) {
+	exe := filepath.Join(t.TempDir(), "ax-controls")
+	build := exec.Command("clang", "-fobjc-arc", "-fblocks", "-mmacosx-version-min=14.0",
+		"testdata/ax_controls.m", "-framework", "AppKit", "-framework", "ApplicationServices", "-o", exe)
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build AX fixture: %v\n%s", err, output)
+	}
+	if output, err := exec.Command(exe).CombinedOutput(); err != nil {
+		t.Fatalf("run AX fixture: %v\n%s", err, output)
+	}
+}
 
 func TestMacInputPointRejectsChangedPixels(t *testing.T) {
 	before := image.NewRGBA(image.Rect(0, 0, 26, 26))
@@ -67,4 +81,55 @@ func TestMacDesktopInputSelectsWindowAtPoint(t *testing.T) {
 			t.Errorf("point (%d, %d) matched %d/%q, want %d/%q", c.x, c.y, target.id, title, c.id, c.title)
 		}
 	}
+}
+
+func TestMacNoticeTargetsObservedWindowAndActualInput(t *testing.T) {
+	w := NewWorker(&mockNoticeBackend{}, nil)
+	if _, err := w.useDesktop("", true); err != nil {
+		t.Fatal(err)
+	}
+	defer w.shutdownUsage()
+	n := w.notice
+	bounds := protocol.Rect{X: -800, Y: 10, W: 500, H: 300}
+	s := &StoredSnapshot{SessionEpoch: w.SessionEpoch(), Captured: &CapturedSnapshot{
+		WindowHandle: 8, WindowProcessID: 18, macWindowBounds: &bounds,
+	}}
+	check := func(id, pid uint32) {
+		t.Helper()
+		v := n.view()
+		if v.windowID != id || v.windowPID != pid {
+			t.Fatalf("marked %d/%d, want %d/%d", v.windowID, v.windowPID, id, pid)
+		}
+	}
+	n.observed(s)
+	check(8, 18)
+	s.Captured.WindowMinimized = true
+	n.observed(s)
+	check(0, 0)
+	s = &StoredSnapshot{SessionEpoch: w.SessionEpoch(), Captured: &CapturedSnapshot{
+		ForegroundWindow: 9, WindowProcessID: 19, macWindowBounds: &bounds,
+		macDesktopWindows: []macDesktopWindow{{id: 10, pid: 20, bounds: bounds}},
+		ImageWidth:        800, ImageHeight: 600,
+	}}
+	n.observed(s)
+	check(0, 0)
+	s.observeParams.IncludeControls = true
+	n.observed(s)
+	check(9, 19)
+	w.markActionWindow(s, -700, 20, true)
+	check(10, 20)
+	x, y := 100, 20
+	n.action(s, protocol.GUIActParams{Action: "click", X: &x, Y: &y})
+	n.observed(s)
+	check(10, 20)
+	w.markActionWindow(s, 0, 0, false)
+	check(9, 19)
+	w.markActionWindow(s, 600, 200, true)
+	check(0, 0)
+	w.markActionWindow(s, -700, 20, true)
+	n.toggleHold("paused")
+	check(0, 0)
+	n.toggleHold("paused")
+	w.markActionWindow(s, -700, 20, true)
+	check(0, 0)
 }

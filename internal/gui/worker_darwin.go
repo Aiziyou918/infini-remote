@@ -109,17 +109,12 @@ func (b *darwinBackend) Observe(params protocol.GUIObserveParams) (*CapturedSnap
 		maxWidth = 1280
 	}
 	maxWidth = min(maxWidth, 4096)
-	mime := "image/png"
-	var jpeg C.int
-	// For custom quality or bounded output, capture losslessly and use the
-	// same encoder as Windows. Keep native encoding for normal observations.
-	jpegRequested := strings.EqualFold(params.Format, "jpeg") || strings.EqualFold(params.Format, "jpg")
-	custom := params.InlineImage || params.Quality != 0
-	if jpegRequested && !custom {
-		jpeg = 1
-		mime = "image/jpeg"
+	quality := screenshotJPEGQuality(params)
+	var limit C.size_t
+	if params.InlineImage {
+		limit = protocol.MaxInlineImageBytes
 	}
-	result := C.ir_capture(title, C.int(maxWidth), jpeg)
+	result := C.ir_capture(title, C.int(maxWidth), C.int(quality), limit)
 	defer C.ir_capture_free(result)
 
 	switch result.status {
@@ -136,7 +131,8 @@ func (b *darwinBackend) Observe(params protocol.GUIObserveParams) (*CapturedSnap
 	snapshot := &CapturedSnapshot{
 		macGeneration:   uint64(generation),
 		ImageBytes:      C.GoBytes(result.data, C.int(result.size)),
-		ImageMime:       mime,
+		ImageMime:       "image/png",
+		jpegQuality:     int(result.jpeg_quality),
 		ImageWidth:      int(result.image_width),
 		ImageHeight:     int(result.image_height),
 		ScreenBounds:    bounds,
@@ -144,7 +140,9 @@ func (b *darwinBackend) Observe(params protocol.GUIObserveParams) (*CapturedSnap
 		WindowProcessID: uint32(result.window_pid),
 		WindowMinimized: result.window_minimized != 0,
 	}
-	if len(snapshot.ImageBytes) > 0 && (custom && jpegRequested || params.InlineImage && len(snapshot.ImageBytes) > protocol.MaxInlineImageBytes) {
+	if snapshot.jpegQuality != 0 {
+		snapshot.ImageMime = "image/jpeg"
+	} else if params.InlineImage && len(snapshot.ImageBytes) > 0 && (quality != 0 || len(snapshot.ImageBytes) > protocol.MaxInlineImageBytes) {
 		img, err := png.Decode(bytes.NewReader(snapshot.ImageBytes))
 		if err != nil {
 			return nil, err
@@ -218,6 +216,28 @@ func (b *darwinBackend) StopUsage() {
 
 func (b *darwinBackend) OverlayVisible() bool { return C.ir_usage_visible() != 0 }
 
+// Use the input resolver rather than assuming the foreground window owns
+// a desktop click. Refresh before a short action can reuse an existing lease.
+func (w *Worker) markActionWindow(s *StoredSnapshot, x, y int, pointed bool) {
+	target, _ := macInputTarget(s.Captured, x, y, pointed)
+	w.mu.Lock()
+	n := w.notice
+	if n == nil || w.usageBlocked || w.sessionEpoch != s.SessionEpoch {
+		w.mu.Unlock()
+		return
+	}
+	n.mu.Lock()
+	if !n.closed && n.state.hold == "" {
+		n.state.windowID, n.state.windowPID = uint32(target.id), uint32(target.pid)
+	}
+	n.mu.Unlock()
+	w.mu.Unlock()
+	// AppKit calls back into the notice. Never hold either lock across it.
+	if C.ir_usage_active() != 0 {
+		C.ir_refresh_usage()
+	}
+}
+
 func (b *darwinBackend) Close() {
 	if C.ir_get_monitor_state() != C.IR_MONITOR_OFF {
 		b.StopLeaseMonitor()
@@ -226,6 +246,7 @@ func (b *darwinBackend) Close() {
 
 //export irDarwinEndUsage
 func irDarwinEndUsage(handle C.uintptr_t) {
+	C.ir_interrupt_input()
 	n := cgo.Handle(handle).Value().(*usageNotice)
 	n.endLocally()
 }
@@ -237,8 +258,10 @@ func irDarwinNoticeCommand(handle C.uintptr_t, button C.int) {
 	case 0, 1:
 		n.watch(button == 1)
 	case 2:
+		C.ir_interrupt_input()
 		n.toggleHold("paused")
 	case 3:
+		C.ir_interrupt_input()
 		n.toggleHold("takeover")
 	}
 }
@@ -266,5 +289,6 @@ func irDarwinRefreshNotice(handle C.uintptr_t, version C.uint64_t) {
 	}
 	s := C.CString(v.activity)
 	defer C.free(unsafe.Pointer(s))
-	C.ir_update_usage(s, buf, C.size_t(len(v.image)), C.uint64_t(v.version), C.int(watch), C.int(hold), C.double(x), C.double(y))
+	C.ir_update_usage(s, buf, C.size_t(len(v.image)), C.uint64_t(v.version), C.int(watch), C.int(hold),
+		C.double(x), C.double(y), C.uint32_t(v.windowID), C.int(v.windowPID))
 }

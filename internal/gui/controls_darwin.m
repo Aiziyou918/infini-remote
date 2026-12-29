@@ -26,7 +26,7 @@ static NSArray *axArray(AXUIElementRef element, CFStringRef attribute) {
     return [value isKindOfClass:NSArray.class] ? value : nil;
 }
 
-static BOOL axGeometryValue(id value, AXValueType type, void *output) {
+static BOOL axUnbox(id value, AXValueType type, void *output) {
     CFTypeRef ref = (__bridge CFTypeRef)value;
     return ref != NULL && CFGetTypeID(ref) == AXValueGetTypeID() && AXValueGetValue((AXValueRef)ref, type, output);
 }
@@ -37,8 +37,8 @@ static BOOL axFrame(AXUIElementRef element, CGRect *frame) {
     if (position == nil || size == nil) {
         return NO;
     }
-    return axGeometryValue(position, kAXValueCGPointType, &frame->origin) &&
-           axGeometryValue(size, kAXValueCGSizeType, &frame->size);
+    return axUnbox(position, kAXValueCGPointType, &frame->origin) &&
+           axUnbox(size, kAXValueCGSizeType, &frame->size);
 }
 
 static BOOL axSettable(AXUIElementRef element, CFStringRef attribute) {
@@ -91,6 +91,18 @@ int ir_window_valid(struct ir_target_window target) {
         NSDictionary *window = currentWindow(target);
         return [window[(__bridge NSString *)kCGWindowIsOnscreen] boolValue] && windowMatches(window, target);
     }
+}
+
+// A local outline follows moves and resizes. Actions still require the
+// original snapshot geometry in ir_window_valid.
+CGRect ir_visible_window_bounds(uint32_t window_id, int pid) {
+    struct ir_target_window target = {.id = window_id, .pid = pid};
+    NSDictionary *window = currentWindow(target);
+    CGRect frame;
+    if (!windowOwnedByTarget(window, target) || ![window[(__bridge NSString *)kCGWindowIsOnscreen] boolValue] ||
+        [window[(__bridge NSString *)kCGWindowAlpha] doubleValue] <= 0.01 || !windowFrame(window, &frame))
+        return CGRectNull;
+    return frame;
 }
 
 static NSDictionary *normalWindowAt(int x, int y) {
@@ -218,6 +230,13 @@ NSArray *ir_ordered_ax_windows(int pid) {
         if (accessible.count == 0) return @[];
         NSArray<NSDictionary *> *visible = CFBridgingRelease(CGWindowListCopyWindowInfo(
             kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+        // Read each AX frame once per ordering pass, including failed reads.
+        NSMutableArray<NSValue *> *frames = [NSMutableArray arrayWithCapacity:accessible.count];
+        for (id window in accessible) {
+            CGRect frame;
+            if (!axFrame((__bridge AXUIElementRef)window, &frame)) frame = CGRectNull;
+            [frames addObject:[NSValue valueWithRect:frame]];
+        }
         NSMutableArray *ordered = [NSMutableArray array];
         for (NSDictionary *info in visible) {
             if ([info[(__bridge NSString *)kCGWindowOwnerPID] intValue] != pid ||
@@ -225,14 +244,14 @@ NSArray *ir_ordered_ax_windows(int pid) {
             CGRect frame;
             if (!windowFrame(info, &frame)) continue;
             id match = nil;
-            for (id window in accessible) {
-                CGRect candidate;
-                if (!axFrame((__bridge AXUIElementRef)window, &candidate) || !framesMatch(frame, candidate)) continue;
+            for (NSUInteger i = 0; i < accessible.count; i++) {
+                CGRect candidate = frames[i].rectValue;
+                if (CGRectIsNull(candidate) || !framesMatch(frame, candidate)) continue;
                 if (match != nil) {
                     match = nil;
                     break;
                 }
-                match = window;
+                match = accessible[i];
             }
             if (match != nil && ![ordered containsObject:match]) [ordered addObject:match];
             if (ordered.count == 8) break;
@@ -355,31 +374,75 @@ enum ir_action_status ir_focus_target(struct ir_target_window target, const char
     }
 }
 
-static NSString *controlName(AXUIElementRef element) {
-    NSString *name = textValue(axRead(element, kAXTitleAttribute));
-    if (name.length == 0) {
-        name = textValue(axRead(element, kAXDescriptionAttribute));
+static BOOL prepareAXRead(AXUIElementRef element, CFAbsoluteTime deadline) {
+    if (deadline == 0) return YES;
+    double left = deadline - CFAbsoluteTimeGetCurrent();
+    // The timeout on an AX application does not apply to its descendants.
+    return left > 0 && AXUIElementSetMessagingTimeout(element, fmin(left, 0.15)) == kAXErrorSuccess;
+}
+
+// Never request AXValue until the role and secure subrole have been checked.
+// Actions re-read just the identity attributes, without an enumeration deadline.
+static NSDictionary *controlAttributes(AXUIElementRef element, CFAbsoluteTime deadline) {
+    static NSArray *identity, *observation;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        identity = @[NSAccessibilityRoleAttribute, NSAccessibilitySubroleAttribute,
+                     NSAccessibilityPositionAttribute, NSAccessibilitySizeAttribute,
+                     NSAccessibilityIdentifierAttribute, NSAccessibilityTitleAttribute,
+                     NSAccessibilityDescriptionAttribute, NSAccessibilityPlaceholderValueAttribute];
+        observation = [identity arrayByAddingObjectsFromArray:@[NSAccessibilityEnabledAttribute, NSAccessibilityChildrenAttribute]];
+    });
+    NSArray *names = deadline == 0 ? identity : observation;
+    if (!prepareAXRead(element, deadline)) return nil;
+    CFArrayRef raw = NULL;
+    AXError status = AXUIElementCopyMultipleAttributeValues(element, (__bridge CFArrayRef)names, 0, &raw);
+    NSArray *values = CFBridgingRelease(raw);
+    BOOL fallback = status == kAXErrorNotImplemented || status == kAXErrorAttributeUnsupported;
+    if (!fallback && (status != kAXErrorSuccess || values.count != names.count)) return nil;
+
+    NSMutableDictionary *result = [NSMutableDictionary dictionaryWithCapacity:names.count];
+    for (NSUInteger i = 0; i < names.count; i++) {
+        AXError error = kAXErrorSuccess;
+        id value;
+        if (fallback) {
+            if (!prepareAXRead(element, deadline)) return nil;
+            CFTypeRef single = NULL;
+            error = AXUIElementCopyAttributeValue(element, (__bridge CFStringRef)names[i], &single);
+            value = CFBridgingRelease(single);
+        } else {
+            value = values[i];
+            // The batch may contain a different error in each slot.
+            axUnbox(value, kAXValueAXErrorType, &error);
+        }
+        if (error == kAXErrorAttributeUnsupported || error == kAXErrorNoValue) continue;
+        if (error != kAXErrorSuccess) return nil;
+        if (value != nil && value != NSNull.null) result[names[i]] = value;
     }
-    if (name.length == 0) {
-        name = textValue(axRead(element, kAXPlaceholderValueAttribute));
-    }
-    return name;
+    return result;
+}
+
+static NSDictionary *identityFromAttributes(NSDictionary *attributes, CGRect *frame) {
+    if (!axUnbox(attributes[NSAccessibilityPositionAttribute], kAXValueCGPointType, &frame->origin) ||
+        !axUnbox(attributes[NSAccessibilitySizeAttribute], kAXValueCGSizeType, &frame->size) ||
+        CGRectIsEmpty(*frame)) return nil;
+    NSString *name = textValue(attributes[NSAccessibilityTitleAttribute]);
+    if (!name.length) name = textValue(attributes[NSAccessibilityDescriptionAttribute]);
+    if (!name.length) name = textValue(attributes[NSAccessibilityPlaceholderValueAttribute]);
+    CGRect integral = CGRectIntegral(*frame);
+    return @{
+        @"name": name,
+        @"role": textValue(attributes[NSAccessibilityRoleAttribute]),
+        @"subrole": textValue(attributes[NSAccessibilitySubroleAttribute]),
+        @"identifier": textValue(attributes[NSAccessibilityIdentifierAttribute]),
+        @"bounds": @{@"x": @((int)integral.origin.x), @"y": @((int)integral.origin.y),
+                     @"w": @((int)integral.size.width), @"h": @((int)integral.size.height)}
+    };
 }
 
 static NSDictionary *controlIdentity(AXUIElementRef element) {
     CGRect frame;
-    if (!axFrame(element, &frame) || CGRectIsEmpty(frame)) {
-        return nil;
-    }
-    CGRect integral = CGRectIntegral(frame);
-    return @{
-        @"name": controlName(element),
-        @"role": textValue(axRead(element, kAXRoleAttribute)),
-        @"subrole": textValue(axRead(element, kAXSubroleAttribute)),
-        @"identifier": textValue(axRead(element, kAXIdentifierAttribute)),
-        @"bounds": @{@"x": @((int)integral.origin.x), @"y": @((int)integral.origin.y),
-                     @"w": @((int)integral.size.width), @"h": @((int)integral.size.height)}
-    };
+    return identityFromAttributes(controlAttributes(element, 0), &frame);
 }
 
 static BOOL editableRole(NSString *role) {
@@ -398,14 +461,16 @@ static void enumerate(AXUIElementRef element, NSArray<NSNumber *> *path, CGRect 
         return;
     }
     --*remaining;
-    NSString *role = textValue(axRead(element, kAXRoleAttribute));
+    NSDictionary *attributes = controlAttributes(element, deadline);
+    NSString *role = textValue(attributes[NSAccessibilityRoleAttribute]);
     if (path.count != 0 && ![role isEqualToString:(__bridge NSString *)kAXGroupRole] &&
         ![role isEqualToString:(__bridge NSString *)kAXScrollAreaRole] && role.length != 0) {
-        NSDictionary *identity = controlIdentity(element);
         CGRect bounds;
-        if (identity != nil && axFrame(element, &bounds) && CGRectIntersectsRect(bounds, window)) {
-            id enabled = axRead(element, kAXEnabledAttribute);
-            NSString *value = editableRole(role) && !secureControl(identity) ?
+        NSDictionary *identity = identityFromAttributes(attributes, &bounds);
+        if (identity != nil && CGRectIntersectsRect(bounds, window)) {
+            id state = attributes[NSAccessibilityEnabledAttribute];
+            BOOL enabled = state == nil || ([state isKindOfClass:NSNumber.class] && [state boolValue]);
+            NSString *value = editableRole(role) && !secureControl(identity) && prepareAXRead(element, deadline) ?
                 textValue(axRead(element, kAXValueAttribute)) : @"";
             const NSUInteger valueLimit = 4096;
             BOOL truncated = value.length > valueLimit;
@@ -414,11 +479,12 @@ static void enumerate(AXUIElementRef element, NSArray<NSNumber *> *path, CGRect 
                 value = [value substringToIndex:boundary.location];
             }
             [controls addObject:@{@"identity": identity, @"path": path,
-                                  @"enabled": enabled == nil || [enabled boolValue] ? @YES : @NO,
+                                  @"enabled": @(enabled),
                                   @"value": value, @"value_truncated": truncated ? @YES : @NO}];
         }
     }
-    NSArray *children = axArray(element, kAXChildrenAttribute);
+    NSArray *children = attributes[NSAccessibilityChildrenAttribute];
+    if (![children isKindOfClass:NSArray.class] || path.count >= 10) return;
     for (NSUInteger index = 0; index < children.count && *remaining > 0 &&
          controls.count < 80 && CFAbsoluteTimeGetCurrent() < deadline; index++) {
         enumerate((__bridge AXUIElementRef)children[index], [path arrayByAddingObject:@(index)], window,
@@ -663,7 +729,7 @@ void *ir_ax_expected_text(struct ir_target_window target, const char *title, con
         id selected = axRead(element, kAXSelectedTextRangeAttribute);
         CFRange range;
         if (![value isKindOfClass:NSString.class] || [value length] > 65536 || selected == nil ||
-            !axGeometryValue(selected, kAXValueCFRangeType, &range) ||
+            !axUnbox(selected, kAXValueCFRangeType, &range) ||
             range.location < 0 || range.length < 0 || range.location > [value length] ||
             range.length > [value length] - range.location) {
             return NULL;
@@ -726,7 +792,7 @@ int ir_ax_verify_text(struct ir_target_window target, const char *title, void *e
         }
         if (![prediction[@"multiline"] boolValue]) return 1;
         CFRange selection;
-        BOOL settled = axGeometryValue(axRead(element, kAXSelectedTextRangeAttribute), kAXValueCFRangeType, &selection) &&
+        BOOL settled = axUnbox(axRead(element, kAXSelectedTextRangeAttribute), kAXValueCFRangeType, &selection) &&
                        selection.length == 0 && selection.location == [prediction[@"caret"] longLongValue];
         if (!settled) *matching = matchingInsertedRunes(value, prediction);
         return settled;

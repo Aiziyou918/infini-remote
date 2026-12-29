@@ -10,18 +10,26 @@ import (
 	"github.com/infini-remote/infini-remote/pkg/protocol"
 )
 
+// Zero selects lossless PNG in both ImageIO and the Go encoder.
+func screenshotJPEGQuality(p protocol.GUIObserveParams) int {
+	if !strings.EqualFold(p.Format, "jpeg") && !strings.EqualFold(p.Format, "jpg") {
+		return 0
+	}
+	if p.Quality != 0 {
+		return p.Quality
+	}
+	if p.InlineImage {
+		return 75
+	}
+	return 82
+}
+
 // Encode a single captured frame before deriving control bounds, snapshot
 // coordinates, the image hash and the token. Never recapture a changing UI to
 // satisfy a byte budget. Explicit PNG requests remain lossless at the final size.
 func encodeScreenshot(s *CapturedSnapshot, source image.Image, p protocol.GUIObserveParams) error {
-	asJPEG := strings.EqualFold(p.Format, "jpeg") || strings.EqualFold(p.Format, "jpg")
-	quality := p.Quality
-	if quality == 0 {
-		quality = 82 // Existing desktop capture default.
-		if p.InlineImage {
-			quality = 75
-		}
-	}
+	quality := screenshotJPEGQuality(p)
+	asJPEG := quality != 0
 	s.ImageMime = "image/png"
 	if asJPEG {
 		s.ImageMime = "image/jpeg"
@@ -54,6 +62,7 @@ func encodeScreenshot(s *CapturedSnapshot, source image.Image, p protocol.GUIObs
 			return err
 		}
 		if !p.InlineImage || buf.Len() <= protocol.MaxInlineImageBytes {
+			s.jpegQuality = quality
 			s.ImageBytes = buf.Bytes()
 			if p.InlineImage && buf.Cap() > 2*protocol.MaxInlineImageBytes {
 				s.ImageBytes = bytes.Clone(s.ImageBytes)

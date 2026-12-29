@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -862,6 +863,79 @@ func cmdForward(cfg globalConfig, args []string) error {
 	return nil
 }
 
+func parseGUIObserveFlags(args []string) (protocol.GUIObserveParams, string, error) {
+	fs := flag.NewFlagSet("gui observe", flag.ContinueOnError)
+	var p protocol.GUIObserveParams
+	fs.StringVar(&p.Desktop, "desktop", "", "Windows only: background or child")
+	fs.StringVar(&p.WindowTitle, "window", "", "window title substring")
+	fs.BoolVar(&p.IncludeControls, "controls", true, "include interactive controls")
+	outFile := fs.String("out", "", "save screenshot to local file")
+	fs.StringVar(&p.UsageID, "usage-id", "", "continue a specific desktop use")
+	fs.StringVar(&p.Format, "format", "", "screenshot format (png or jpeg)")
+	fs.IntVar(&p.MaxWidth, "max-width", 0, "maximum image width in pixels (0 uses the worker default)")
+	fs.Func("quality", "JPEG quality from 1 to 100 (default 75, implies jpeg)", func(value string) error {
+		q, err := strconv.Atoi(value)
+		if err != nil || q < 1 || q > 100 {
+			return fmt.Errorf("quality must be an integer between 1 and 100")
+		}
+		p.Quality = q
+		return nil
+	})
+	if err := parseFlagsNoExtraArgs(fs, args); err != nil {
+		return p, "", err
+	}
+	if p.MaxWidth < 0 {
+		return p, "", invalidParamsError("max-width cannot be negative", "")
+	}
+	switch strings.ToLower(p.Format) {
+	case "":
+		if p.Quality != 0 {
+			p.Format = "jpeg"
+		}
+	case "jpg", "jpeg":
+		p.Format = "jpeg"
+		if p.Quality == 0 {
+			p.Quality = 75
+		}
+	case "png":
+		p.Format = "png"
+		if p.Quality != 0 {
+			return p, "", invalidParamsError("quality applies only to JPEG", "Use --format jpeg or omit --quality.")
+		}
+	default:
+		return p, "", invalidParamsError("format must be png or jpeg", "")
+	}
+	return p, *outFile, nil
+}
+
+func guiActDisplay(out protocol.GUIActResult, observeAfter bool) string {
+	display := fmt.Sprintf("delivered=%v mechanism=%s real_input=%v", out.Delivered, out.Mechanism, out.UsedRealInput)
+	if out.TextRunesInjected != nil {
+		display += fmt.Sprintf(" text_runes_injected=%d", *out.TextRunesInjected)
+	}
+	if out.TextRunesConfirmed != nil {
+		display += fmt.Sprintf(" text_runes_confirmed=%d", *out.TextRunesConfirmed)
+	}
+	if out.TextVerification != "" {
+		display += fmt.Sprintf(" text_verification=%s", out.TextVerification)
+	}
+	if out.FocusRestoreFailed {
+		display += " focus_restore_failed=true"
+	}
+	if out.HumanYielded {
+		display += " human_yielded=true"
+	}
+	if obs := out.ObservedAfter; obs != nil {
+		display += fmt.Sprintf(" snapshot=%s epoch=%s usage=%s", obs.SnapshotID, obs.SessionEpoch, obs.UsageID)
+	} else if observeAfter && out.Warning == "" {
+		display += "\n[WARN] No follow-up snapshot was returned."
+	}
+	if out.Warning != "" {
+		display += "\n[WARN] " + out.Warning
+	}
+	return display
+}
+
 func cmdGUI(cfg globalConfig, args []string) error {
 	const guiUsage = "usage: rw gui <status|begin|end|observe|act|wait|lease-acquire|lease-release|browser> <host> ..."
 	if len(args) == 0 {
@@ -957,13 +1031,8 @@ func cmdGUI(cfg globalConfig, args []string) error {
 		}
 		return outputData(cfg, out, fmt.Sprintf("usage=%s", out.UsageID))
 	case "observe":
-		fs := flag.NewFlagSet("gui observe", flag.ContinueOnError)
-		desktop := fs.String("desktop", "", "Windows only: background or child")
-		win := fs.String("window", "", "window title substring")
-		ctrls := fs.Bool("controls", true, "include interactive controls")
-		outFile := fs.String("out", "", "save screenshot to local file")
-		usageID := fs.String("usage-id", "", "continue a specific desktop use")
-		if err := parseFlagsNoExtraArgs(fs, rest); err != nil {
+		p, outFile, err := parseGUIObserveFlags(rest)
+		if err != nil {
 			return err
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -974,25 +1043,20 @@ func cmdGUI(cfg globalConfig, args []string) error {
 		}
 		defer sess.Close()
 		var out protocol.GUIObserveResult
-		if err := sess.Call(ctx, "gui.observe", protocol.GUIObserveParams{
-			Desktop:         *desktop,
-			UsageID:         *usageID,
-			WindowTitle:     *win,
-			IncludeControls: *ctrls,
-		}, &out); err != nil {
+		if err := sess.Call(ctx, "gui.observe", p, &out); err != nil {
 			return err
 		}
-		if *outFile != "" && out.ImageToken != "" {
+		if outFile != "" && out.ImageToken != "" {
 			imgBytes, _, derr := transport.DownloadGUIImage(sess, out.ImageToken)
 			if derr != nil {
 				return derr
 			}
-			if werr := os.WriteFile(*outFile, imgBytes, 0644); werr != nil {
+			if werr := os.WriteFile(outFile, imgBytes, 0644); werr != nil {
 				return werr
 			}
-		} else if *outFile != "" && out.ImageBase64 != "" {
+		} else if outFile != "" && out.ImageBase64 != "" {
 			if b, derr := base64.StdEncoding.DecodeString(out.ImageBase64); derr == nil {
-				_ = os.WriteFile(*outFile, b, 0644)
+				_ = os.WriteFile(outFile, b, 0644)
 			}
 		}
 		display := fmt.Sprintf("snapshot=%s epoch=%s usage=%s", out.SnapshotID, out.SessionEpoch, out.UsageID)
@@ -1019,6 +1083,7 @@ func cmdGUI(cfg globalConfig, args []string) error {
 		text := fs.String("text", "", "text to type/set")
 		keys := fs.String("keys", "", "key name")
 		allowReal := fs.Bool("allow-real-input", false, "request keyboard or mouse input if the local desktop allows it")
+		observeAfter := fs.Bool("observe-after", false, "return a fresh snapshot after the action")
 		leaseMs := fs.Int64("lease-ms", 0, "keep the action lease for a follow-up step, up to 3000 ms")
 		reqID := fs.String("request-id", "", "idempotency request_id")
 		if err := parseFlagsNoExtraArgs(fs, rest); err != nil {
@@ -1036,6 +1101,7 @@ func cmdGUI(cfg globalConfig, args []string) error {
 			Text:            *text,
 			Keys:            *keys,
 			AllowRealInput:  *allowReal,
+			ObserveAfter:    *observeAfter,
 			LeaseDurationMs: *leaseMs,
 		}
 		if *x >= 0 {
@@ -1057,20 +1123,7 @@ func cmdGUI(cfg globalConfig, args []string) error {
 		if err := sess.Call(ctx, "gui.act", p, &out); err != nil {
 			return err
 		}
-		display := fmt.Sprintf("delivered=%v mechanism=%s real_input=%v", out.Delivered, out.Mechanism, out.UsedRealInput)
-		if out.TextRunesInjected != nil {
-			display += fmt.Sprintf(" text_runes_injected=%d", *out.TextRunesInjected)
-		}
-		if out.TextRunesConfirmed != nil {
-			display += fmt.Sprintf(" text_runes_confirmed=%d", *out.TextRunesConfirmed)
-		}
-		if out.TextVerification != "" {
-			display += fmt.Sprintf(" text_verification=%s", out.TextVerification)
-		}
-		if out.FocusRestoreFailed {
-			display += " focus_restore_failed=true"
-		}
-		return outputData(cfg, out, display)
+		return outputData(cfg, out, guiActDisplay(out, p.ObserveAfter))
 	case "wait":
 		fs := flag.NewFlagSet("gui wait", flag.ContinueOnError)
 		desktop := fs.String("desktop", "", "Windows only: background or child")

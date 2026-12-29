@@ -20,6 +20,7 @@ struct ir_capture_result {
     size_t size;
     int x, y, width, height;
     int image_width, image_height;
+    int jpeg_quality;
     double scale;
     uint32_t window_id;
     int window_pid;
@@ -30,14 +31,15 @@ struct ir_capture_result {
 };
 
 enum ir_capture_status ir_screen_status(void);
-struct ir_capture_result ir_capture(const char *title, int max_width, int jpeg);
+struct ir_capture_result ir_capture(const char *title, int max_width, int jpeg_quality, size_t byte_limit);
 void ir_capture_free(struct ir_capture_result result);
 void ir_run_app(void);
 void ir_stop_app(void);
 int ir_show_usage(uintptr_t handle);
 void ir_update_usage(const char *activity, const void *image, size_t size, uint64_t version,
-                     int watching, int hold, double marker_x, double marker_y);
+                     int watching, int hold, double marker_x, double marker_y, uint32_t window_id, int window_pid);
 void ir_hide_usage(void);
+void ir_refresh_usage(void);
 int ir_usage_visible(void);
 int ir_usage_active(void);
 int ir_desktop_fullscreen(void);
@@ -56,6 +58,7 @@ int ir_set_usage_deadline(double unix_time);
 @class NSArray;
 NSSet *ir_usage_window_ids(void);
 NSArray *ir_ordered_ax_windows(int pid);
+CGRect ir_visible_window_bounds(uint32_t window_id, int pid);
 #endif
 
 enum ir_action_status {
@@ -131,6 +134,7 @@ enum ir_monitor_state {
 int ir_input_permissions(void);
 int ir_input_idle(void);
 int ir_start_input_monitor(void);
+int ir_interrupt_input(void);
 int ir_arm_input_monitor(uintptr_t handle);
 enum ir_monitor_state ir_get_monitor_state(void);
 int ir_activate_input_app(int pid, enum ir_monitor_state required_state);

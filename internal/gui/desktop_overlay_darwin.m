@@ -14,6 +14,7 @@ static atomic_bool usageActive;
 static atomic_bool noticeVisible;
 static NSArray<NSPanel *> *usagePanels;
 static NSArray<NSPanel *> *usageButtons;
+static NSPanel *outlinePanel, *pausePanel;
 extern void irDarwinRefreshNotice(uintptr_t,uint64_t);
 extern void irDarwinNoticeCommand(uintptr_t,int);
 static void refreshUsage(void);
@@ -83,6 +84,8 @@ static BOOL foregroundCoversDisplay(void) {
 @property(nonatomic) NSPoint marker;
 @property(nonatomic) uint64_t version;
 @property(nonatomic) NSInteger remaining;
+@property(nonatomic) CGWindowID targetID;
+@property(nonatomic) pid_t targetPID;
 - (void)refresh;
 @end
 static IRNoticeView *notice;
@@ -248,8 +251,37 @@ static void label(NSString *text, NSRect rect, CGFloat size, NSColor *color, BOO
 }
 @end
 
+// Keep a real button for VoiceOver and first-click access without activating
+// the worker. The outline is a separate click-through panel.
+@interface IRPauseButton : NSButton
+@end
+@implementation IRPauseButton
+- (BOOL)acceptsFirstMouse:(NSEvent *)event {
+    return YES;
+}
+- (void)pauseAgent:(id)sender {
+    [self accessibilityPerformPress];
+}
+- (BOOL)accessibilityPerformPress {
+    if (!usageHandle || self.window != pausePanel || !pausePanel.visible || notice.hold) return NO;
+    irDarwinNoticeCommand(usageHandle, 2);
+    refreshUsage();
+    return YES;
+}
+- (void)drawRect:(NSRect)dirty {
+    NSColor *mint = rgb(103, 223, 197);
+    pill(self.bounds, 10, mint);
+    pill(NSInsetRect(self.bounds, 1.5, 1.5), 8.5, self.highlighted ? rgb(43, 73, 75) : rgb(26, 32, 40));
+    pill(NSMakeRect(12, 9, 3, 12), 1, mint);
+    pill(NSMakeRect(18, 9, 3, 12), 1, mint);
+    label(self.title, NSMakeRect(25, 0, NSWidth(self.bounds)-32, 30), 12, NSColor.whiteColor, YES);
+}
+@end
+
 void ir_update_usage(const char *activity, const void *image, size_t size, uint64_t version, int watching,
-                     int hold, double marker_x, double marker_y) {
+                     int hold, double marker_x, double marker_y, uint32_t window_id, int window_pid) {
+    notice.targetID = window_id;
+    notice.targetPID = window_pid;
     if (notice.version != version || !notice.activity) {
         notice.version = version;
         notice.watching = watching;
@@ -266,13 +298,70 @@ void ir_update_usage(const char *activity, const void *image, size_t size, uint6
     }
 }
 
+// Quartz and AppKit both use points here, including on Retina displays.
+// Prefer the outside of the title bar, with room for the permanent notice.
+static NSRect pauseFrame(NSRect window, NSRect area, NSRect card) {
+    NSRect visible = NSIntersectionRect(window, area);
+    const CGFloat w = 112, h = 30;
+    if (NSWidth(visible) < w + 12 || NSHeight(visible) < h + 6) return NSZeroRect;
+    CGFloat right = NSMaxX(visible) - w - 6, center = floor(NSMidX(visible) - w/2);
+    CGFloat top = NSMaxY(visible);
+    NSRect choices[] = {
+        NSMakeRect(right, top + 2, w, h), NSMakeRect(center, top + 2, w, h),
+        NSMakeRect(right, NSMinY(visible) - h - 2, w, h),
+        NSMakeRect(right, top - h - 3, w, h), NSMakeRect(center, top - h - 3, w, h),
+        NSMakeRect(right, NSMinY(visible) + 3, w, h)
+    };
+    for (size_t i = 0; i < sizeof(choices)/sizeof(choices[0]); i++)
+        if (NSContainsRect(area, choices[i]) && !NSIntersectsRect(choices[i], card))
+            return choices[i];
+    return NSZeroRect;
+}
+
+static void placeMarker(NSPanel *panel, NSRect rect) {
+    if (NSIsEmptyRect(rect)) {
+        if (panel.visible) [panel orderOut:nil];
+        return;
+    }
+    if (!NSEqualRects(panel.frame, rect)) [panel setFrame:rect display:YES];
+    // Stay directly above the target in the normal window stack, so unrelated
+    // windows covering it also cover its marker.
+    [panel orderWindow:NSWindowAbove relativeTo:notice.targetID];
+}
+
+static void refreshWindowMarker(BOOL visible) {
+    NSRect frame = NSZeroRect, button = NSZeroRect;
+    if (visible && !notice.hold && notice.targetID && notice.targetPID > 0) {
+        CGRect bounds = ir_visible_window_bounds(notice.targetID, notice.targetPID);
+        if (!CGRectIsEmpty(bounds)) {
+            NSRect window = NSMakeRect(CGRectGetMinX(bounds),
+                NSMaxY(NSScreen.screens.firstObject.frame) - CGRectGetMaxY(bounds),
+                CGRectGetWidth(bounds), CGRectGetHeight(bounds));
+            CGFloat largest = 0;
+            for (NSScreen *screen in NSScreen.screens) {
+                NSRect overlap = NSIntersectionRect(window, screen.frame);
+                CGFloat area = NSWidth(overlap) * NSHeight(overlap);
+                if (area > largest) {
+                    largest = area;
+                    frame = window;
+                    button = pauseFrame(window, screen.visibleFrame, notice.window.frame);
+                }
+            }
+        }
+    }
+    placeMarker(outlinePanel, frame);
+    placeMarker(pausePanel, button);
+}
+
 static void refreshUsage(void) {
     if (!usageHandle || !notice)
         return;
     irDarwinRefreshNotice(usageHandle, notice.version);
     [notice refresh];
     BOOL visible = ir_desktop_session_active();
+    refreshWindowMarker(visible);
     for (NSPanel *panel in usagePanels) {
+        if (panel == outlinePanel || panel == pausePanel) continue;
         BOOL show = visible && (panel == notice.window || (usageDeadline > 0 && !notice.hold));
         if (show && !panel.visible)
             [panel orderFrontRegardless];
@@ -289,6 +378,8 @@ static void hidePanels(void) {
     }
     usagePanels = nil;
     usageButtons = nil;
+    outlinePanel = nil;
+    pausePanel = nil;
     notice = nil;
 }
 
@@ -389,8 +480,31 @@ static BOOL createPanels(void) {
     card.contentView = notice;
     card.hasShadow = YES;
     [panels addObject:card];
+
+    outlinePanel = noticePanel(NSMakeRect(0, 0, 100, 100), YES);
+    outlinePanel.level = NSNormalWindowLevel;
+    outlinePanel.animationBehavior = NSWindowAnimationBehaviorNone;
+    NSView *outline = outlinePanel.contentView;
+    outline.wantsLayer = YES;
+    outline.layer.cornerRadius = 11;
+    outline.layer.borderColor = rgb(103, 223, 197).CGColor;
+    outline.layer.borderWidth = 3;
+    [panels addObject:outlinePanel];
+
+    pausePanel = noticePanel(NSMakeRect(0, 0, 112, 30), NO);
+    pausePanel.level = NSNormalWindowLevel;
+    pausePanel.animationBehavior = NSWindowAnimationBehaviorNone;
+    IRPauseButton *pause = [[IRPauseButton alloc] initWithFrame:pausePanel.contentView.bounds];
+    pause.title = @"暂停 Agent";
+    pause.bordered = NO;
+    pause.target = pause;
+    pause.action = @selector(pauseAgent:);
+    pause.accessibilityLabel = @"暂停 Agent 桌面控制";
+    pause.toolTip = @"暂停后，只能在本机提示条上继续";
+    pausePanel.contentView = pause;
+    [panels addObject:pausePanel];
     usagePanels = panels;
-    usageButtons = @[ card ];
+    usageButtons = @[ card, pausePanel ];
     irDarwinNoticeCommand(usageHandle, [prefs boolForKey:@"IRNoticeWatch"] ? 1 : 0);
     refreshUsage();
     return YES;
@@ -463,6 +577,10 @@ int ir_show_usage(uintptr_t handle) {
 
 void ir_hide_usage(void) {
     dispatch_sync(dispatch_get_main_queue(), ^{ stopUsage(); });
+}
+
+void ir_refresh_usage(void) {
+    dispatch_sync(dispatch_get_main_queue(), ^{ refreshUsage(); });
 }
 
 int ir_usage_active(void) {

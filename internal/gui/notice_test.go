@@ -1,7 +1,10 @@
 package gui
 
 import (
+	"context"
+	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/infini-remote/infini-remote/pkg/protocol"
@@ -167,5 +170,112 @@ func TestLocalNoticeExpiryRespectsHold(t *testing.T) {
 	w.shutdownUsage()
 	if w.Status().UsageID != "" {
 		t.Fatal("shutdown did not stop a paused notice")
+	}
+}
+
+func TestLocalNoticeResumeInvalidatesPendingWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := &mockNoticeBackend{}
+		w := NewWorker(b, nil)
+		defer w.shutdownUsage()
+		done := make(chan error, 1)
+		go func() {
+			_, err := w.Wait(context.Background(), protocol.GUIWaitParams{ControlName: "missing"})
+			done <- err
+		}()
+		// Pause and resume entirely between two polls.
+		synctest.Wait()
+		b.notice.toggleHold("paused")
+		b.notice.toggleHold("paused")
+		var rpcErr *protocol.RPCError
+		if err := <-done; !errors.As(err, &rpcErr) || rpcErr.Code != protocol.ErrStaleGUIRef {
+			t.Fatalf("pending wait survived a pause: %v", err)
+		}
+	})
+}
+
+func TestLocalNoticeResumeSkipsOldActionCapture(t *testing.T) {
+	b := &mockNoticeBackend{}
+	w := NewWorker(b, nil)
+	defer w.shutdownUsage()
+	obs, _, err := w.Observe(protocol.GUIObserveParams{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.mu.Lock()
+	snap := w.snapshots[obs.SnapshotID]
+	w.mu.Unlock()
+	// The app has accepted the action, but the follow-up capture has not started.
+	b.notice.toggleHold("takeover")
+	b.notice.toggleHold("takeover")
+	params := protocol.GUIActParams{Action: "invoke", ControlRef: "c1", ObserveAfter: true}
+	result, image, err := w.finishAct(snap, params, "control_api", false, obs.UsageID, textInputProgress{}, false)
+	if err != nil || !result.Delivered || result.Warning == "" || result.ObservedAfter != nil || len(image) > 0 {
+		t.Fatalf("unexpected result for interrupted follow-up: %+v, %v", result, err)
+	}
+}
+
+type interruptedNoticeBackend struct{ mockNoticeBackend }
+
+func (b *interruptedNoticeBackend) StopLeaseMonitor() (string, bool) {
+	b.mockGUIBackend.StopLeaseMonitor()
+	return "physical input", false
+}
+
+func TestLocalNoticeResumeCannotReuseInterruptedLease(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := &interruptedNoticeBackend{}
+		w := NewWorker(b, nil)
+		defer w.shutdownUsage()
+		if _, err := w.AcquireLease(protocol.GUILeaseParams{}); err != nil {
+			t.Fatal(err)
+		}
+		// Keep asynchronous monitor teardown pending across both clicks.
+		w.leaseMu.Lock()
+		b.notice.toggleHold("paused")
+		b.notice.toggleHold("paused")
+		resumed := w.Status()
+		w.leaseMu.Unlock()
+		if resumed.Active || resumed.ExpiresAt != nil {
+			t.Fatal("the previous lease was still advertised after local resume")
+		}
+		if _, err := w.AcquireLease(protocol.GUILeaseParams{}); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if got := w.Status(); !got.Active || got.HumanYielded || got.SessionEpoch != resumed.SessionEpoch || b.leaseStarts != 2 {
+			t.Fatalf("previous monitor interfered with the new lease: %+v, starts=%d", got, b.leaseStarts)
+		}
+	})
+}
+
+type pauseOnStartBackend struct {
+	mockNoticeBackend
+	firstYield func(string)
+}
+
+func (b *pauseOnStartBackend) StartLeaseMonitor(yield func(string), expires time.Time) error {
+	if b.firstYield == nil {
+		b.firstYield = yield
+		b.notice.toggleHold("paused")
+	}
+	return b.mockGUIBackend.StartLeaseMonitor(yield, expires)
+}
+
+func TestLocalNoticeResumeIgnoresFailedMonitorCallback(t *testing.T) {
+	b := &pauseOnStartBackend{}
+	w := NewWorker(b, nil)
+	defer w.shutdownUsage()
+	if _, err := w.AcquireLease(protocol.GUILeaseParams{}); err == nil {
+		t.Fatal("monitor started despite a local pause")
+	}
+	b.notice.toggleHold("paused")
+	fresh, err := w.AcquireLease(protocol.GUILeaseParams{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.firstYield("late input")
+	if got := w.Status(); !got.Active || got.SessionEpoch != fresh.SessionEpoch {
+		t.Fatalf("failed monitor stopped a later lease: %+v", got)
 	}
 }

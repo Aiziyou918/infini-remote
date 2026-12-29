@@ -462,7 +462,7 @@ func (b *darwinBackend) verifyMacInputPoint(snap *CapturedSnapshot, screenX, scr
 		title = snap.WindowTitle
 	}
 	current, err := b.Observe(protocol.GUIObserveParams{
-		WindowTitle: title, MaxWidth: snap.ImageWidth, Format: strings.TrimPrefix(snap.ImageMime, "image/"),
+		WindowTitle: title, MaxWidth: snap.ImageWidth, Format: strings.TrimPrefix(snap.ImageMime, "image/"), Quality: snap.jpegQuality,
 	})
 	if err != nil {
 		return err

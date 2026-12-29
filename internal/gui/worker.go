@@ -37,6 +37,7 @@ type CapturedSnapshot struct {
 	WindowProcessID   uint32
 	DPIScale          float64
 	Controls          []StoredControl
+	jpegQuality       int
 	macGeneration     uint64
 	macWindowBounds   *protocol.Rect
 	macDesktopWindows []macDesktopWindow
@@ -157,6 +158,7 @@ type Worker struct {
 	sessionEpoch       string
 	snapshots          map[string]*StoredSnapshot
 	leaseActive        bool
+	leaseEpoch         string
 	leaseExpiresAt     time.Time
 	humanYielded       bool
 	yieldReason        string
@@ -235,6 +237,11 @@ func (w *Worker) stopLease(generation uint64, humanReason string) bool {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	// A pause or takeover may already have fenced this lease. A delayed
+	// monitor result must not invalidate fresh observations after resume.
+	if w.leaseEpoch != w.sessionEpoch {
+		return false
+	}
 	w.focusRestoreFailed = focusRestoreFailed && humanReason == ""
 	if humanReason != "" {
 		w.humanYielded = true
@@ -401,7 +408,8 @@ func (w *Worker) Status() *protocol.GUILeaseStatus {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	var exp *time.Time
-	if w.leaseActive && !w.leaseExpiresAt.IsZero() {
+	active := w.leaseActive && w.leaseEpoch == w.sessionEpoch
+	if active && !w.leaseExpiresAt.IsZero() {
 		t := w.leaseExpiresAt
 		exp = &t
 	}
@@ -410,7 +418,7 @@ func (w *Worker) Status() *protocol.GUILeaseStatus {
 		DesktopMode:        w.desktopMode(),
 		UsageID:            w.usageID,
 		UsageEndedByUser:   w.usageBlocked,
-		Active:             w.leaseActive,
+		Active:             active,
 		SessionEpoch:       w.sessionEpoch,
 		ExpiresAt:          exp,
 		HumanYielded:       w.humanYielded,
@@ -474,7 +482,7 @@ func (w *Worker) acquireLease(params protocol.GUILeaseParams, preflight func() e
 		w.mu.Unlock()
 		return 0, false, backgroundInputDenied()
 	}
-	active, current := w.leaseActive, w.leaseGeneration
+	active, current, leaseEpoch := w.leaseActive, w.leaseGeneration, w.leaseEpoch
 	usageAllowed := w.usageID != "" && !w.usageBlocked && !w.heldLocked() && (params.UsageID == "" || params.UsageID == w.usageID)
 	epoch := w.sessionEpoch
 	w.mu.Unlock()
@@ -482,7 +490,11 @@ func (w *Worker) acquireLease(params protocol.GUILeaseParams, preflight func() e
 		return 0, false, desktopUsageEnded()
 	}
 	if active {
-		return current, false, nil
+		if leaseEpoch == epoch {
+			return current, false, nil
+		}
+		// A local resume can race the previous lease's asynchronous cleanup.
+		w.stopLease(current, "")
 	}
 	if err := w.checkInputCapability(); err != nil {
 		return 0, false, err
@@ -525,9 +537,13 @@ func (w *Worker) acquireLease(params protocol.GUILeaseParams, preflight func() e
 		durationMs = maxDesktopLeaseMs
 	}
 	expiresAt := time.Now().Add(time.Duration(min(durationMs, maxDesktopLeaseMs)) * time.Millisecond)
-	w.stopLease(current, "")
-	generation = current + 1
-	if err := w.backend.StartLeaseMonitor(func(reason string) { w.endLease(generation, reason) }, expiresAt); err != nil {
+	// A monitor can enqueue a yield even if a simultaneous pause prevents
+	// activation. Reserve its generation permanently before exposing callbacks.
+	next := current + 1
+	w.mu.Lock()
+	w.leaseGeneration = next
+	w.mu.Unlock()
+	if err := w.backend.StartLeaseMonitor(func(reason string) { w.endLease(next, reason) }, expiresAt); err != nil {
 		var rpcErr *protocol.RPCError
 		if errors.As(err, &rpcErr) {
 			return 0, false, err
@@ -544,15 +560,15 @@ func (w *Worker) acquireLease(params protocol.GUILeaseParams, preflight func() e
 		return 0, false, localHoldError()
 	}
 	w.leaseActive = true
-	w.leaseGeneration = generation
+	w.leaseEpoch = epoch
 	w.leaseExpiresAt = expiresAt
-	w.leaseTimer = time.AfterFunc(time.Until(expiresAt), func() { w.endLease(generation, "") })
+	w.leaseTimer = time.AfterFunc(time.Until(expiresAt), func() { w.endLease(next, "") })
 	w.humanYielded = false
 	w.yieldReason = ""
 	w.focusRestoreFailed = false
 	w.mu.Unlock()
 
-	return generation, true, nil
+	return next, true, nil
 }
 
 func (w *Worker) ReleaseLease() *protocol.GUILeaseStatus {
@@ -571,16 +587,30 @@ func (w *Worker) Observe(params protocol.GUIObserveParams) (*protocol.GUIObserve
 	if err != nil {
 		return nil, nil, err
 	}
-	return w.captureForUsage(params, usageID, 0)
+	return w.captureForUsage(params, usageID, "", 0)
 }
 
-func (w *Worker) captureForUsage(params protocol.GUIObserveParams, usageID string, expectedWindow uintptr) (*protocol.GUIObserveResult, []byte, error) {
+func (w *Worker) checkCaptureLocked(usageID, epoch string) error {
+	if w.usageID != usageID || w.usageBlocked || w.heldLocked() {
+		return desktopUsageEnded()
+	}
+	if w.sessionEpoch != epoch {
+		return protocol.StaleGUIRefError("desktop session changed during capture", nil)
+	}
+	return nil
+}
+
+func (w *Worker) captureForUsage(params protocol.GUIObserveParams, usageID, epoch string, expectedWindow uintptr) (*protocol.GUIObserveResult, []byte, error) {
 	w.mu.Lock()
-	captureEpoch := w.sessionEpoch
-	stopped := w.usageID != usageID || w.usageBlocked || w.heldLocked()
+	// Only a fresh observation can adopt the current epoch. Polls and action
+	// follow-ups must stay in the epoch that started the request.
+	if epoch == "" {
+		epoch = w.sessionEpoch
+	}
+	err := w.checkCaptureLocked(usageID, epoch)
 	w.mu.Unlock()
-	if stopped {
-		return nil, nil, desktopUsageEnded()
+	if err != nil {
+		return nil, nil, err
 	}
 	capSnap, err := w.backend.Observe(params)
 	if err != nil {
@@ -591,29 +621,25 @@ func (w *Worker) captureForUsage(params protocol.GUIObserveParams, usageID strin
 		return nil, nil, protocol.StaleGUIRefError("the scoped window changed before follow-up capture", nil)
 	}
 
-	w.mu.Lock()
-	epoch := w.sessionEpoch
-	if w.usageID != usageID || w.usageBlocked || w.heldLocked() {
-		w.mu.Unlock()
-		return nil, nil, desktopUsageEnded()
+	var imgToken, imgHash string
+	if len(capSnap.ImageBytes) != 0 {
+		imgToken = "img-" + uuid.NewString()[:8]
+		imgHash = platform.SHA256Hex(capSnap.ImageBytes)
 	}
-	if epoch != captureEpoch {
+
+	w.mu.Lock()
+	if err := w.checkCaptureLocked(usageID, epoch); err != nil {
 		w.mu.Unlock()
-		return nil, nil, protocol.StaleGUIRefError("desktop session changed during capture", nil)
+		return nil, nil, err
 	}
 	mainControl := w.mainControlLocked()
-	leaseActive := w.leaseActive
+	leaseActive := w.leaseActive && w.leaseEpoch == epoch
 	overlayVisible := w.backend.OverlayVisible()
 	humanYielded := w.humanYielded
 
 	snapID := "snap-" + uuid.NewString()[:8]
 	if w.desktopMode() == "child" {
 		snapID = childPrefix + snapID
-	}
-	var imgToken, imgHash string
-	if len(capSnap.ImageBytes) != 0 {
-		imgToken = "img-" + uuid.NewString()[:8]
-		imgHash = platform.SHA256Hex(capSnap.ImageBytes)
 	}
 
 	if len(w.snapshots) >= 16 {
@@ -767,6 +793,7 @@ func (w *Worker) Act(params protocol.GUIActParams) (*protocol.GUIActResult, []by
 			if leaseErr != nil {
 				return nil, nil, leaseErr
 			}
+			w.markActionWindow(snap, 0, 0, false)
 			mechanism, err = w.backend.ActControl(snap, ctrl, params, checkLease)
 			if err != nil || (acquired && params.LeaseDurationMs <= 0) {
 				focusRestoreFailed = w.endLease(generation, "")
@@ -815,6 +842,7 @@ func (w *Worker) Act(params protocol.GUIActParams) (*protocol.GUIActResult, []by
 	if err != nil {
 		return nil, nil, err
 	}
+	w.markActionWindow(snap, screenX, screenY, input.X != nil)
 	var progress textInputProgress
 	w.mu.Lock()
 	progress.leaseExpires = w.leaseExpiresAt
@@ -942,7 +970,7 @@ func (w *Worker) finishAct(snap *StoredSnapshot, params protocol.GUIActParams, m
 		if observe.WindowTitle != "" {
 			window = snap.Captured.WindowHandle
 		}
-		obs, img, err := w.captureForUsage(observe, usageID, window)
+		obs, img, err := w.captureForUsage(observe, usageID, snap.SessionEpoch, window)
 		if err != nil {
 			res.Warning = strings.TrimSpace(res.Warning + " Follow-up capture failed: " + err.Error())
 		} else {
@@ -962,6 +990,7 @@ func (w *Worker) Wait(ctx context.Context, params protocol.GUIWaitParams) (*prot
 }
 
 func (w *Worker) wait(ctx context.Context, params protocol.GUIWaitParams) (*workerWaitResult, error) {
+	epoch := w.SessionEpoch()
 	if capability := w.captureCapability(); capability.State != protocol.CapAvailable {
 		return nil, protocol.CapabilityUnavailableError("gui_observe", capability)
 	}
@@ -987,7 +1016,7 @@ func (w *Worker) wait(ctx context.Context, params protocol.GUIWaitParams) (*work
 			UsageID:         params.UsageID,
 			WindowTitle:     params.WindowTitle,
 			IncludeControls: params.ControlName != "",
-		}, usageID, 0)
+		}, usageID, epoch, 0)
 		if err != nil {
 			var rpcErr *protocol.RPCError
 			if !errors.As(err, &rpcErr) || rpcErr.Code != protocol.ErrNotFound {
@@ -1014,10 +1043,10 @@ func (w *Worker) wait(ctx context.Context, params protocol.GUIWaitParams) (*work
 			}
 		}
 		w.mu.Lock()
-		ended := w.usageID != usageID || w.usageBlocked || w.heldLocked()
+		err = w.checkCaptureLocked(usageID, epoch)
 		w.mu.Unlock()
-		if ended {
-			return nil, desktopUsageEnded()
+		if err != nil {
+			return nil, err
 		}
 		if time.Now().After(deadline) {
 			return &workerWaitResult{}, nil

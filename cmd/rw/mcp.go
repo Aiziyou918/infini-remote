@@ -1189,7 +1189,7 @@ func mcpInstructions(disableGUI bool) string {
 	if disableGUI {
 		return base
 	}
-	return base + " (6) For remote desktop work, call remote_gui_observe first, prefer control_ref actions (set_text/invoke) before allow_real_input=true, and call remote_gui_lease (action=end_use) with usage_id when done." + windowsGUIInstructions + imageFallbackInstructions
+	return base + " (6) For remote desktop work, call remote_gui_observe first. Prefer window_title and include_controls=true for control_ref actions (set_text/invoke) before allow_real_input=true. On macOS, use format=jpeg and max_width=1024 for routine window checks. Use observe_after=true when you need fresh refs for the next step. Stop on pause or takeover and wait for local resume. Call remote_gui_lease (action=end_use) with usage_id when done." + windowsGUIInstructions + imageFallbackInstructions
 }
 
 func validateMCPArgumentTypes(name string, args map[string]any) error {
@@ -1388,7 +1388,7 @@ func mcpToolDefinitions() []map[string]any {
 			"host":                 hostProp,
 			"usage_id":             str,
 			"window_title":         prop("string", "Window title substring; omit for full desktop"),
-			"include_controls":     prop("boolean", "Include accessible control refs"),
+			"include_controls":     prop("boolean", "Return accessible control refs and readable values. On macOS, use Accessibility refs with invoke or set_text to avoid pointer input."),
 			"include_image_base64": map[string]any{"type": "boolean", "default": false, "description": "Also put image_base64 in the JSON text for clients without ImageContent. Defaults to JPEG at up to 1024 px. The image may be compressed or resized. Check controls_truncated."},
 			"quality":              map[string]any{"type": "integer", "minimum": 1, "maximum": 100, "description": "JPEG quality from 1 to 100, default 75. May be reduced to fit the inline text budget."},
 			"max_width":            num,
@@ -1406,7 +1406,7 @@ func mcpToolDefinitions() []map[string]any {
 			"text":              str,
 			"keys":              prop("string", "Shortcut combo, e.g. Ctrl+S or Command+S"),
 			"allow_real_input":  prop("boolean", "Request a short input lease. On the Windows main desktop use only when necessary and a fresh observation reports main_control_allowed=true."),
-			"observe_after":     bl,
+			"observe_after":     prop("boolean", "Include a fresh snapshot and updated refs in observed_after for the next step. Check warning if absent."),
 			"lease_duration_ms": num,
 			"scroll_delta":      num,
 		}, "host", "snapshot_id", "action")},

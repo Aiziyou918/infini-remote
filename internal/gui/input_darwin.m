@@ -92,6 +92,16 @@ int ir_foreground_keeps_display_awake(void) {
     }
 }
 
+// Accessibility can activate a local button without a physical input event.
+// Fence native posting immediately, before Go tears down the lease.
+int ir_interrupt_input(void) {
+    int state = atomic_load(&monitorState);
+    while (state == IR_MONITOR_ACTIVE || state == IR_MONITOR_RESTORING) {
+        if (atomic_compare_exchange_strong(&monitorState, &state, IR_MONITOR_HUMAN)) return 1;
+    }
+    return 0;
+}
+
 static CGEventRef observeEvent(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *context) {
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
         int previous = atomic_exchange(&monitorState, IR_MONITOR_FAILED);
@@ -105,13 +115,7 @@ static CGEventRef observeEvent(CGEventTapProxy proxy, CGEventType type, CGEventR
         return event;
     }
     atomic_store(&lastInput, uptimeNanos());
-    int state = atomic_load(&monitorState);
-    while (state == IR_MONITOR_ACTIVE || state == IR_MONITOR_RESTORING) {
-        if (atomic_compare_exchange_strong(&monitorState, &state, IR_MONITOR_HUMAN)) {
-            if (yieldHandle != 0) irDarwinInputYield(yieldHandle, IR_MONITOR_HUMAN);
-            break;
-        }
-    }
+    if (ir_interrupt_input() && yieldHandle != 0) irDarwinInputYield(yieldHandle, IR_MONITOR_HUMAN);
     return event;
 }
 

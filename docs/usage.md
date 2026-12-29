@@ -40,6 +40,8 @@ macOS 锁屏时暂停截图和输入。安全输入开启时暂停远程键鼠�
 
 ## 观察窗口和接管
 
+`rw gui observe` 默认读取控件并使用 PNG。日常检查可加 `--format jpeg --max-width 1024 --quality 75`，只需要画面时加 `--controls=false`。在 `rw --json gui act` 后加 `--observe-after` 可以在同一次调用中取得 `observed_after`，下一步使用其中的新快照 ID 和控件引用。macOS 上可点目标窗口旁的「暂停 Agent」，再在本机提示条继续。详见[窗口标记与辅助功能操作示例](mac-desktop.md#减少等待和鼠标操作)。
+
 调用 `rw gui observe <host> --window '<窗口标题>' --out <local_path>` 获取窗口截图和可访问控件。省略 `--window` 会按桌面排列合成所有显示器的截图。macOS 和 Windows 使用相同的桌面提示文案、租约倒计时和「结束」按钮。操作前等待桌面空闲，租约期间检测到真人输入会终止操作并使旧快照失效。macOS 键盘快捷键可用 `Command+S` 等组合，坐标操作会重新核对目标窗口和附近像素。多行键盘输入需要可验证的多行文本区，逐次确认输入的文字和换行。`maximize` 填满窗口所在显示器的可用区域，`restore` 可还原最小化的窗口或恢复本次桌面工作进程记录的最大化前位置和大小。
 
 首次 `rw gui observe <host>` 会显示桌面使用提示。可以用 `rw gui begin <host>` 显式开始，用 `rw gui end <host> --usage-id <id>` 结束。真人从桌面提示上结束使用后，需要重新执行 `begin` 才能继续观察。

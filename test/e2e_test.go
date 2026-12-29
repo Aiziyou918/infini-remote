@@ -191,7 +191,7 @@ func TestEndToEndEditBuildRecoverArtifact(t *testing.T) {
 	if out, err := exec.Command(rwBin, "run", "--help").CombinedOutput(); err != nil || strings.Contains(string(out), "E_INTERNAL") {
 		t.Fatalf("rw run --help failed: err=%v out=%s", err, string(out))
 	}
-	badGUI := runRWJSON(t, rwBin, directCmd, "gui", "observe", "local", "--max-width", "800")
+	badGUI := runRWJSON(t, rwBin, directCmd, "gui", "observe", "local", "--unknown-flag", "800")
 	if badGUI["ok"] != false || badGUI["error"].(map[string]any)["code"] != "E_INVALID_PARAMS" {
 		t.Fatalf("expected E_INVALID_PARAMS on unknown gui observe flag, got %+v", badGUI)
 	}
