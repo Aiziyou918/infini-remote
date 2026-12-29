@@ -95,7 +95,7 @@ struct ir_window_placement {
 int ir_ax_trusted(void);
 struct ir_capture_result ir_ax_find_window(const char *title);
 char *ir_ax_controls(struct ir_target_window target, const char *title);
-enum ir_action_status ir_ax_apply(struct ir_target_window target, const char *title, const char *reference, enum ir_ax_action action, const char *text, int apply);
+enum ir_action_status ir_ax_apply(struct ir_target_window target, const char *title, const char *reference, enum ir_ax_action action, const char *text, int apply, uintptr_t guard);
 enum ir_action_status ir_ax_window_action(struct ir_target_window target, const char *title, int maximize, int apply,
                                          struct ir_window_placement *placement);
 int ir_window_valid(struct ir_target_window target);

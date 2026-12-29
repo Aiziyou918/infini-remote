@@ -22,13 +22,8 @@ func (*darwinBackend) controlsCapability(input bool) protocol.CapabilityStatus {
 	if C.ir_ax_trusted() == 0 {
 		return protocol.CapabilityStatus{State: protocol.CapPermissionRequired, Reason: "allow the worker under Privacy & Security > Accessibility"}
 	}
-	if input {
-		if C.ir_secure_input_enabled() != 0 {
-			return protocol.CapabilityStatus{State: protocol.CapSessionUnavailable, Reason: "macOS Secure Event Input is active"}
-		}
-		if C.ir_input_permissions()&C.IR_LISTEN_PERMISSION == 0 {
-			return protocol.CapabilityStatus{State: protocol.CapPermissionRequired, Reason: "allow Input Monitoring so local input can interrupt Accessibility actions"}
-		}
+	if input && C.ir_secure_input_enabled() != 0 {
+		return protocol.CapabilityStatus{State: protocol.CapSessionUnavailable, Reason: "macOS Secure Event Input is active"}
 	}
 	return protocol.CapabilityStatus{State: protocol.CapAvailable, Reason: "macOS Accessibility controls are available without screenshots"}
 }

@@ -209,7 +209,7 @@ func (b *darwinBackend) ValidateControl(snap *StoredSnapshot, params protocol.GU
 			break
 		}
 	}
-	err := b.axAction(snap, control, params, false)
+	err := b.axAction(snap, control, params, nil)
 	if params.AllowRealInput && params.ControlRef != "" && (params.Action == "click" || params.Action == "invoke" || params.Action == "type") {
 		// Let the shared worker select coordinate fallback when AX has no matching action.
 		if rpc, ok := err.(*protocol.RPCError); ok && rpc.Code == protocol.ErrCapabilityUnavailable && rpc.Details["state"] == protocol.CapUnsupported {
@@ -219,7 +219,18 @@ func (b *darwinBackend) ValidateControl(snap *StoredSnapshot, params protocol.GU
 	return err
 }
 
-func (b *darwinBackend) axAction(snap *StoredSnapshot, ctrl *StoredControl, params protocol.GUIActParams, apply bool) error {
+//export irDarwinControlAllowed
+func irDarwinControlAllowed(handle C.uintptr_t) C.int {
+	if cgo.Handle(handle).Value().(func() bool)() {
+		return 1
+	}
+	return 0
+}
+
+// A nil guard only validates the provider. A direct call checks consent
+// synchronously from Objective-C, after the potentially slow AX traversal.
+func (b *darwinBackend) axAction(snap *StoredSnapshot, ctrl *StoredControl, params protocol.GUIActParams, guard func() error) error {
+	apply := guard != nil
 	if params.Action == "restore" || params.Action == "maximize" {
 		return b.macWindowAction(snap.Captured, params.Action == "maximize", apply)
 	}
@@ -247,7 +258,23 @@ func (b *darwinBackend) axAction(snap *StoredSnapshot, ctrl *StoredControl, para
 	if apply {
 		perform = 1
 	}
-	return b.macActionError(C.ir_ax_apply(macTarget(snap.Captured), title, reference, action, content, perform))
+	var handle cgo.Handle
+	var stopped error
+	if apply && directControl(params) {
+		handle = cgo.NewHandle(func() bool {
+			stopped = guard()
+			return stopped == nil
+		})
+		defer handle.Delete()
+	}
+	status := C.ir_ax_apply(macTarget(snap.Captured), title, reference, action, content, perform, C.uintptr_t(handle))
+	if stopped != nil {
+		return stopped
+	}
+	if status == C.IR_ACTION_PERMISSION && directControl(params) {
+		return protocol.CapabilityUnavailableError("gui_controls_input", b.controlsCapability(true))
+	}
+	return b.macActionError(status)
 }
 
 type macWindowKey struct {
@@ -284,32 +311,41 @@ func (b *darwinBackend) macWindowAction(snap *CapturedSnapshot, maximize, apply 
 	return nil
 }
 
-func (b *darwinBackend) ActControl(snap *StoredSnapshot, ctrl *StoredControl, params protocol.GUIActParams, checkLease func() error) (string, error) {
-	if checkLease != nil {
-		if err := macInputGuard(checkLease); err != nil {
-			return "", err
+func (b *darwinBackend) ActControl(snap *StoredSnapshot, ctrl *StoredControl, params protocol.GUIActParams, check func() error) (string, error) {
+	if check == nil {
+		return "", macUnsupported("unsupported control action")
+	}
+	guard := func() error { return macInputGuard(check) }
+	if directControl(params) {
+		guard = func() error {
+			if err := macSessionInputAllowed(); err != nil {
+				return err
+			}
+			if uint64(C.ir_desktop_generation()) != snap.Captured.macGeneration || C.ir_usage_visible() == 0 {
+				return protocol.StaleGUIRefError("macOS desktop or use notice changed", nil)
+			}
+			return check()
 		}
+	}
+	if err := guard(); err != nil {
+		return "", err
 	}
 	if params.Action == "restore" || params.Action == "maximize" {
-		return "window_api", b.axAction(snap, ctrl, params, true)
+		return "window_api", b.axAction(snap, ctrl, params, guard)
 	}
-	var changes <-chan struct{}
-	if checkLease != nil {
-		var stop func()
-		changes, stop = b.watchDesktopChanges(snap.Captured.WindowProcessID)
-		defer stop()
-		if err := macInputGuard(checkLease); err != nil {
-			return "", err
-		}
-		takeMacChange(changes)
+	changes, stop := b.watchDesktopChanges(snap.Captured.WindowProcessID)
+	defer stop()
+	if err := guard(); err != nil {
+		return "", err
 	}
-	err := b.axAction(snap, ctrl, params, true)
+	takeMacChange(changes)
+	err := b.axAction(snap, ctrl, params, guard)
 	if err == nil {
 		settle := 200 * time.Millisecond
 		if params.Action == "type" || params.Action == "set_text" {
 			settle = 50 * time.Millisecond
 		}
-		_, err = waitForMacInput(checkLease, macQuietAfterChange(changes), settle)
+		_, err = waitForMacCondition(guard, macQuietAfterChange(changes), settle)
 		err = partialGUIError(err, "the macOS control action was submitted before the desktop was interrupted", nil)
 	}
 	return "control_api", err
@@ -317,7 +353,8 @@ func (b *darwinBackend) ActControl(snap *StoredSnapshot, ctrl *StoredControl, pa
 
 func (b *darwinBackend) WaitForIdle(checkUse func() error) error {
 	if C.ir_start_input_monitor() == 0 {
-		return macBusy()
+		return protocol.NewError(protocol.ErrCapabilityUnavailable, true, protocol.SideEffectNone,
+			"macOS could not start the input monitor", "Check Input Monitoring permission and desktop session availability.", nil)
 	}
 	deadline := time.Now().Add(3 * time.Second)
 	for {
@@ -329,9 +366,15 @@ func (b *darwinBackend) WaitForIdle(checkUse func() error) error {
 			b.StopLeaseMonitor()
 			return err
 		}
-		if C.ir_get_monitor_state() != C.IR_MONITOR_WAITING || !time.Now().Before(deadline) {
+		if C.ir_get_monitor_state() != C.IR_MONITOR_WAITING {
 			b.StopLeaseMonitor()
 			return macBusy()
+		}
+		if !time.Now().Before(deadline) {
+			b.StopLeaseMonitor()
+			return protocol.NewError(protocol.ErrCapabilityUnavailable, true, protocol.SideEffectNone,
+				"macOS keyboard or pointer did not stay idle for two seconds",
+				"Prefer a control_ref action or wait for input to stop before requesting desktop control.", nil)
 		}
 		if C.ir_input_idle() != 0 {
 			return nil
@@ -951,9 +994,13 @@ func awaitMacFocus(target C.struct_ir_target_window, title *C.char, checkLease f
 }
 
 func waitForMacInput(checkLease func() error, ready func() bool, duration time.Duration) (bool, error) {
+	return waitForMacCondition(func() error { return macInputGuard(checkLease) }, ready, duration)
+}
+
+func waitForMacCondition(guard func() error, ready func() bool, duration time.Duration) (bool, error) {
 	deadline := time.Now().Add(duration)
 	for {
-		if err := macInputGuard(checkLease); err != nil {
+		if err := guard(); err != nil {
 			return false, err
 		}
 		if ready != nil && ready() {

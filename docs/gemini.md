@@ -34,7 +34,7 @@
 
 **网页任务**先看 `provider`。Ego 和 Chrome 返回 `page_id`，用 `read` 获取新引用，完成后关闭自己的网页。`screen` 可能返回整个桌面画面，`navigation_pending=true` 表示尚未发起导航。不要在用户拒绝、接管或投递结果不明后换一种方式重放。详见[浏览器选择和权限](usage.md#自动选择浏览器)。
 
-**Mac 应用**优先传 `window_title` 和 `controls_only=true`。只读控件需要辅助功能，使用 `invoke` 和 `set_text` 还需输入监控。需要图片时另行授权录屏。[菜单栏 App](mac-app.md) 可以检查权限、暂停和继续。多个稳定字段可[批量填写](usage.md#在同一快照上批量操作)，用 `observe_after=true` 获取一次最终观察。等待异步弹窗时，macOS 会根据通知提前复查。
+**Mac 应用**优先传 `window_title` 和 `controls_only=true`。读取控件、直接执行 `invoke` 和 `set_text` 只需辅助功能，无需等待桌面空闲。需要图片时另行授权录屏。[菜单栏 App](mac-app.md) 可以检查权限、暂停和继续。多个稳定字段可[批量填写](usage.md#在同一快照上批量操作)，用 `observe_after=true` 获取一次最终观察。等待异步弹窗时，macOS 会根据通知提前复查。
 
 **Windows 主桌面**默认允许 Agent 自动选择操作方式。优先用文件接口、后台网页和控件填值。主桌面已有程序必须使用键鼠时，先用 `remote_gui_observe` 观察目标窗口，确认返回 `main_control_allowed=true` 后再用 `allow_real_input=true` 操作，无需逐次确认。用户切换到「仅后台」时应停止键鼠操作。只有目标应用运行在独立桌面中时才使用 `desktop=child`。参阅 [Windows 桌面和浏览器操作](windows-background.md)。
 

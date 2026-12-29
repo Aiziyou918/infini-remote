@@ -124,7 +124,7 @@ func (w *Worker) browserScreen(ctx context.Context, p protocol.BrowserParams) (*
 	if err := preflight(); err != nil {
 		return nil, err
 	}
-	generation, acquired, err := w.acquireLease(ctx, protocol.GUILeaseParams{UsageID: id}, false, preflight)
+	generation, acquired, err := w.acquireLease(ctx, protocol.GUILeaseParams{UsageID: id}, preflight)
 	if err != nil {
 		return nil, err
 	}

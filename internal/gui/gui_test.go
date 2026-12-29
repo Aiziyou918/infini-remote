@@ -138,7 +138,7 @@ func (m *mockGUIBackend) ActControl(snap *StoredSnapshot, ctrl *StoredControl, p
 	return "control_api", nil
 }
 
-func TestWindowAndInvokeActionsRequireQuietDesktop(t *testing.T) {
+func TestOnlyWindowAndPhysicalActionsRequireQuietDesktop(t *testing.T) {
 	backend := &mockGUIBackend{recentInput: true}
 	worker := NewWorker(backend, nil)
 	t.Cleanup(func() { worker.endUsage("", false) })
@@ -151,14 +151,23 @@ func TestWindowAndInvokeActionsRequireQuietDesktop(t *testing.T) {
 		return result
 	}
 	snap := observe()
-	// Control writes (such as Win11 Notepad set_text) can move foreground focus and must wait for a quiet desktop.
-	if _, _, err := worker.Act(protocol.GUIActParams{SnapshotID: snap.SnapshotID, ControlRef: "c1", Action: "set_text", Text: "value"}); err == nil ||
-		backend.controlText != "" || backend.leaseStarts != 0 {
-		t.Fatalf("busy desktop allowed control set_text: text=%q starts=%d err=%v", backend.controlText, backend.leaseStarts, err)
+	for _, action := range []string{"set_text", "invoke", "click", "type"} {
+		p := protocol.GUIActParams{SnapshotID: snap.SnapshotID, ControlRef: "c1", Action: action, AllowRealInput: true}
+		if action == "set_text" || action == "type" {
+			p.Text = "value"
+		}
+		got, _, err := worker.Act(p)
+		if err != nil || !got.Delivered || got.UsedRealInput || backend.leaseStarts != 0 || worker.Status().Active {
+			t.Fatalf("busy desktop blocked direct %s or took input: %+v %v", action, got, err)
+		}
 	}
-	if _, _, err := worker.Act(protocol.GUIActParams{SnapshotID: snap.SnapshotID, ControlRef: "c1", Action: "invoke", AllowRealInput: true}); err == nil ||
-		backend.invocations != 0 || backend.leaseStarts != 0 {
-		t.Fatalf("busy desktop invoked a control or attempted physical fallback: %v", err)
+	if backend.controlText != "value" || backend.invocations != 3 {
+		t.Fatal("direct provider was not called")
+	}
+	for _, action := range []string{"focus", "maximize", "key"} {
+		if _, _, err := worker.Act(protocol.GUIActParams{SnapshotID: snap.SnapshotID, Action: action}); err == nil || backend.leaseStarts != 0 {
+			t.Fatalf("busy desktop allowed %s", action)
+		}
 	}
 	backend.windowMinimized = true
 	snap = observe()
@@ -180,16 +189,7 @@ func TestWindowAndInvokeActionsRequireQuietDesktop(t *testing.T) {
 		!result.FocusRestoreFailed || result.Warning == "" {
 		t.Fatalf("quiet desktop restore did not report focus restoration failure: %+v, %v", result, err)
 	}
-	backend.focusRestoreFailed = false
-	snap = observe()
-	if result, _, err := worker.Act(protocol.GUIActParams{SnapshotID: snap.SnapshotID, ControlRef: "c1", Action: "set_text", Text: "value"}); err != nil ||
-		result.UsedRealInput || backend.controlText != "value" || worker.Status().Active || backend.leaseStarts != 2 || result.FocusRestoreFailed {
-		t.Fatalf("quiet set_text did not use and release its protected lease: %+v, %v", result, err)
-	}
-	if result, _, err := worker.Act(protocol.GUIActParams{SnapshotID: snap.SnapshotID, ControlRef: "c1", Action: "invoke"}); err != nil || result.UsedRealInput ||
-		worker.Status().Active || backend.leaseStarts != 3 || backend.invocations != 2 {
-		t.Fatalf("quiet invocation did not use and release its protected lease: %+v, %v", result, err)
-	}
+
 }
 
 func TestInvokesCanShareLeaseUntilRelease(t *testing.T) {
@@ -505,8 +505,8 @@ func TestGUILeasePreflightExpiryAndRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := worker.Act(protocol.GUIActParams{SnapshotID: current.SnapshotID, Action: "set_text", ControlRef: "c1", Text: "updated"}); err == nil {
-		t.Fatal("control set_text ran while the human was still active")
+	if _, _, err := worker.Act(protocol.GUIActParams{SnapshotID: current.SnapshotID, Action: "set_text", ControlRef: "c1", Text: "updated"}); err != nil || backend.controlText != "updated" {
+		t.Fatalf("fresh direct control incorrectly waited for idle: %v", err)
 	}
 	click.SnapshotID = current.SnapshotID
 	click.LeaseDurationMs = 0

@@ -53,8 +53,7 @@ func validateBatchTarget(s *StoredSnapshot, a protocol.GUIActParams, background,
 			return err
 		}
 	}
-	if background && !(mainControl && a.AllowRealInput) &&
-		(a.Action != "set_text" || a.ControlRef == "" || a.AllowRealInput || a.LeaseDurationMs != 0) {
+	if background && !(mainControl && (a.AllowRealInput || directControl(a))) && !backgroundValueOnly(a) {
 		return backgroundInputDenied()
 	}
 	if a.ControlRef != "" && !slices.ContainsFunc(s.Captured.Controls, func(c StoredControl) bool {

@@ -49,6 +49,19 @@ static AXUIElementRef mockApplication(pid_t pid) {
     return (__bridge_retained AXUIElementRef)@{@"AXWindows": windowsByPID[@(pid)] ?: @[]};
 }
 
+static NSDictionary *testInfo;
+static int writes;
+static AXError setValue(AXUIElementRef item, CFStringRef attribute, CFTypeRef value) {
+    assert(CFEqual(attribute, kAXValueAttribute));
+    ((__bridge NSMutableDictionary *)item)[@"AXValue"] = (__bridge id)value;
+    writes++;
+    return kAXErrorSuccess;
+}
+
+#define AXIsProcessTrusted() true
+#define CGWindowListCopyWindowInfo(options, number) ((__bridge_retained CFArrayRef)@[testInfo])
+#define AXUIElementIsAttributeSettable(item, attr, out) (*(out) = true, kAXErrorSuccess)
+#define AXUIElementSetAttributeValue setValue
 #define AXUIElementCreateApplication mockApplication
 #define AXUIElementCopyMultipleAttributeValues readBatch
 #define AXUIElementCopyAttributeValue readSingle
@@ -57,6 +70,7 @@ static AXUIElementRef mockApplication(pid_t pid) {
 
 enum ir_monitor_state ir_get_monitor_state(void) { abort(); }
 void ir_note_activation(int pid) { abort(); }
+int irDarwinControlAllowed(uintptr_t handle) { return handle == 1; }
 
 static NSArray *visit(NSDictionary *root) {
     NSMutableArray *controls = [NSMutableArray array];
@@ -145,10 +159,33 @@ int main(void) {
 
         NSData *json = [NSJSONSerialization dataWithJSONObject:normal[0] options:0 error:NULL];
         NSString *ref = [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
-        assert(resolveControl(root, ref.UTF8String) == field);
+        assert(resolveControl(root, ref.UTF8String, YES) == field);
+        field[@"AXValue"] = @"new local draft";
+        assert(!resolveControl(root, ref.UTF8String, YES));
+        assert(resolveControl(root, ref.UTF8String, NO) == field);
+        field[@"AXValue"] = @"normal";
         field[@"AXTitle"] = @"changed";
-        assert(!resolveControl(root, ref.UTF8String));
+        assert(!resolveControl(root, ref.UTF8String, NO));
         field[@"AXTitle"] = NSNull.null;
+
+        // Neither a successful direct write nor a last-moment pause may
+        // enter the physical monitor or activate a window (both abort above).
+        pid_t pid = getpid() + 1;
+        CGRect rect = CGRectMake(0, 0, 300, 300);
+        NSMutableDictionary *info = [visibleWindow(pid, 17, rect) mutableCopy];
+        info[(__bridge NSString *)kCGWindowIsOnscreen] = @YES;
+        testInfo = info;
+        NSMutableDictionary *window = [axWindowNode(@"Test", rect, NO) mutableCopy];
+        window[@"AXChildren"] = root[@"AXChildren"];
+        windowsByPID = @{@(pid): @[window]};
+        struct ir_target_window target = {17, pid, 0, 0, 300, 300};
+        assert(ir_ax_apply(target, "Test", ref.UTF8String, IR_AX_SET_TEXT, "blocked", 1, 2) == IR_ACTION_BUSY);
+        assert(writes == 0);
+        assert(ir_ax_apply(target, "Test", ref.UTF8String, IR_AX_SET_TEXT, "saved", 1, 1) == IR_ACTION_OK);
+        assert(writes == 1 && [field[@"AXValue"] isEqual:@"saved"]);
+        assert(ir_ax_apply(target, "Test", ref.UTF8String, IR_AX_SET_TEXT, "stale", 1, 1) == IR_ACTION_STALE);
+        assert(writes == 1);
+        field[@"AXValue"] = @"normal";
 
         batchStatus = kAXErrorNotImplemented;
         assert([visit(root) isEqual:normal] && values == 1);

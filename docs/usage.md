@@ -61,9 +61,9 @@ macOS 14 或更新版本的原生 worker 默认使用独立桌面（`isolated`�
 
 用 `./scripts/build-mac-app.sh` 构建[菜单栏 App](mac-app.md)。构建不会改动已有登记。把 App 放到固定路径后，登记和连接均使用 App 内的 `Contents/MacOS/rwd`。默认临时签名可能导致更新后需要重新授权。频繁更新时，可用 `MAC_SIGN_IDENTITY` 指定同一签名身份，并通过 `codesign -d -r-` 比较签名要求。[Apple 代码签名说明](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements/)
 
-只检查原生应用控件时用 `rw --json gui observe <host> --window '窗口标题' --controls-only`。读取只需「辅助功能」，执行 `invoke` 或 `set_text` 还需「输入监控」。这条路径不请求截图，也不接受坐标或图像选项。查看[纯控件模式和事件等待](mac-desktop.md#减少等待和鼠标操作)。
+只检查原生应用控件时用 `rw --json gui observe <host> --window '窗口标题' --controls-only`。读取控件和直接执行 `invoke` 或 `set_text` 只需「辅助功能」。这条路径不请求截图，也不接受坐标或图像选项。查看[纯控件模式和事件等待](mac-desktop.md#减少等待和鼠标操作)。
 
-macOS 锁屏时暂停截图和输入。安全输入开启时暂停远程键鼠输入。切换离开全屏前台窗口需要桌面空闲至少五分钟，可通过桌面工作进程的 `RW_GUI_FULLSCREEN_IDLE_SECONDS` 调整。前台应用请求保持显示器唤醒时，远程桌面操作会暂停。
+macOS 锁屏时暂停截图和输入。安全输入开启时暂停远程键鼠输入。切换离开全屏前台窗口需要桌面空闲至少五分钟，可通过桌面工作进程的 `RW_GUI_FULLSCREEN_IDLE_SECONDS` 调整。前台应用请求保持显示器唤醒时，需申请键鼠控制的操作会暂停。
 
 使用 launchd 用户服务托管 macOS 的 `rwd serve` 时，可在服务环境里把 `RWD_LAUNCHD_LABEL` 设为该服务的标签。`rw doctor` 核对服务的 PID 与当前服务器一致后，才会报告该托管模式支持 SSH 断线后的任务存活。macOS SSH 回归可通过 `RW_SSH_MACOS`、`RW_SSH_MACOS_RWD` 和 `RW_SSH_MACOS_STATE_DIR` 指定测试实例。设置 `RW_SSH_MACOS_WINDOW` 可额外测试指定窗口的截图。
 
@@ -71,7 +71,7 @@ macOS 锁屏时暂停截图和输入。安全输入开启时暂停远程键鼠�
 
 `rw gui observe` 默认读取控件并使用 PNG。日常检查可加 `--format jpeg --max-width 1024 --quality 75`，只需要画面时加 `--controls=false`。在 `rw --json gui act` 后加 `--observe-after` 可以在同一次调用中取得 `observed_after`，下一步使用其中的新快照 ID 和控件引用。macOS 上可点目标窗口旁的「暂停 Agent」，装有菜单栏 App 时也可按 **⌃⌥⌘P**。只有本机提示条或菜单能继续。详见[窗口标记与辅助功能操作示例](mac-desktop.md#减少等待和鼠标操作)。
 
-调用 `rw gui observe <host> --window '<窗口标题>' --out <local_path>` 获取窗口截图和可访问控件。省略 `--window` 会按桌面排列合成所有显示器的截图。macOS 和 Windows 使用相同的桌面提示文案、租约倒计时和「结束」按钮。操作前等待桌面空闲，租约期间检测到真人输入会终止操作并使旧快照失效。macOS 键盘快捷键可用 `Command+S` 等组合，坐标操作会重新核对目标窗口和附近像素。多行键盘输入需要可验证的多行文本区，逐次确认输入的文字和换行。`maximize` 填满窗口所在显示器的可用区域，`restore` 可还原最小化的窗口或恢复本次桌面工作进程记录的最大化前位置和大小。
+调用 `rw gui observe <host> --window '<窗口标题>' --out <local_path>` 获取窗口截图和可访问控件。省略 `--window` 会按桌面排列合成所有显示器的截图。macOS 和 Windows 使用相同的桌面提示文案、租约倒计时和「结束」按钮。使用真实键鼠、激活或调整窗口、显式申请输入租约时，先等待桌面空闲。租约期间检测到真人输入会终止操作并使旧快照失效。macOS 键盘快捷键可用 `Command+S` 等组合，坐标操作会重新核对目标窗口和附近像素。多行键盘输入需要可验证的多行文本区，逐次确认输入的文字和换行。`maximize` 填满窗口所在显示器的可用区域，`restore` 可还原最小化的窗口或恢复本次桌面工作进程记录的最大化前位置和大小。
 
 等待已知窗口或控件时，用 `rw --json gui wait <host> --window '标题' --control '控件名' --timeout-ms 10000 --poll-ms 250`。MCP 使用 `remote_gui_wait` 的 `window_title`、`control_name`、`timeout_ms`、`poll_ms`。匹配时使用 `snapshot`，超时返回 `matched: false`。macOS 支持 `--controls-only`，有通知时会提前复查。等待控件检查名称，若需确认值或可用状态，另查返回的控件字段。
 
@@ -80,6 +80,10 @@ macOS 锁屏时暂停截图和输入。安全输入开启时暂停远程键鼠�
 在提示条上点「旁观」可展开只读预览，点「静默」收起。拖动标题可移位，拖动右下角可调整预览大小。点「暂停」或「接管」会停止更新画面并使旧快照失效。只有在该桌面点「继续」或「交还」后，Agent 才能重新观察。点「结束」可随时终止本次使用。用 `rw gui status <host>` 查看当前模式。独立会话内的提示条只在该会话中显示。详见 [Windows 后台操作](windows-background.md) 和 [macOS 独立桌面](mac-desktop.md)。
 
 如果 MCP 客户端看不到图片块，调用 `remote_gui_observe` 时可传 `{"window_title":"目标窗口标题","include_image_base64":true,"format":"jpeg","max_width":1024,"quality":75}`。在可信的本地环境把返回文本中的 `image_base64` 解码成临时 JPEG 后查看。图片块仍保留，默认不在文本里重复图片。JPEG 质量可设为 1 到 100。开启文本回传时，截图最多 150 KiB，必要时会降低质量或缩小尺寸。坐标以实际返回的 `image_width` 和 `image_height` 为准。如果出现 `controls_truncated`，关闭文本图片回传再读完整控件树。截图包含敏感信息时不要将 Base64 写入日志或发到外部解码网站。
+
+直接调用控件时，传入 `control_ref` 并省略 `lease_duration_ms`。macOS AX 和 Windows 自动模式下的控件调用不会申请输入租约或主动切换前台。带截图的控件引用也适用。目标应用自身仍可能打开对话框或改变焦点。要中止控件操作，请用本机「暂停」或「接管」。
+
+单击或输入操作只有在允许 `allow_real_input` 且控件不支持所请求的操作、确认尚未提交时，才可回退到真实键鼠。回退时重新检查权限和空闲状态。`set_text` 和纯控件快照始终禁止坐标回退。
 
 ## 在同一快照上批量操作
 

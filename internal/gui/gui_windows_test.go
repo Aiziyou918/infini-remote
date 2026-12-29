@@ -1149,7 +1149,7 @@ func TestWindowsNativeAutomationAndForegroundGuard(t *testing.T) {
 	if _, err := backend.ActControl(snapshot, edit, protocol.GUIActParams{Action: "set_text", Text: "no lease"}, nil); !errors.As(err, &rpcErr) || rpcErr.Code != protocol.ErrStaleGUIRef {
 		t.Fatalf("protected set_text ran without an active lease: %v", err)
 	}
-	mechanism, err := backend.actControl(snapshot, edit, protocol.GUIActParams{Action: "set_text", Text: "中文 UIA"}, func() error { return nil })
+	mechanism, err := backend.ActControl(snapshot, edit, protocol.GUIActParams{Action: "set_text", ControlRef: edit.Public.Ref, Text: "中文 UIA"}, func() error { return nil })
 	if err != nil || mechanism != "ui_automation" || getControlTextSafe(fixtureWindow.edit) != "中文 UIA" {
 		t.Fatalf("UI Automation set and readback failed: %s, %v", mechanism, err)
 	}

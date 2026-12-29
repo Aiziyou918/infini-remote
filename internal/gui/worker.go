@@ -513,14 +513,14 @@ func (w *Worker) AcquireLease(params protocol.GUILeaseParams) (*protocol.GUILeas
 			return nil, err
 		}
 	}
-	_, _, err = w.acquireLease(context.Background(), params, false, validate)
+	_, _, err = w.acquireLease(context.Background(), params, validate)
 	if err != nil {
 		return nil, err
 	}
 	return w.Status(), nil
 }
 
-func (w *Worker) acquireLease(ctx context.Context, params protocol.GUILeaseParams, controlsOnly bool, preflight func() error) (generation uint64, acquired bool, err error) {
+func (w *Worker) acquireLease(ctx context.Context, params protocol.GUILeaseParams, preflight func() error) (generation uint64, acquired bool, err error) {
 	w.leaseMu.Lock()
 	defer w.leaseMu.Unlock()
 	w.mu.Lock()
@@ -542,7 +542,7 @@ func (w *Worker) acquireLease(ctx context.Context, params protocol.GUILeaseParam
 		// A local resume can race the previous lease's asynchronous cleanup.
 		w.stopLease(current, "")
 	}
-	if err := w.checkActionCapability(controlsOnly); err != nil {
+	if err := w.checkInputCapability(); err != nil {
 		return 0, false, err
 	}
 	checkUse := func() error {
@@ -796,7 +796,12 @@ func (w *Worker) actLocked(ctx context.Context, params protocol.GUIActParams) (*
 			return nil, nil, err
 		}
 	}
-	if err := w.checkActionCapability(snap.observeParams.ControlsOnly); err != nil {
+	direct := directControl(params)
+	if direct {
+		if err := w.checkControlCapability(); err != nil {
+			return nil, nil, err
+		}
+	} else if err := w.checkInputCapability(); err != nil {
 		return nil, nil, err
 	}
 	if _, err := w.useDesktop(usageID, false); err != nil {
@@ -806,30 +811,36 @@ func (w *Worker) actLocked(ctx context.Context, params protocol.GUIActParams) (*
 		return nil, nil, err
 	}
 
-	// An ordinary set_text stays on the focus-free path in automatic mode.
-	// No other operation gets an input lease without explicit tool opt-in.
-	if w.desktopMode() == "background" && !(mainControl && params.AllowRealInput) {
+	// Recheck local consent after native control lookup, immediately before
+	// submission. No keyboard/mouse monitor is needed to enforce this fence.
+	checkUse := func() error {
+		if err := checkActionContext(ctx); err != nil {
+			return err
+		}
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if w.usageBlocked || w.heldLocked() || usageID != w.usageID {
+			return desktopUsageEnded()
+		}
+		if epoch != w.sessionEpoch || w.snapshots[snap.ID] != snap {
+			return protocol.StaleGUIRefError("desktop or snapshot changed during control lookup", nil)
+		}
+		return nil
+	}
+	if w.desktopMode() == "background" && !mainControl {
 		setter, ok := w.backend.(interface {
 			SetBackgroundValue(*StoredSnapshot, protocol.GUIActParams, func() error) error
 		})
-		if !ok || params.Action != "set_text" || params.ControlRef == "" || params.X != nil || params.Y != nil || params.AllowRealInput || params.LeaseDurationMs != 0 {
+		if !ok || !backgroundValueOnly(params) {
 			return nil, nil, backgroundInputDenied()
 		}
-		guard := func() error {
-			if err := checkActionContext(ctx); err != nil {
-				return err
-			}
-			w.mu.Lock()
-			defer w.mu.Unlock()
-			if w.usageBlocked || w.heldLocked() || usageID != w.usageID || epoch != w.sessionEpoch || w.snapshots[snap.ID] != snap {
-				return desktopUsageEnded()
-			}
-			return nil
-		}
-		if err := setter.SetBackgroundValue(snap, params, guard); err != nil {
+		if err := setter.SetBackgroundValue(snap, params, checkUse); err != nil {
 			return nil, nil, err
 		}
 		return w.finishAct(snap, params, "ui_automation", false, usageID, textInputProgress{}, false)
+	}
+	if w.desktopMode() == "background" && !direct && !params.AllowRealInput {
+		return nil, nil, backgroundInputDenied()
 	}
 
 	windowAction := params.Action == "restore" || params.Action == "maximize"
@@ -858,7 +869,13 @@ func (w *Worker) actLocked(ctx context.Context, params protocol.GUIActParams) (*
 		var mechanism string
 		var err error
 		var focusRestoreFailed bool
-		if windowAction || params.Action == "click" || params.Action == "invoke" || params.Action == "set_text" || params.Action == "type" {
+		if direct {
+			w.markActionWindow(snap, 0, 0, false)
+			if err := checkUse(); err != nil {
+				return nil, nil, err
+			}
+			mechanism, err = w.backend.ActControl(snap, ctrl, params, checkUse)
+		} else if windowAction || params.Action == "click" || params.Action == "invoke" || params.Action == "set_text" || params.Action == "type" {
 			validate := func() error { return w.backend.ValidateControl(snap, params) }
 			if err := validate(); err != nil {
 				return nil, nil, err
@@ -880,7 +897,14 @@ func (w *Worker) actLocked(ctx context.Context, params protocol.GUIActParams) (*
 		}
 		var rpcErr *protocol.RPCError
 		if windowAction || params.Action == "set_text" || !params.AllowRealInput || !errors.As(err, &rpcErr) ||
-			rpcErr.Code != protocol.ErrCapabilityUnavailable || rpcErr.SideEffectState != protocol.SideEffectNone {
+			rpcErr.Code != protocol.ErrCapabilityUnavailable || rpcErr.SideEffectState != protocol.SideEffectNone ||
+			rpcErr.Details["state"] != protocol.CapUnsupported {
+			return nil, nil, err
+		}
+		if err := checkUse(); err != nil {
+			return nil, nil, err
+		}
+		if err := w.checkInputCapability(); err != nil {
 			return nil, nil, err
 		}
 		if input.Action == "invoke" {
@@ -972,7 +996,7 @@ func partialGUIError(err error, description string, details map[string]any) erro
 }
 
 func (w *Worker) startActionLease(ctx context.Context, snap *StoredSnapshot, usageID string, duration int64, validate func() error) (uint64, bool, func() error, error) {
-	generation, acquired, err := w.acquireLease(ctx, protocol.GUILeaseParams{DurationMs: duration, UsageID: usageID}, snap.observeParams.ControlsOnly, func() error {
+	generation, acquired, err := w.acquireLease(ctx, protocol.GUILeaseParams{DurationMs: duration, UsageID: usageID}, func() error {
 		if w.SessionEpoch() != snap.SessionEpoch {
 			return protocol.StaleGUIRefError("desktop session changed while waiting for the user", nil)
 		}

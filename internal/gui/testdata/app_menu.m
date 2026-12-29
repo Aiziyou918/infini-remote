@@ -58,7 +58,7 @@ int main(void) {
         assert([menu itemWithTitle:@"等待专用账户的独立登录"]);
         assert([menu itemWithTitle:@"待命 · 当前没有桌面任务"]);
         assert([menu itemWithTitle:@"屏幕录制 · 截图与旁观  ·  待授权…"].enabled);
-        assert([menu itemWithTitle:@"辅助功能 · 读取控件  ·  已允许…"].state == NSControlStateValueOn);
+        assert([menu itemWithTitle:@"辅助功能 · 读取和操作控件  ·  已允许…"].state == NSControlStateValueOn);
 
         isolated = NO;
         available = YES;

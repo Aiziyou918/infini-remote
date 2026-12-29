@@ -135,8 +135,8 @@ static OSStatus pausePressed(EventHandlerCallRef next, EventRef event, void *con
     }
     [menu addItem:NSMenuItem.separatorItem];
     [self add:self.handle && !self.hold ? @"暂停后可调整系统权限" : @"点选权限，前往「隐私与安全性」" action:NULL];
-    [self addPermission:@"辅助功能 · 读取控件" pane:@"Privacy_Accessibility" granted:ir_ax_trusted()];
-    [self addPermission:@"输入监控 · 操作时让出键鼠" pane:@"Privacy_ListenEvent"
+    [self addPermission:@"辅助功能 · 读取和操作控件" pane:@"Privacy_Accessibility" granted:ir_ax_trusted()];
+    [self addPermission:@"输入监控 · 真实键鼠操作时让出控制" pane:@"Privacy_ListenEvent"
                  granted:(ir_input_permissions() & IR_LISTEN_PERMISSION) != 0];
     [self addPermission:@"屏幕录制 · 截图与旁观" pane:@"Privacy_ScreenCapture" granted:CGPreflightScreenCaptureAccess()];
     [self add:@"列表中没有此 App？在访达中显示…" action:@selector(revealApp:)].enabled = !self.handle || self.hold;

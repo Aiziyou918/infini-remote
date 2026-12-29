@@ -20,8 +20,25 @@ func (w *Worker) controlsCapability(input bool) protocol.CapabilityStatus {
 	return protocol.CapabilityStatus{State: protocol.CapUnsupported, Reason: "controls_only requires a native macOS desktop worker"}
 }
 
-func (w *Worker) checkActionCapability(controlsOnly bool) error {
-	if !controlsOnly {
+// A control reference addresses a native provider, not the pointer. Explicit
+// lease requests still reserve input for the caller's follow-up actions.
+func directControl(p protocol.GUIActParams) bool {
+	if p.ControlRef == "" || p.X != nil || p.Y != nil || p.LeaseDurationMs != 0 {
+		return false
+	}
+	switch p.Action {
+	case "invoke", "click", "set_text", "type":
+		return true
+	}
+	return false
+}
+
+func backgroundValueOnly(p protocol.GUIActParams) bool {
+	return directControl(p) && p.Action == "set_text" && !p.AllowRealInput
+}
+
+func (w *Worker) checkControlCapability() error {
+	if _, ok := w.backend.(controlsBackend); !ok {
 		return w.checkInputCapability()
 	}
 	if status := w.controlsCapability(true); status.State != protocol.CapAvailable {

@@ -571,7 +571,7 @@ char *ir_ax_controls(struct ir_target_window target, const char *title) {
     }
 }
 
-static id resolveControl(id window, const char *reference) {
+static id resolveControl(id window, const char *reference, BOOL checkValue) {
     if (reference == NULL) {
         return nil;
     }
@@ -585,7 +585,16 @@ static id resolveControl(id window, const char *reference) {
         }
         element = children[step.unsignedIntegerValue];
     }
-    return [controlIdentity((__bridge AXUIElementRef)element) isEqual:identity[@"identity"]] ? element : nil;
+    AXUIElementRef item = (__bridge AXUIElementRef)element;
+    NSDictionary *current = controlIdentity(item);
+    if (![current isEqual:identity[@"identity"]]) return nil;
+    // A user can keep editing while the agent works. Do not overwrite a
+    // changed draft, or read a protected field for comparison.
+    if (checkValue && editableRole(current[@"role"]) && !secureControl(current)) {
+        if ([identity[@"value_truncated"] boolValue] ||
+            ![axRead(item, kAXValueAttribute) isEqual:identity[@"value"]]) return nil;
+    }
+    return element;
 }
 
 static CGRect windowWorkArea(CGRect window) {
@@ -693,13 +702,15 @@ enum ir_action_status ir_ax_window_action(struct ir_target_window target, const 
     }
 }
 
+extern int irDarwinControlAllowed(uintptr_t handle);
+
 enum ir_action_status ir_ax_apply(struct ir_target_window target, const char *title, const char *reference,
-                                  enum ir_ax_action action, const char *text, int apply) {
+                                  enum ir_ax_action action, const char *text, int apply, uintptr_t guard) {
     @autoreleasepool {
         if (!AXIsProcessTrusted()) return IR_ACTION_PERMISSION;
         id window = axWindow(target, [NSString stringWithUTF8String:title], NO);
         if (window == nil) return IR_ACTION_STALE;
-        id item = resolveControl(window, reference);
+        id item = resolveControl(window, reference, guard && action == IR_AX_SET_TEXT);
         if (item == nil) {
             return IR_ACTION_STALE;
         }
@@ -726,10 +737,14 @@ enum ir_action_status ir_ax_apply(struct ir_target_window target, const char *ti
         if (!apply) {
             return IR_ACTION_OK;
         }
-        if (ir_get_monitor_state() != IR_MONITOR_ACTIVE) {
-            return IR_ACTION_BUSY;
+        // AX lookup can block. Check the live usage after resolving the
+        // control and before the only call that can change the application.
+        if (guard) {
+            if (!irDarwinControlAllowed(guard)) return IR_ACTION_BUSY;
+        } else {
+            if (ir_get_monitor_state() != IR_MONITOR_ACTIVE) return IR_ACTION_BUSY;
+            ir_note_activation(target.pid);
         }
-        ir_note_activation(target.pid);
         AXError result;
         if (action == IR_AX_SET_TEXT) {
             NSString *requested = [NSString stringWithUTF8String:text];

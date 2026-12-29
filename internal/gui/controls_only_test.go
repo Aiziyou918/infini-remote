@@ -91,16 +91,17 @@ func TestControlsOnlyObserveWaitAndActionsWithoutScreenRecording(t *testing.T) {
 		t.Fatalf("read permission allowed input: %v", err)
 	}
 	b.denyInput = false
+	b.recentInput = true
 	a, raw, err := w.Act(p)
-	if err != nil || !a.Delivered || a.UsedRealInput || a.Mechanism != "control_api" || b.leaseStarts != 1 || w.Status().Active {
-		t.Fatalf("expected a monitored AX action: %+v, %v", a, err)
+	if err != nil || !a.Delivered || a.UsedRealInput || a.Mechanism != "control_api" || b.leaseStarts != 0 || w.Status().Active {
+		t.Fatalf("expected AX without an input lease: %+v, %v", a, err)
 	}
 	requireAXOnly(t, a.ObservedAfter, raw)
 	if a.ObservedAfter.Controls[0].Value != "updated" || a.ObservedAfter.SnapshotID == s.SnapshotID {
 		t.Fatal("missing fresh control state")
 	}
 	p = protocol.GUIActParams{SnapshotID: a.ObservedAfter.SnapshotID, Action: "invoke", ControlRef: "c1"}
-	if _, _, err := w.Act(p); err != nil || b.invocations != 1 || b.leaseStarts != 2 {
+	if _, _, err := w.Act(p); err != nil || b.invocations != 1 || b.leaseStarts != 0 {
 		t.Fatalf("invoke failed: %v", err)
 	}
 	b.notice.refreshFrame(b)

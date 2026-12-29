@@ -85,7 +85,7 @@ const childPrefix = "child-"
 func backgroundInputDenied() error {
 	return protocol.CapabilityUnavailableError("gui_input", protocol.CapabilityStatus{
 		State:  protocol.CapUnsupportedInCurrentMode,
-		Reason: "background input is limited to UIA set_text on an inactive window. Main desktop actions require a fresh snapshot with main_control_allowed=true and an explicit allow_real_input=true. Respect local background-only mode. Never switch desktops or use shell input to bypass a refusal",
+		Reason: "Background-only mode is limited to UIA set_text on an inactive window. Main desktop keyboard, pointer and window actions require a fresh snapshot with main_control_allowed=true and an explicit allow_real_input=true. Respect local background-only mode. Never switch desktops or use shell input to bypass a refusal",
 	})
 }
 

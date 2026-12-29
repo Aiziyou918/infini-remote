@@ -22,6 +22,9 @@ func (b *windowsBackend) ValidateControl(snap *StoredSnapshot, params protocol.G
 	if err := b.checkUIPI(target); err != nil {
 		return err
 	}
+	if directControl(params) {
+		return nil // No SetFocus, foreground switch or injected input.
+	}
 	foreground, _, _ := procGetForegroundWindow.Call()
 	if rootWindow(foreground) == target {
 		return nil
@@ -29,14 +32,49 @@ func (b *windowsBackend) ValidateControl(snap *StoredSnapshot, params protocol.G
 	return b.foregroundPermission(foreground)
 }
 
-func (b *windowsBackend) ActControl(snap *StoredSnapshot, ctrl *StoredControl, params protocol.GUIActParams, checkLease func() error) (string, error) {
+func (b *windowsBackend) ActControl(snap *StoredSnapshot, ctrl *StoredControl, params protocol.GUIActParams, check func() error) (string, error) {
+	if directControl(params) {
+		if check == nil || ctrl == nil || ctrl.Public.Ref != params.ControlRef {
+			return "", protocol.StaleGUIRefError("control or desktop use is no longer valid", nil)
+		}
+		beforeCall := func() error {
+			if ok, reason := b.Available(); !ok {
+				return protocol.CapabilityUnavailableError("gui_input", protocol.CapabilityStatus{
+					State: protocol.CapSessionUnavailable, Reason: reason,
+				})
+			}
+			if err := b.ValidateSnapshotStillValid(snap); err != nil {
+				return err
+			}
+			if err := b.ValidateControl(snap, params); err != nil {
+				return err
+			}
+			return check()
+		}
+		// Revalidate after resolving the provider, not just before lookup.
+		// Never reinterpret a UIA refusal as a request to send window messages.
+		if len(ctrl.uiaID) != 0 {
+			if err := b.checkUIPI(snapshotTarget(snap)); err != nil {
+				return "", err
+			}
+			var expected *string
+			if params.Action == "set_text" || params.Action == "type" {
+				if ctrl.Public.ValueTruncated {
+					return "", protocol.StaleGUIRefError("cannot compare a truncated text value", nil)
+				}
+				expected = &ctrl.Public.Value
+			}
+			return actAutomationControl(snap, ctrl, params, beforeCall, expected)
+		}
+		return b.actControl(snap, ctrl, params, beforeCall)
+	}
 	windowAction := params.Action == "restore" || params.Action == "maximize"
 	textAction := params.Action == "set_text" || params.Action == "type"
 	protected := windowAction || textAction || params.Action == "invoke" || params.Action == "click"
 	if !protected {
 		return b.actControl(snap, ctrl, params, func() error { return nil })
 	}
-	lease, guard := b.inputLeaseGuard(checkLease)
+	lease, guard := b.inputLeaseGuard(check)
 	if err := guard(); err != nil {
 		return "", err
 	}
