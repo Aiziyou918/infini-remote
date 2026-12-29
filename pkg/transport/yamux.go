@@ -158,6 +158,27 @@ func (c *ClientSession) readControlLoop(br *bufio.Reader) {
 	}
 }
 
+const cancelRequest = "$/cancelRequest"
+
+type cancelParams struct {
+	ID json.RawMessage `json:"id"`
+}
+
+// Use the same stream as the original request so cancellation cannot overtake
+// it. The notification has no response ID, including on older servers that
+// report it as an unknown method. A busy writer must not delay the caller.
+func (c *ClientSession) cancelGUIRequest(id json.RawMessage) {
+	params, _ := json.Marshal(cancelParams{ID: id})
+	c.ctrlWmu.Lock()
+	defer c.ctrlWmu.Unlock()
+	select {
+	case <-c.closed:
+		return
+	default:
+	}
+	_ = c.ctrlEnc.Encode(protocol.RPCRequest{JSONRPC: "2.0", Method: cancelRequest, Params: params})
+}
+
 // Call invokes a JSON-RPC method over the multiplexed control stream.
 func (c *ClientSession) Call(ctx context.Context, method string, params any, out any) error {
 	if err := ctx.Err(); err != nil {
@@ -228,6 +249,9 @@ func (c *ClientSession) Call(ctx context.Context, method string, params any, out
 		}
 		return nil
 	case <-ctx.Done():
+		if strings.HasPrefix(method, "gui.") {
+			go c.cancelGUIRequest(idRaw)
+		}
 		return ctx.Err()
 	case <-c.closed:
 		return errors.New("connection closed while waiting for rpc response")
@@ -358,16 +382,42 @@ func serveControlStream(ctx context.Context, br *bufio.Reader, w io.Writer, hand
 	enc := json.NewEncoder(w)
 	var wmu sync.Mutex
 
+	// IDs are local to this control stream. Detached jobs and other non-GUI
+	// operations retain the original session context and lifetime.
+	type guiCall struct{ cancel context.CancelFunc }
+	var running sync.Map // JSON-RPC ID -> *guiCall
 	var wg sync.WaitGroup
 	for {
 		var req protocol.RPCRequest
 		if err := dec.Decode(&req); err != nil {
 			break
 		}
+		if req.Method == cancelRequest && len(req.ID) == 0 {
+			var p cancelParams
+			if json.Unmarshal(req.Params, &p) == nil {
+				if call, ok := running.Load(string(p.ID)); ok {
+					call.(*guiCall).cancel()
+				}
+			}
+			continue
+		}
+		callCtx := ctx
+		var call *guiCall
+		if len(req.ID) != 0 && strings.HasPrefix(req.Method, "gui.") {
+			// Register before decoding the next frame, even if the handler's
+			// goroutine has not yet been scheduled.
+			call = &guiCall{}
+			callCtx, call.cancel = context.WithCancel(ctx)
+			running.Store(string(req.ID), call)
+		}
 		wg.Add(1)
 		go func(r protocol.RPCRequest) {
 			defer wg.Done()
-			res, err := handler(ctx, r.Method, r.Params)
+			res, err := handler(callCtx, r.Method, r.Params)
+			if call != nil {
+				running.CompareAndDelete(string(r.ID), call)
+				call.cancel()
+			}
 			resp := protocol.RPCResponse{
 				JSONRPC: "2.0",
 				ID:      r.ID,
@@ -392,5 +442,9 @@ func serveControlStream(ctx context.Context, br *bufio.Reader, w io.Writer, hand
 			wmu.Unlock()
 		}(req)
 	}
+	running.Range(func(_, value any) bool {
+		value.(*guiCall).cancel()
+		return true
+	})
 	wg.Wait()
 }

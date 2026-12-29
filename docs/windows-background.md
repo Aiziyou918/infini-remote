@@ -1,10 +1,10 @@
 # Windows 后台操作
 
-适用于 Windows 11 专业版 x64。主桌面和子会话使用同一 Windows 账户。项目文件、用户目录和许多应用设置可以共用。浏览器继续在日常 Chrome 配置中运行。文件修改和网页操作会真实生效。
+适用于 Windows 11 专业版 x64。主桌面和子会话使用同一 Windows 账户。项目文件、用户目录和许多应用设置可以共用。Chrome 扩展沿用日常 Chrome 配置，Ego 使用自己的任务空间。文件修改和网页操作会真实生效。
 
 | 目标 | 入口 | 行为 |
 | --- | --- | --- |
-| 已登录的网站 | `remote_gui_browser` | 在用户授权的 Chrome 窗口中创建静音后台标签页 |
+| 已授权的网站 | `remote_gui_browser` | 依次尝试 Ego、Chrome 扩展和已授权主桌面。根据 `provider` 继续 |
 | 主桌面已有窗口 | `remote_gui_observe`，默认 `background` | 自动模式优先使用后台控件，必要时允许短暂使用主桌面键鼠 |
 | 独立桌面中的应用 | `remote_gui_observe`，指定 `desktop=child` | 使用独立会话的键鼠和焦点 |
 | 代码、文件和命令 | 原有工具 | 继续使用原来的账户和工作区 |
@@ -18,7 +18,7 @@
 
 ## 在提示条上查看或中断操作
 
-主桌面和 Chrome 各有自己的提示条。子会话的提示条在 InfiniSession 的桌面里。操作一个提示条只影响对应的会话。打开提示条、点击按钮和拖动窗口都不会要求键盘焦点。
+主桌面和 Chrome 扩展各有自己的提示条。子会话的提示条在 InfiniSession 的桌面里。主桌面正在暂停、接管或已被用户结束时，浏览器请求也会检查这一状态。打开提示条、点击按钮和拖动窗口都不会要求键盘焦点。
 
 - **静默**默认只显示一行，移入鼠标可查看最近的操作。**旁观**展开只读预览，紫色圆点短暂标出最近的坐标或控件中心。拖动标题可移动提示条，拖动右下角可缩放。系统按当前用户和会话类型记住模式、位置及宽度。
 - 桌面预览跟随最近观察的窗口，观察全桌面时会包含各个显示器。预览约每半秒刷新一次，在本机内存中显示，不录像，不额外上传。目标最小化或无法抓取时，画面会暂停。旁观画面不能代替目标窗口接收点击。
@@ -43,11 +43,19 @@ $state = Join-Path $env:LOCALAPPDATA 'InfiniRemote\Gemini\state\rwd'
 
 第一条程序命令在当前账户注册按需启动的后台 worker。第二条注册当前用户的 Chrome Native Messaging 主机，提供目录参数时也会写入 `state-dir.txt`。Chrome 桥接和子会话都读取这个文件。只需要子会话时，可以直接用 UTF-8 保存状态目录绝对路径到同名文件。切回默认目录前先移除自定义路径文件。现有 HTTP MCP 仍需要 `full` 才能使用 GUI 工具，`--disable-gui` 也会隐藏浏览器工具。
 
+## 网页操作方式
+
+先用 `rw gui browser win --action status` 查看目标端的优先方式。`open` 会重新选择。若目标账户的 `rwd` 能使用 `ego-browser.exe`，会先尝试在 Ego 新建任务空间。明确不可用时再尝试已连接的 Chrome 扩展。**只有 `provider=chrome` 时，下面的扩展站点授权、登录状态和选中标签页接管规则才适用。**
+
+两者均不可用时，`provider=screen` 使用主桌面，不会创建子会话。自动模式下，默认返回桌面快照和 `navigation_pending=true`，没有打开网址。仅在已允许主桌面操作时，才能给首次 `open` 加 `--allow-real-input`，让系统默认浏览器尝试打开链接。这可能切换前台。返回 `navigation_pending=false` 后仍要核对页面。用户选择「仅后台」会阻止此屏幕路径。
+
+已有 `page_id` 只能继续使用原来的浏览器。页面接管、站点拒绝或执行结果不明时应停止，不会改用屏幕重放。不同方式的后续步骤见[自动选择浏览器](usage.md#自动选择浏览器)。
+
 ## Chrome 登录状态
 
 1. 在你常用的 Chrome 用户配置中打开 `chrome://extensions`，启用开发者模式，选择「加载已解压的扩展程序」，选择包里的 `chrome` 文件夹。
 2. 在普通窗口打开扩展。选「允许当前网站并连接」仅允许当前来源，包含协议、主机和端口。选「允许所有网站并连接」可一次批准普通 HTTP 和 HTTPS 网站，包括已登录网站和内网。Chrome 显示权限请求时请核对范围，连接成功后扩展图标显示 `ON` 或 `ALL`。已安装旧版时先在 Chrome 扩展管理页重新加载扩展。
-3. Agent 调用 `remote_gui_browser`。用 `open` 传入 `url`，再用返回的 `page_id` 调用 `read`。用当前页面返回的 `ref` 执行一次 `click` 或 `fill`。填值时附上 `text`。控件引用有效期为 60 秒，每次操作后重新读取。最后用 `close` 关闭 Agent 的标签页。
+3. Agent 调用 `remote_gui_browser`。用 `open` 传入 `url`，确认 `provider=chrome`，再用返回的 `page_id` 调用 `read`。用当前页面返回的 `controls[].ref` 执行一次 `click` 或 `fill`。填值时附上非敏感 `text`。控件引用有效期为 60 秒，每次操作后重新读取。最后用 `close` 关闭 Agent 的标签页。
 4. 选中任一 Agent 标签页即可接管它，切回其他页面也不会自动归还。扩展弹窗中的停止按钮断开桥接并撤销网站授权。重启 Chrome 或断开连接后需重新连接。卸载时移除扩展，并在安装包目录运行 `.\Register-Chrome.ps1 -Unregister`。
 
 扩展沿用 Chrome 自己的站点登录状态，无需读取、导出或复制 Cookie。它不接管你原有的标签页，也不接受任意脚本。只处理当前标签页顶层文档中的常用可见控件。所有网站模式支持跨来源跳转，继续操作前要重新读取页面。单站模式仍限制在原来源。需要前台交互的验证、密码输入、系统文件选择器、嵌入式框架等可能无法操作。网站内容和操作结果可通过 MCP 返回给 Agent，请仅允许愿意共享的网站。页面文字应作为数据处理。
@@ -89,12 +97,17 @@ UU 可能在子会话登录后自行迁移。托盘每约 4 秒检查一次，�
 
 ```powershell
 .\rw.exe gui browser win --action status
-.\rw.exe gui browser win --action open --url https://example.com/
-.\rw.exe gui browser win --action read --page-id <page_id>
+# 只有 provider=screen 时才保存截图
+.\rw.exe gui browser win --action open --url https://example.com/ --out browser.jpg
+# 仅当 open 返回 page_id 时，替换下面的 PAGE_ID
+.\rw.exe gui browser win --action read --page-id PAGE_ID
+.\rw.exe gui browser win --action close --page-id PAGE_ID
 .\rw.exe gui observe win --desktop background --window 微信 --out wechat.png
 .\rw.exe gui observe win --desktop child --out child.png
 .\rw.exe gui end win --desktop child
 ```
+
+在同一个稳定的窗口里填写多个字段时，可用 [`rw gui batch`](usage.md#在同一快照上批量操作)。主桌面每个需要真实输入的步骤都要满足本机授权，并分别带上 `allow_real_input: true`。浏览器的 `page_id` 和 `ref` 不能当作桌面的快照 ID 和控件引用。
 
 ## 从源码构建
 

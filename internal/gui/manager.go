@@ -24,6 +24,7 @@ type Manager struct {
 	mu       sync.Mutex
 	launchMu sync.Mutex
 	images   map[string]cachedImage
+	ego      *egoBrowser
 }
 
 type cachedImage struct {
@@ -51,6 +52,8 @@ type workerStatus struct {
 	CaptureOnly    bool                       `json:"capture_only,omitempty"`
 	CaptureState   protocol.CapabilityState   `json:"capture_state,omitempty"`
 	Input          *protocol.CapabilityStatus `json:"input,omitempty"`
+	Controls       *protocol.CapabilityStatus `json:"controls,omitempty"`
+	ControlsInput  *protocol.CapabilityStatus `json:"controls_input,omitempty"`
 }
 
 var captureOnlyInput = protocol.CapabilityStatus{
@@ -65,11 +68,16 @@ func NewManager(stateDir string, ipc platform.LocalIPC) *Manager {
 	if ipc == nil {
 		ipc = platform.NewLocalIPC()
 	}
-	return &Manager{
+	m := &Manager{
 		stateDir: stateDir,
 		ipc:      ipc,
 		images:   make(map[string]cachedImage),
+		ego:      newEgoBrowser(),
 	}
+	if SupportsOnDemandWorker() {
+		m.ego.checkHold = m.checkBrowserHold
+	}
+	return m
 }
 
 const childPrefix = "child-"
@@ -87,6 +95,8 @@ func childRequested(params any) (bool, error) {
 	var desktop, id string
 	switch p := params.(type) {
 	case protocol.GUIActParams:
+		id = p.SnapshotID
+	case protocol.GUIBatchParams:
 		id = p.SnapshotID
 	case protocol.GUIObserveParams:
 		desktop, id = p.Desktop, p.UsageID
@@ -231,6 +241,10 @@ func (m *Manager) ProbeCapabilities(ctx context.Context) (observe, input, isolat
 	if status.DesktopMode != "" {
 		observe.Details["desktop_mode"] = status.DesktopMode
 	}
+	if status.Controls != nil && status.ControlsInput != nil {
+		observe.Details["gui_controls"] = *status.Controls
+		observe.Details["gui_controls_input"] = *status.ControlsInput
+	}
 	if !status.Available {
 		observe.State, observe.Reason = status.CaptureState, status.Reason
 		if observe.State == "" || observe.State == protocol.CapAvailable {
@@ -270,6 +284,9 @@ func (m *Manager) LaunchStatus(ctx context.Context) string {
 }
 
 func (m *Manager) Observe(ctx context.Context, params protocol.GUIObserveParams) (*protocol.GUIObserveResult, error) {
+	if err := params.ValidateControlsOnly(); err != nil {
+		return nil, err
+	}
 	ep, err := platform.GUIWorkerEndpoint(m.stateDir)
 	if err != nil {
 		return nil, protocol.CapabilityUnavailableError("gui_observe", protocol.CapabilityStatus{State: protocol.CapSessionUnavailable, Reason: err.Error()})
@@ -278,7 +295,7 @@ func (m *Manager) Observe(ctx context.Context, params protocol.GUIObserveParams)
 		Result   protocol.GUIObserveResult `json:"result"`
 		RawImage []byte                    `json:"raw_image,omitempty"`
 	}
-	if err := m.callWorker(ctx, ep, "gui.observe", params, &out); err != nil {
+	if err := m.callWorker(ctx, ep, params.Method(), params, &out); err != nil {
 		return nil, wrapWorkerConnError("gui_observe", err)
 	}
 	m.storeImage(&out.Result, out.RawImage)
@@ -301,13 +318,34 @@ func (m *Manager) Act(ctx context.Context, params protocol.GUIActParams) (*proto
 	return &out.Result, nil
 }
 
+func (m *Manager) Batch(ctx context.Context, params protocol.GUIBatchParams) (*protocol.GUIBatchResult, error) {
+	ep, err := platform.GUIWorkerEndpoint(m.stateDir)
+	if err != nil {
+		return nil, wrapWorkerConnError("gui_input", err)
+	}
+	var out workerBatchResult
+	if err := m.callWorker(ctx, ep, "gui.batch", params, &out); err != nil {
+		var rpcErr *protocol.RPCError
+		if errors.As(err, &rpcErr) {
+			return nil, rpcErr
+		}
+		// The worker could have submitted a step before the connection broke.
+		return nil, protocol.OutcomeUnknownError("GUI batch interrupted: "+err.Error(), map[string]any{"request_id": params.RequestID})
+	}
+	m.storeImage(out.Result.ObservedAfter, out.RawImage)
+	return &out.Result, nil
+}
+
 func (m *Manager) Wait(ctx context.Context, params protocol.GUIWaitParams) (*protocol.GUIWaitResult, error) {
+	if err := params.Validate(); err != nil {
+		return nil, err
+	}
 	ep, err := platform.GUIWorkerEndpoint(m.stateDir)
 	if err != nil {
 		return nil, protocol.CapabilityUnavailableError("gui_observe", protocol.CapabilityStatus{State: protocol.CapSessionUnavailable, Reason: err.Error()})
 	}
 	var out workerWaitResult
-	if err := m.callWorker(ctx, ep, "gui.wait", params, &out); err != nil {
+	if err := m.callWorker(ctx, ep, params.Method(), params, &out); err != nil {
 		return nil, wrapWorkerConnError("gui_observe", err)
 	}
 	m.storeImage(out.Snapshot, out.RawImage)
@@ -409,10 +447,10 @@ func (m *Manager) callWorker(ctx context.Context, endpoint, method string, param
 			return protocol.CapabilityUnavailableError("gui_isolated_input", st)
 		}
 		endpoint += "-child"
-	} else if SupportsOnDemandWorker() && (method == "gui.act" || method == "gui.lease_acquire") {
+	} else if SupportsOnDemandWorker() && (method == "gui.act" || method == "gui.batch" || method == "gui.lease_acquire") {
 		status, err := m.pingWorker(ctx, endpoint)
 		if err != nil {
-			return err
+			return wrapWorkerConnError("gui_input", err)
 		}
 		if status.Hash != platform.SelfBinaryHash() || status.Version != protocol.BuildVersion ||
 			(runtime.GOOS == "windows" && status.DesktopMode != "background") {
@@ -420,8 +458,9 @@ func (m *Manager) callWorker(ctx context.Context, endpoint, method string, param
 		}
 	}
 	var conn net.Conn
-	if !child && (method == "gui.observe" || method == "gui.use_begin" || method == "gui.wait") && SupportsOnDemandWorker() {
-		conn, err = m.dialWorkerForObserve(ctx, endpoint)
+	observe := method == "gui.observe" || method == "gui.observe_controls" || method == "gui.wait" || method == "gui.wait_controls"
+	if !child && (observe || method == "gui.use_begin" || method == "gui.browser_screen") && SupportsOnDemandWorker() {
+		conn, err = m.dialWorkerForObserve(ctx, endpoint, method != "gui.browser_screen")
 	} else {
 		conn, err = m.dialWorker(ctx, endpoint)
 	}
@@ -430,6 +469,11 @@ func (m *Manager) callWorker(ctx context.Context, endpoint, method string, param
 			return protocol.CapabilityUnavailableError("gui_desktop", protocol.CapabilityStatus{
 				State: protocol.CapUnsupported, Reason: "no native desktop worker in this build",
 			})
+		}
+		// No request has reached the worker yet. Reserve unknown outcomes for
+		// failures while sending a side-effecting request or receiving its reply.
+		if method == "gui.batch" || method == "gui.browser_screen" {
+			return wrapWorkerConnError("gui_desktop", err)
 		}
 		return err
 	}
@@ -476,7 +520,7 @@ func (m *Manager) dialWorker(ctx context.Context, endpoint string) (net.Conn, er
 	return m.ipc.Dial(dctx, endpoint)
 }
 
-func (m *Manager) dialWorkerForObserve(ctx context.Context, endpoint string) (net.Conn, error) {
+func (m *Manager) dialWorkerForObserve(ctx context.Context, endpoint string, allowRefresh bool) (net.Conn, error) {
 	m.launchMu.Lock()
 	defer m.launchMu.Unlock()
 	isCurrent := func(status workerStatus) bool {
@@ -488,6 +532,10 @@ func (m *Manager) dialWorkerForObserve(ctx context.Context, endpoint string) (ne
 	}
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
+	}
+	if !allowRefresh && (err == nil || !errors.Is(err, os.ErrNotExist)) {
+		// A browser open must never replace a live worker and its local hold.
+		return nil, protocol.StaleGUIRefError("could not verify the current desktop worker", nil)
 	}
 	if err := validateWorkerRefresh(ctx, m.stateDir); err != nil {
 		return nil, err

@@ -43,6 +43,13 @@ static AXError setTimeout(AXUIElementRef item, float seconds) {
     return kAXErrorSuccess;
 }
 
+static NSDictionary<NSNumber *, NSArray *> *windowsByPID;
+
+static AXUIElementRef mockApplication(pid_t pid) {
+    return (__bridge_retained AXUIElementRef)@{@"AXWindows": windowsByPID[@(pid)] ?: @[]};
+}
+
+#define AXUIElementCreateApplication mockApplication
 #define AXUIElementCopyMultipleAttributeValues readBatch
 #define AXUIElementCopyAttributeValue readSingle
 #define AXUIElementSetMessagingTimeout setTimeout
@@ -60,8 +67,63 @@ static NSArray *visit(NSDictionary *root) {
     return controls;
 }
 
+static NSDictionary *axWindowNode(NSString *title, CGRect frame, BOOL minimized) {
+    return @{
+        @"AXTitle": title, @"AXMinimized": @(minimized),
+        @"AXPosition": CFBridgingRelease(AXValueCreate(kAXValueTypeCGPoint, &frame.origin)),
+        @"AXSize": CFBridgingRelease(AXValueCreate(kAXValueTypeCGSize, &frame.size))
+    };
+}
+
+static NSDictionary *visibleWindow(int pid, unsigned number, CGRect frame) {
+    // WindowServer can omit the title when Screen Recording is denied.
+    return @{
+        (__bridge NSString *)kCGWindowOwnerPID: @(pid),
+        (__bridge NSString *)kCGWindowNumber: @(number),
+        (__bridge NSString *)kCGWindowLayer: @0, (__bridge NSString *)kCGWindowAlpha: @1,
+        (__bridge NSString *)kCGWindowBounds: CFBridgingRelease(CGRectCreateDictionaryRepresentation(frame))
+    };
+}
+
+static void testWindowMatching(void) {
+    pid_t pid = getpid() + 1;
+    CGRect left = CGRectMake(-720, 40, 500, 350), right = CGRectMake(100, 250, 530, 400);
+    NSDictionary *first = visibleWindow(pid, 17, left);
+    NSDictionary *second = visibleWindow(pid, 18, right);
+    NSArray *visible = @[first, second];
+    NSDictionary *notes = axWindowNode(@"Notes", left, NO);
+    NSDictionary *other = axWindowNode(@"Notes 2", right, NO);
+    windowsByPID = @{@(pid): @[other, notes]};
+    struct ir_capture_result match = findAccessibleWindow(@"NOTES", visible);
+    assert(match.status == IR_CAPTURE_OK && match.window_id == 17 && match.window_pid == pid);
+    assert(match.window_x == -720 && match.window_y == 40 && match.window_width == 500 && match.window_height == 350);
+    assert(!strcmp(match.title, "Notes") && !match.size && !match.data);
+    free(match.title);
+    match = findAccessibleWindow(@"tes 2", visible);
+    assert(match.status == IR_CAPTURE_OK && match.window_id == 18);
+    free(match.title);
+    assert(findAccessibleWindow(@"Not", visible).status == IR_CAPTURE_AMBIGUOUS);
+    match = findAccessibleWindow(@"Notes", @[second]);
+    assert(match.status == IR_CAPTURE_OK && match.window_id == 18);
+    free(match.title);
+    assert(findAccessibleWindow(@"Notes", @[visibleWindow(pid + 1, 17, left)]).status == IR_CAPTURE_NOT_FOUND);
+    assert(findAccessibleWindow(@"Notes", @[visibleWindow(pid, 17, CGRectOffset(left, 10, 0))]).status == IR_CAPTURE_NOT_FOUND);
+    windowsByPID = @{@(pid): @[notes, axWindowNode(@"Notes", right, NO)]};
+    assert(findAccessibleWindow(@"Notes", visible).status == IR_CAPTURE_AMBIGUOUS);
+    windowsByPID = @{@(pid): @[axWindowNode(@"Notes", left, YES)]};
+    assert(findAccessibleWindow(@"Notes", visible).status == IR_CAPTURE_NOT_FOUND);
+    windowsByPID = @{@(pid): @[notes]};
+    NSMutableDictionary *excluded = [first mutableCopy];
+    excluded[(__bridge NSString *)kCGWindowLayer] = @1;
+    assert(findAccessibleWindow(@"Notes", @[excluded]).status == IR_CAPTURE_NOT_FOUND);
+    excluded[(__bridge NSString *)kCGWindowLayer] = @0;
+    excluded[(__bridge NSString *)kCGWindowAlpha] = @0;
+    assert(findAccessibleWindow(@"Notes", @[excluded]).status == IR_CAPTURE_NOT_FOUND);
+}
+
 int main(void) {
     @autoreleasepool {
+        testWindowMatching();
         CGPoint origin = CGPointMake(1.5, 2);
         CGSize size = CGSizeMake(15, 10);
         NSMutableDictionary *field = [@{

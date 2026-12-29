@@ -82,6 +82,17 @@ func buildDoctorReport(ctx context.Context, stateDir string, startedAt time.Time
 		Status:  inputStatus,
 		Message: fmt.Sprintf("[%s] %s", guiInp.State, guiInp.Reason),
 	})
+	// macOS Accessibility can still work when screen capture is unavailable.
+	for _, key := range []string{"gui_controls", "gui_controls_input"} {
+		if capability, ok := guiObs.Details[key].(protocol.CapabilityStatus); ok {
+			level := "OK"
+			if capability.State != protocol.CapAvailable {
+				level = "WARN"
+			}
+			checks = append(checks, protocol.DoctorCheck{Name: key, Status: level,
+				Message: fmt.Sprintf("[%s] %s", capability.State, capability.Reason)})
+		}
+	}
 	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
 		level := "WARN"
 		if guiIso.State == protocol.CapAvailable {

@@ -359,11 +359,20 @@ type GUIControl struct {
 }
 
 type BrowserParams struct {
-	Action string `json:"action"`
-	PageID string `json:"page_id,omitempty"`
-	URL    string `json:"url,omitempty"`
-	Ref    string `json:"ref,omitempty"`
-	Text   string `json:"text,omitempty"`
+	Action         string `json:"action"`
+	PageID         string `json:"page_id,omitempty"`
+	URL            string `json:"url,omitempty"`
+	Ref            string `json:"ref,omitempty"`
+	Text           string `json:"text,omitempty"`
+	AllowRealInput bool   `json:"allow_real_input,omitempty"`
+}
+
+// A screen fallback returns a real GUI observation, never a browser page ID.
+type BrowserScreenResult struct {
+	Provider          string            `json:"provider"`
+	NavigationPending bool              `json:"navigation_pending"`
+	Snapshot          *GUIObserveResult `json:"snapshot"`
+	Next              string            `json:"next"`
 }
 
 // Inline screenshots leave 56 KiB for the rest of a 256 KiB text response
@@ -375,6 +384,7 @@ type GUIObserveParams struct {
 	UsageID         string `json:"usage_id,omitempty"`
 	WindowTitle     string `json:"window_title,omitempty"`
 	IncludeControls bool   `json:"include_controls,omitempty"`
+	ControlsOnly    bool   `json:"controls_only,omitempty"`
 	MaxWidth        int    `json:"max_width,omitempty"`
 	Format          string `json:"format,omitempty"`  // png or jpeg
 	Quality         int    `json:"quality,omitempty"` // JPEG, 1..100
@@ -400,6 +410,7 @@ type GUIObserveResult struct {
 	ImageSize          int64        `json:"image_size,omitempty"`
 	ImageBase64        string       `json:"image_base64,omitempty"`
 	Controls           []GUIControl `json:"controls,omitempty"`
+	ControlsOnly       bool         `json:"controls_only,omitempty"`
 	LeaseActive        bool         `json:"lease_active"`
 	OverlayVisible     bool         `json:"overlay_visible"`
 	HumanYielded       bool         `json:"human_yielded,omitempty"`
@@ -445,12 +456,13 @@ const (
 )
 
 type GUIWaitParams struct {
-	Desktop     string `json:"desktop,omitempty"`
-	UsageID     string `json:"usage_id,omitempty"`
-	WindowTitle string `json:"window_title,omitempty"`
-	ControlName string `json:"control_name,omitempty"`
-	TimeoutMs   int64  `json:"timeout_ms,omitempty"`
-	PollMs      int64  `json:"poll_ms,omitempty"`
+	Desktop      string `json:"desktop,omitempty"`
+	UsageID      string `json:"usage_id,omitempty"`
+	WindowTitle  string `json:"window_title,omitempty"`
+	ControlName  string `json:"control_name,omitempty"`
+	ControlsOnly bool   `json:"controls_only,omitempty"`
+	TimeoutMs    int64  `json:"timeout_ms,omitempty"`
+	PollMs       int64  `json:"poll_ms,omitempty"`
 }
 
 type GUIWaitResult struct {

@@ -7,6 +7,7 @@
 #include <stdbool.h>
 #include <stdatomic.h>
 #include "desktop_darwin.h"
+#include "mac_app_darwin.h"
 
 extern void irDarwinEndUsage(uintptr_t handle);
 
@@ -368,6 +369,7 @@ static void refreshUsage(void) {
         if (!show && panel.visible)
             [panel orderOut:nil];
     }
+    ir_menu_update(usageHandle, notice.hold, usageDeadline > 0 && !notice.hold);
     atomic_store(&noticeVisible, visible);
 }
 
@@ -389,7 +391,25 @@ static void stopUsage(void) {
     usageTimer = nil;
     usageDeadline = 0;
     usageHandle = 0;
+    ir_menu_update(0, 0, NO);
     hidePanels();
+}
+
+void ir_menu_command(uintptr_t handle, enum ir_menu_action action) {
+    if (!handle || handle != usageHandle || !notice) return;
+    if (action == IRMenuEnd) {
+        stopUsage();
+        irDarwinEndUsage(handle);
+        return;
+    }
+    // Pause is one-way. A repeated shortcut or a menu left open before the
+    // hold cannot resume a paused session or give back a local takeover.
+    if ((action == IRMenuPause && !notice.hold) || (action == IRMenuResume && notice.hold == 1))
+        irDarwinNoticeCommand(handle, 2);
+    else if (action == IRMenuReturn && notice.hold == 2)
+        irDarwinNoticeCommand(handle, 3);
+    else return;
+    refreshUsage();
 }
 
 // Invalidate in-flight observations and input even when a display disappears
@@ -500,7 +520,7 @@ static BOOL createPanels(void) {
     pause.target = pause;
     pause.action = @selector(pauseAgent:);
     pause.accessibilityLabel = @"暂停 Agent 桌面控制";
-    pause.toolTip = @"暂停后，只能在本机提示条上继续";
+    pause.toolTip = @"暂停后，只能在本机继续";
     pausePanel.contentView = pause;
     [panels addObject:pausePanel];
     usagePanels = panels;
@@ -514,6 +534,7 @@ void ir_run_app(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        ir_menu_start();
         NSNotificationCenter *sessions = NSWorkspace.sharedWorkspace.notificationCenter;
         id resigned = [sessions addObserverForName:NSWorkspaceSessionDidResignActiveNotification
             object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
@@ -538,6 +559,7 @@ void ir_run_app(void) {
                 }
             }];
         [NSApp run];
+        ir_menu_stop();
         [sessions removeObserver:resigned];
         [NSNotificationCenter.defaultCenter removeObserver:observer];
     }
@@ -614,6 +636,10 @@ int ir_usage_button_at(int x, int y) {
     dispatch_sync(dispatch_get_main_queue(), ^{
         CGFloat screenHeight = NSHeight(NSScreen.screens.firstObject.frame);
         NSPoint point = NSMakePoint(x, screenHeight-y);
+        if (ir_menu_at(point)) {
+            reserved = YES;
+            return;
+        }
         for (NSPanel *panel in usageButtons) {
             if (panel.visible && NSPointInRect(point, panel.frame)) {
                 reserved = YES;

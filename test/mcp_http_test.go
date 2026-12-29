@@ -145,7 +145,7 @@ func testGeminiAccess(t *testing.T, rw, rwd, access string) {
 	}
 	if access == "full" {
 		want = append(want, "remote_hosts", "remote_workspace", "remote_transfer", "remote_forward",
-			"remote_gui_observe", "remote_gui_act", "remote_gui_wait", "remote_gui_lease", "remote_gui_browser")
+			"remote_gui_observe", "remote_gui_act", "remote_gui_batch", "remote_gui_wait", "remote_gui_lease", "remote_gui_browser")
 	}
 	var got []string
 	for _, tool := range list.Result.Tools {

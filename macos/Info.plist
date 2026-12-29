@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>com.infini-remote.desktop</string>
+    <key>CFBundleExecutable</key>
+    <string>rwd</string>
+    <key>CFBundleName</key>
+    <string>Infini Remote</string>
+    <key>CFBundleDisplayName</key>
+    <string>Infini Remote</string>
+    <key>CFBundleIconFile</key>
+    <string>InfiniRemote.icns</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSAccessibilityUsageDescription</key>
+    <string>用于读取和操作你授权的桌面控件。</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>用于在桌面使用期间按需截取窗口、桌面和显示本机预览。</string>
+    <key>NSInputMonitoringUsageDescription</key>
+    <string>仅在桌面输入期间检测键鼠活动，以便立即让出控制。</string>
+</dict>
+</plist>

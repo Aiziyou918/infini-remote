@@ -75,7 +75,7 @@ func TestMCPHTTPAccess(t *testing.T) {
 				t.Fatalf("unexpected connection: %s", marshaled)
 			}
 		}
-		for _, name := range []string{"remote_hosts", "remote_workspace", "remote_gui_act", "remote_forward", "remote_transfer", "remote_run", "remote_write"} {
+		for _, name := range []string{"remote_hosts", "remote_workspace", "remote_gui_act", "remote_gui_batch", "remote_gui_browser", "remote_forward", "remote_transfer", "remote_run", "remote_write"} {
 			if access == "full" || name == "remote_run" && access == "project" || name == "remote_write" && access != "read" {
 				continue
 			}

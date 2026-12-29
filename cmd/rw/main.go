@@ -202,7 +202,7 @@ Commands:
   run / job ...          Execute commands and manage persistent jobs
   upload / download / artifact ...
   forward <host> <local_addr> <remote_addr>
-  gui ...                Desktop observe, act, wait, lease management and background Chrome
+  gui ...                Desktop observe, act, batch, wait, leases and browser (Ego, Chrome, screen)
   mac-session --user NAME  Hold a separate local macOS Screen Sharing login (requires agent-desktop)
   mcp-serve              Start multi-host MCP server on stdio
   mcp-http               Serve one project over OAuth-protected Streamable HTTP

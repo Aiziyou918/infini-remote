@@ -5,7 +5,8 @@
   <a href="#接入-ai-助手">接入 AI 助手</a> ·
   <a href="docs/gemini.md">Gemini 网页与手机端</a> ·
   <a href="docs/windows-background.md">Windows</a> ·
-  <a href="docs/mac-desktop.md">macOS</a>
+  <a href="docs/mac-desktop.md">macOS</a> ·
+  <a href="docs/mac-app.md">菜单栏 App</a>
 </p>
 
 **Infini Remote 让 AI 助手直接使用你已有的开发环境。** 你可以在 Mac 上和 AI 对话，让它在 Windows 上改代码、跑测试，再去 Linux 服务器查日志。项目和工具链留在各自的机器上，不用为每台电脑单独安装 AI 助手。
@@ -26,13 +27,17 @@
 
 ### 让 AI 在后台操作，需要时接管
 
-Windows 上，Agent 可以在已授权的 Chrome 后台标签页里沿用你的登录状态。选中它创建的标签页，就能接管该页面。操作桌面应用时，点提示条上的「旁观」可以看进度，点「切换为仅后台」可以禁止 Agent 使用主桌面的鼠标和键盘。
+打开网页时，`remote_gui_browser` 优先使用目标机上的 Ego 任务空间，其次是 Windows 上已连接的 Chrome 扩展，最后才使用已授权桌面。遇到拒绝、接管或无法确认的操作就停止。[查看浏览器选择和权限](docs/usage.md#自动选择浏览器)
+
+使用 Windows Chrome 扩展时，Agent 可以在已授权的后台标签页里沿用你的登录状态。选中它创建的标签页，就能接管该页面。操作桌面应用时，点提示条上的「旁观」可以看进度，点「切换为仅后台」可以禁止 Agent 使用主桌面的鼠标和键盘。
 
 ![Windows 旁观提示条显示示例订单合计 75 元，右侧是 Chrome 扩展的单站和所有网站授权选项](docs/images/windows-controls.png)
 
 *以上界面由项目的 Windows 提示条和 Chrome 扩展渲染，订单与网站均为演示数据。*
 
-在 Mac 上，Agent 可以通过「辅助功能」操作按钮和文本框。目标窗口会显示青绿色边框，点窗口旁的「暂停 Agent」即可暂停本次桌面控制。只有本机提示条能恢复操作。[查看 macOS 操作示例](docs/mac-desktop.md#减少等待和鼠标操作)
+在 Mac 上，Agent 可以用 `--controls-only` 通过「辅助功能」读取表单和操作控件，全程无需截图。已知同一窗口里要填写的几个字段时，用 [`gui batch`](docs/usage.md#在同一快照上批量操作) 一次提交。需要等待弹窗时，macOS 会根据界面变化提前检查。[查看 macOS 操作示例](docs/mac-desktop.md#减少等待和鼠标操作)
+
+目标窗口会显示青绿色边框，点窗口旁的「暂停 Agent」即可暂停本次桌面控制。[菜单栏 App](docs/mac-app.md) 还提供权限检查和全局暂停快捷键 **⌃⌥⌘P**。只有在运行 Agent 的桌面上通过菜单或提示条才能继续。
 
 需要让 AI 独立使用键鼠时，可配置 [Windows 子会话](docs/windows-background.md#windows-子会话) 或 [macOS 独立桌面](docs/mac-desktop.md)。Windows 子会话默认按需创建，空闲后安全注销。使用网易 UU 远程时，可切换到 `off` 避免新建子会话。仅在主桌面打开的窗口仍需通过主桌面操作，自动模式下可能短暂切换焦点。
 
@@ -87,8 +92,9 @@ GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o bin/rwd-windows-amd64.exe ./
 ## 更多文档
 
 - [命令与排障](docs/usage.md) · 版本升级、工作区环境、文件传输、端口转发和截图参数
+- [浏览器选择](docs/usage.md#自动选择浏览器) · Ego 任务空间、Windows Chrome 扩展与桌面操作
 - [Windows 桌面与 Chrome](docs/windows-background.md) · 后台标签页、子会话和本机接管
-- [macOS 独立桌面](docs/mac-desktop.md) · 虚拟显示器、辅助功能与屏幕录制授权
+- [macOS 独立桌面](docs/mac-desktop.md) · [菜单栏 App](docs/mac-app.md)、虚拟显示器、纯控件模式与屏幕录制授权
 - [设计目标](docs/requirements.md) · [协议与验收](docs/p0.md) · [桌面控制设计](docs/desktop-feasibility.md)
 
 在仓库根目录运行 `go build ./cmd/...` 检查构建，运行 `go test ./...` 执行测试。

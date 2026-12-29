@@ -105,7 +105,13 @@ func macControls(snap *CapturedSnapshot) []StoredControl {
 	if snap.WindowBounds != nil {
 		display = *snap.WindowBounds
 	}
-	var result []StoredControl
+	// Without a screenshot expose window-relative logical points. The
+	// controls-only snapshot never accepts coordinate input.
+	width, height := snap.ImageWidth, snap.ImageHeight
+	if width == 0 && height == 0 {
+		width, height = display.W, display.H
+	}
+	result := make([]StoredControl, 0, len(controls))
 	for _, control := range controls {
 		r := control.Identity.Bounds
 		x1, y1 := max(r.X, display.X), max(r.Y, display.Y)
@@ -113,9 +119,9 @@ func macControls(snap *CapturedSnapshot) []StoredControl {
 		if x2 <= x1 || y2 <= y1 {
 			continue
 		}
-		left, top := (x1-display.X)*snap.ImageWidth/display.W, (y1-display.Y)*snap.ImageHeight/display.H
-		right := (x2 - display.X) * snap.ImageWidth / display.W
-		bottom := (y2 - display.Y) * snap.ImageHeight / display.H
+		left, top := (x1-display.X)*width/display.W, (y1-display.Y)*height/display.H
+		right := (x2 - display.X) * width / display.W
+		bottom := (y2 - display.Y) * height / display.H
 		reference, err := json.Marshal(control)
 		if err != nil {
 			continue
@@ -284,16 +290,26 @@ func (b *darwinBackend) ActControl(snap *StoredSnapshot, ctrl *StoredControl, pa
 			return "", err
 		}
 	}
-	err := b.axAction(snap, ctrl, params, true)
 	if params.Action == "restore" || params.Action == "maximize" {
-		return "window_api", err
+		return "window_api", b.axAction(snap, ctrl, params, true)
 	}
+	var changes <-chan struct{}
+	if checkLease != nil {
+		var stop func()
+		changes, stop = b.watchDesktopChanges(snap.Captured.WindowProcessID)
+		defer stop()
+		if err := macInputGuard(checkLease); err != nil {
+			return "", err
+		}
+		takeMacChange(changes)
+	}
+	err := b.axAction(snap, ctrl, params, true)
 	if err == nil {
 		settle := 200 * time.Millisecond
 		if params.Action == "type" || params.Action == "set_text" {
 			settle = 50 * time.Millisecond
 		}
-		_, err = waitForMacInput(checkLease, nil, settle)
+		_, err = waitForMacInput(checkLease, macQuietAfterChange(changes), settle)
 		err = partialGUIError(err, "the macOS control action was submitted before the desktop was interrupted", nil)
 	}
 	return "control_api", err
@@ -512,6 +528,13 @@ func (b *darwinBackend) ActCoordinate(snap *StoredSnapshot, x, y int, params pro
 	}
 	pointed := params.X != nil && params.Y != nil
 	target, windowTitle := macInputTarget(snap.Captured, x, y, pointed)
+	var changes <-chan struct{}
+	switch params.Action {
+	case "click", "right_click", "double_click", "key", "scroll":
+		var stop func()
+		changes, stop = b.watchDesktopChanges(uint32(target.pid))
+		defer stop()
+	}
 	title := C.CString(windowTitle)
 	defer C.free(unsafe.Pointer(title))
 	text := normalizeControlText(params.Text)
@@ -570,11 +593,12 @@ func (b *darwinBackend) ActCoordinate(snap *StoredSnapshot, x, y int, params pro
 
 	if action, ok := macMouseActions[params.Action]; ok {
 		if action == C.IR_MOUSE_SCROLL {
-			return macScroll(x, y, params.ScrollDelta, hitsWindow, checkLease)
+			return macScroll(x, y, params.ScrollDelta, hitsWindow, checkLease, changes)
 		}
 		if action != C.IR_MOUSE_MOVE {
 			C.ir_note_activation(target.pid)
 		}
+		takeMacChange(changes) // Ignore any focus changes from preparation.
 		posted := C.ir_emit_mouse(action, C.int(x), C.int(y), 0)
 		if posted < 0 {
 			return protocol.OutcomeUnknownError("only part of the macOS mouse action was posted", nil)
@@ -586,7 +610,7 @@ func (b *darwinBackend) ActCoordinate(snap *StoredSnapshot, x, y int, params pro
 			return macBusy()
 		}
 		if action != C.IR_MOUSE_MOVE {
-			_, err := waitForMacInput(checkLease, nil, 150*time.Millisecond)
+			_, err := waitForMacInput(checkLease, macQuietAfterChange(changes), 150*time.Millisecond)
 			return partialGUIError(err, "the macOS click was submitted before the desktop was interrupted", nil)
 		}
 		return nil
@@ -643,13 +667,14 @@ func (b *darwinBackend) ActCoordinate(snap *StoredSnapshot, x, y int, params pro
 		if err := macInputGuard(checkLease); err != nil {
 			return err
 		}
+		takeMacChange(changes)
 		if C.ir_emit_key(C.uint16_t(key), C.uint64_t(flags), nil, 0) == 0 {
 			if err := macInputGuard(checkLease); err != nil {
 				return err
 			}
 			return macBusy()
 		}
-		_, err = waitForMacInput(checkLease, nil, 200*time.Millisecond)
+		_, err = waitForMacInput(checkLease, macQuietAfterChange(changes), 200*time.Millisecond)
 		return partialGUIError(err, "the macOS shortcut was submitted before the desktop was interrupted", nil)
 	}
 
@@ -673,7 +698,7 @@ func (b *darwinBackend) focusMacTarget(target C.struct_ir_target_window, title *
 	return partialGUIError(awaitMacFocus(target, title, checkLease), "macOS accepted a request to focus the target window", nil)
 }
 
-func macScroll(x, y, delta int, hitsWindow func() bool, checkLease func() error) (err error) {
+func macScroll(x, y, delta int, hitsWindow func() bool, checkLease func() error, changes <-chan struct{}) (err error) {
 	xpos, ypos := C.int(x), C.int(y)
 	pointerAt := func() bool { return C.ir_pointer_at(xpos, ypos) != 0 }
 	if !pointerAt() {
@@ -700,13 +725,14 @@ func macScroll(x, y, delta int, hitsWindow func() bool, checkLease func() error)
 	if err := macInputGuard(checkLease); err != nil {
 		return err
 	}
+	takeMacChange(changes)
 	if C.ir_emit_mouse(C.IR_MOUSE_SCROLL, xpos, ypos, C.int(macScrollLines(delta))) == 0 {
 		if err := macInputGuard(checkLease); err != nil {
 			return err
 		}
 		return macBusy()
 	}
-	_, err = waitForMacInput(checkLease, nil, 100*time.Millisecond)
+	_, err = waitForMacInput(checkLease, macQuietAfterChange(changes), 100*time.Millisecond)
 	return partialGUIError(err, "the macOS scroll event was submitted before the desktop was interrupted", nil)
 }
 

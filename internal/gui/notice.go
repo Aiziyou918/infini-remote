@@ -4,7 +4,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/infini-remote/infini-remote/pkg/protocol"
 )
 
@@ -120,6 +119,22 @@ func (n *usageNotice) toggleHold(mode string) {
 	}
 }
 
+// Discard the previous preview before AX lookup. A slow or failed lookup
+// must not keep capturing the old window or accept an in-flight frame.
+func (n *usageNotice) beginControlsOnly() {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.closed || n.state.hold != "" {
+		return
+	}
+	n.target = nil
+	n.state.image = nil
+	n.state.windowID, n.state.windowPID = 0, 0
+	n.state.markedUntil = time.Time{}
+	n.state.activity = "正在读取控件 · 无截图"
+	n.state.version++
+}
+
 func (n *usageNotice) observed(s *StoredSnapshot) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -149,6 +164,9 @@ func (n *usageNotice) observed(s *StoredSnapshot) {
 	}
 	if s.Captured.WindowMinimized {
 		n.state.activity = "目标窗口已最小化"
+	}
+	if s.observeParams.ControlsOnly {
+		n.state.activity = "正在读取控件 · 无截图"
 	}
 	if n.state.watch {
 		n.state.image = s.Captured.ImageBytes
@@ -215,7 +233,7 @@ func (n *usageNotice) refreshFrame(backend Backend) {
 	s, version := n.target, n.state.version
 	enabled := !n.closed && n.state.watch && n.state.hold == ""
 	n.mu.Unlock()
-	if !enabled || s == nil || s.Captured.WindowMinimized {
+	if !enabled || s == nil || s.Captured.WindowMinimized || s.observeParams.ControlsOnly {
 		return
 	}
 	if ok, _ := backend.Available(); !ok {
@@ -271,8 +289,7 @@ func (w *Worker) setMainControl(id string, allow bool) {
 	n.state.markedUntil = time.Time{}
 	n.state.image, n.target = nil, nil
 	n.state.version++
-	w.sessionEpoch = uuid.NewString()
-	clear(w.snapshots)
+	w.invalidateSnapshotsLocked()
 	active, generation := w.leaseActive, w.leaseGeneration
 	n.mu.Unlock()
 	w.mu.Unlock()
@@ -309,8 +326,7 @@ func (w *Worker) setLocalHold(id, mode string) {
 		w.mu.Unlock()
 		return
 	}
-	w.sessionEpoch = uuid.NewString()
-	clear(w.snapshots)
+	w.invalidateSnapshotsLocked()
 	w.humanYielded = mode != ""
 	w.yieldReason = mode
 	active, generation := w.leaseActive, w.leaseGeneration

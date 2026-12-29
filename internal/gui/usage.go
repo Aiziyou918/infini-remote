@@ -15,6 +15,10 @@ func desktopUsageEnded() error {
 }
 
 func (w *Worker) useDesktop(requestedID string, explicit bool) (string, error) {
+	return w.useDesktopFor(requestedID, explicit, false)
+}
+
+func (w *Worker) useDesktopFor(requestedID string, explicit, controlsOnly bool) (string, error) {
 	w.leaseMu.Lock()
 	defer w.leaseMu.Unlock()
 
@@ -29,7 +33,12 @@ func (w *Worker) useDesktop(requestedID string, explicit bool) (string, error) {
 		return "", desktopUsageEnded()
 	}
 	if id == "" {
-		if capability := w.captureCapability(); capability.State != protocol.CapAvailable {
+		if controlsOnly {
+			if capability := w.controlsCapability(false); capability.State != protocol.CapAvailable {
+				return "", protocol.CapabilityUnavailableError("gui_controls", capability)
+			}
+		} else if capability := w.captureCapability(); capability.State != protocol.CapAvailable &&
+			!(explicit && w.controlsCapability(false).State == protocol.CapAvailable) {
 			return "", protocol.CapabilityUnavailableError("gui_observe", capability)
 		}
 		id = uuid.NewString()
@@ -71,6 +80,13 @@ func (w *Worker) useDesktop(requestedID string, explicit bool) (string, error) {
 				State: protocol.CapPermissionRequired, Reason: err.Error(),
 			})
 		}
+	}
+	if controlsOnly {
+		w.mu.Lock()
+		if w.notice != nil {
+			w.notice.beginControlsOnly()
+		}
+		w.mu.Unlock()
 	}
 	w.scheduleExpiry(id)
 	return id, nil
@@ -136,8 +152,7 @@ func (w *Worker) stopUsage(id string) {
 		w.notice.close()
 		w.notice = nil
 	}
-	w.sessionEpoch = uuid.NewString()
-	clear(w.snapshots)
+	w.invalidateSnapshotsLocked()
 	w.mu.Unlock()
 	if w.usageTimer != nil {
 		w.usageTimer.Stop()

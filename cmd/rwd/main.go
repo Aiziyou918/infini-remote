@@ -23,6 +23,9 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
+		if runMacApp() {
+			return
+		}
 		usage()
 		os.Exit(2)
 	}

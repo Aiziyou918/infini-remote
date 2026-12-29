@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"strconv"
@@ -869,6 +870,7 @@ func parseGUIObserveFlags(args []string) (protocol.GUIObserveParams, string, err
 	fs.StringVar(&p.Desktop, "desktop", "", "Windows only: background or child")
 	fs.StringVar(&p.WindowTitle, "window", "", "window title substring")
 	fs.BoolVar(&p.IncludeControls, "controls", true, "include interactive controls")
+	fs.BoolVar(&p.ControlsOnly, "controls-only", false, "macOS: inspect a single window using Accessibility without screenshots")
 	outFile := fs.String("out", "", "save screenshot to local file")
 	fs.StringVar(&p.UsageID, "usage-id", "", "continue a specific desktop use")
 	fs.StringVar(&p.Format, "format", "", "screenshot format (png or jpeg)")
@@ -883,6 +885,12 @@ func parseGUIObserveFlags(args []string) (protocol.GUIObserveParams, string, err
 	})
 	if err := parseFlagsNoExtraArgs(fs, args); err != nil {
 		return p, "", err
+	}
+	if p.ControlsOnly {
+		if !p.IncludeControls || *outFile != "" {
+			return p, "", invalidParamsError("--controls-only cannot be combined with --controls=false or --out", "")
+		}
+		return p, "", p.ValidateControlsOnly()
 	}
 	if p.MaxWidth < 0 {
 		return p, "", invalidParamsError("max-width cannot be negative", "")
@@ -906,6 +914,51 @@ func parseGUIObserveFlags(args []string) (protocol.GUIObserveParams, string, err
 		return p, "", invalidParamsError("format must be png or jpeg", "")
 	}
 	return p, *outFile, nil
+}
+
+func parseGUIBatchFlags(args []string) (protocol.GUIBatchParams, error) {
+	var p protocol.GUIBatchParams
+	fs := flag.NewFlagSet("gui batch", flag.ContinueOnError)
+	fs.StringVar(&p.SnapshotID, "snapshot", "", "snapshot_id shared by every step")
+	fs.StringVar(&p.SessionEpoch, "epoch", "", "session_epoch")
+	fs.StringVar(&p.RequestID, "request-id", "", "one idempotency key for the whole batch")
+	fs.Int64Var(&p.TimeoutMs, "timeout-ms", protocol.DefaultGUIBatchTimeoutMs, "batch deadline in ms (up to 30000)")
+	fs.BoolVar(&p.ObserveAfter, "observe-after", false, "observe once after the last step")
+	actions := fs.String("actions", "", "JSON array of actions, or - to read JSON from stdin")
+	if err := parseFlagsNoExtraArgs(fs, args); err != nil {
+		return p, err
+	}
+	if p.RequestID == "" {
+		p.RequestID = "req-" + uuid.NewString()
+	}
+	raw := []byte(*actions)
+	if *actions == "-" {
+		const limit = 2 << 20
+		data, err := io.ReadAll(io.LimitReader(os.Stdin, limit+1))
+		if err != nil {
+			return p, err
+		}
+		if len(data) > limit {
+			return p, invalidParamsError("actions exceeds 2 MiB", "")
+		}
+		raw = data
+	}
+	if err := decodeGUIActions(raw, &p.Actions); err != nil {
+		return p, err
+	}
+	return p, p.Validate()
+}
+
+func decodeGUIActions(raw []byte, actions *[]protocol.GUIActParams) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(actions); err != nil {
+		return invalidParamsError("invalid GUI actions: "+err.Error(), "Pass a JSON array of actions.")
+	}
+	if dec.Decode(new(any)) != io.EOF {
+		return invalidParamsError("unexpected data after the actions array", "")
+	}
+	return nil
 }
 
 func guiActDisplay(out protocol.GUIActResult, observeAfter bool) string {
@@ -937,7 +990,7 @@ func guiActDisplay(out protocol.GUIActResult, observeAfter bool) string {
 }
 
 func cmdGUI(cfg globalConfig, args []string) error {
-	const guiUsage = "usage: rw gui <status|begin|end|observe|act|wait|lease-acquire|lease-release|browser> <host> ..."
+	const guiUsage = "usage: rw gui <status|begin|end|observe|act|batch|wait|lease-acquire|lease-release|browser> <host> ..."
 	if len(args) == 0 {
 		return invalidParamsError("missing GUI action or host", guiUsage)
 	}
@@ -961,10 +1014,15 @@ func cmdGUI(cfg globalConfig, args []string) error {
 		fs.StringVar(&p.PageID, "page-id", "", "page_id returned by open")
 		fs.StringVar(&p.Ref, "ref", "", "control reference from read")
 		fs.StringVar(&p.Text, "text", "", "non-sensitive text to fill")
+		fs.BoolVar(&p.AllowRealInput, "allow-real-input", false, "allow navigation on the Windows main desktop when falling back to screen control")
+		outFile := fs.String("out", "", "save the screenshot when open falls back to screen control")
 		if err := parseFlagsNoExtraArgs(fs, rest); err != nil {
 			return err
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		if p.Action != "open" && (*outFile != "" || p.AllowRealInput) {
+			return invalidParamsError("--out and --allow-real-input require --action open", "")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
 		sess, err := connectHost(ctx, cfg, host)
 		if err != nil {
@@ -974,6 +1032,20 @@ func cmdGUI(cfg globalConfig, args []string) error {
 		var out json.RawMessage
 		if err := sess.Call(ctx, "gui.browser", p, &out); err != nil {
 			return err
+		}
+		if *outFile != "" {
+			var screen protocol.BrowserScreenResult
+			if json.Unmarshal(out, &screen) == nil && screen.Provider == "screen" && screen.Snapshot != nil {
+				data, _, err := transport.DownloadGUIImageContext(ctx, sess, screen.Snapshot.ImageToken)
+				if err == nil {
+					err = os.WriteFile(*outFile, data, 0600)
+				}
+				if err != nil {
+					// Navigation may have succeeded. Preserve the snapshot ID and
+					// usage ID so a local file error never encourages a second open.
+					fmt.Fprintln(os.Stderr, "[WARN] could not save screen image:", err)
+				}
+			}
 		}
 		return outputData(cfg, out, string(out))
 	case "status":
@@ -1043,7 +1115,7 @@ func cmdGUI(cfg globalConfig, args []string) error {
 		}
 		defer sess.Close()
 		var out protocol.GUIObserveResult
-		if err := sess.Call(ctx, "gui.observe", p, &out); err != nil {
+		if err := sess.Call(ctx, p.Method(), p, &out); err != nil {
 			return err
 		}
 		if outFile != "" && out.ImageToken != "" {
@@ -1066,7 +1138,12 @@ func cmdGUI(cfg globalConfig, args []string) error {
 		if out.DesktopMode != "" {
 			display += " desktop_mode=" + out.DesktopMode
 		}
-		if out.WindowMinimized {
+		if out.ControlsOnly {
+			display += fmt.Sprintf(" controls_only=true controls=%d", len(out.Controls))
+			for _, c := range out.Controls {
+				display += fmt.Sprintf("\n%s %s %q enabled=%t", c.Ref, c.Role, c.Name, c.Enabled)
+			}
+		} else if out.WindowMinimized {
 			display += " window_minimized=true"
 		} else {
 			display += fmt.Sprintf(" %dx%d controls=%d", out.ImageWidth, out.ImageHeight, len(out.Controls))
@@ -1124,17 +1201,50 @@ func cmdGUI(cfg globalConfig, args []string) error {
 			return err
 		}
 		return outputData(cfg, out, guiActDisplay(out, p.ObserveAfter))
+	case "batch":
+		p, err := parseGUIBatchFlags(rest)
+		if err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(p.TimeoutMs)*time.Millisecond+30*time.Second)
+		defer cancel()
+		sess, err := connectHost(ctx, cfg, host)
+		if err != nil {
+			return err
+		}
+		defer sess.Close()
+		var out protocol.GUIBatchResult
+		if err := sess.Call(ctx, "gui.batch", p, &out); err != nil {
+			return err
+		}
+		display := fmt.Sprintf("completed=%d request_id=%s", out.Completed, p.RequestID)
+		if after := out.ObservedAfter; after != nil {
+			display += fmt.Sprintf(" snapshot=%s epoch=%s usage=%s", after.SnapshotID, after.SessionEpoch, after.UsageID)
+		}
+		for i, step := range out.Results {
+			if step.Warning != "" {
+				display += fmt.Sprintf("\n[WARN] actions[%d] %s", i, step.Warning)
+			}
+		}
+		return outputData(cfg, out, display)
 	case "wait":
 		fs := flag.NewFlagSet("gui wait", flag.ContinueOnError)
 		desktop := fs.String("desktop", "", "Windows only: background or child")
 		window := fs.String("window", "", "window title substring")
 		control := fs.String("control", "", "control name substring")
+		only := fs.Bool("controls-only", false, "macOS: wait for a named window or control without screenshots")
+		poll := fs.Int64("poll-ms", 0, "fallback interval in ms for missing notifications")
 		timeout := fs.Int64("timeout-ms", 10000, "condition wait in milliseconds")
 		usageID := fs.String("usage-id", "", "continue a specific desktop use")
 		if err := parseFlagsNoExtraArgs(fs, rest); err != nil {
 			return err
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		p := protocol.GUIWaitParams{Desktop: *desktop, UsageID: *usageID, WindowTitle: *window,
+			ControlName: *control, TimeoutMs: *timeout, PollMs: *poll, ControlsOnly: *only}
+		if err := p.Validate(); err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second+time.Duration(*timeout)*time.Millisecond)
 		defer cancel()
 		sess, err := connectHost(ctx, cfg, host)
 		if err != nil {
@@ -1142,10 +1252,7 @@ func cmdGUI(cfg globalConfig, args []string) error {
 		}
 		defer sess.Close()
 		var out protocol.GUIWaitResult
-		if err := sess.Call(ctx, "gui.wait", protocol.GUIWaitParams{
-			Desktop: *desktop,
-			UsageID: *usageID, WindowTitle: *window, ControlName: *control, TimeoutMs: *timeout,
-		}, &out); err != nil {
+		if err := sess.Call(ctx, p.Method(), p, &out); err != nil {
 			return err
 		}
 		if out.Snapshot == nil {
@@ -1194,6 +1301,6 @@ func cmdGUI(cfg globalConfig, args []string) error {
 		}
 		return outputData(cfg, out, display)
 	default:
-		return invalidParamsError(fmt.Sprintf("unknown gui action: %s", action), "Use rw gui <status|begin|end|observe|act|wait|lease-acquire|lease-release> <host> ...")
+		return invalidParamsError(fmt.Sprintf("unknown gui action: %s", action), guiUsage)
 	}
 }

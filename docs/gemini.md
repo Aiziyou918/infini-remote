@@ -9,7 +9,7 @@
 | `read`（默认） | 读取文件 `remote_read`、搜索内容 `remote_search`、查找路径 `remote_glob` |
 | `write` | 增加 `remote_edit`、`remote_write`，支持按文件哈希检查冲突 |
 | `project` | 再增加 `remote_run`、`remote_job`，支持启动命令、查看日志、等待、取消和 PTY 输入 |
-| `full` | 在项目模式的 7 个工具上增加下列 9 个工具，共 16 个 |
+| `full` | 在项目模式的 7 个工具上增加下列 10 个工具，共 17 个 |
 
 **授权 project 相当于允许对方以目标系统账户运行任意命令。** 工作目录只决定命令从哪里启动。命令能访问账户可读的其他目录、环境变量和网络，也能修改账户可写的文件。需要硬隔离时，请在独立受限账户或虚拟机里运行目标程序。只读模式也能读取项目内的隐藏文件，使用前请将凭据移出共享目录。
 
@@ -21,17 +21,24 @@
 
 | 工具 | 用途 |
 | --- | --- |
-| `remote_gui_observe` | 观察桌面或指定窗口，返回截图、控件、快照 ID 和桌面使用提示 |
-| `remote_gui_browser` | 在 Windows 的 Chrome 中用当前登录身份新开后台网页，仅操作扩展在本机获准的网站和 Agent 自己的标签页 |
+| `remote_gui_observe` | 获取桌面或窗口快照。macOS 可按标题只读控件，无需截图 |
+| `remote_gui_browser` | 新开网页时优先使用目标机的 Ego，其次是 Windows 的 Chrome 扩展，最后使用已授权桌面 |
 | `remote_gui_act` | 根据快照操作控件、点击、输入、滚动、切换窗口或发送快捷键 |
-| `remote_gui_wait` | 等待界面变化并按需获取新快照 |
+| `remote_gui_batch` | 在同一快照上按顺序执行 1 到 16 个动作，遇错停止，已执行的动作保留 |
+| `remote_gui_wait` | 等待窗口标题或控件名称出现，返回匹配的快照 |
 | `remote_gui_lease` | 查看状态、开始或结束桌面使用、申请或释放短时键鼠控制权 |
 | `remote_hosts` | 查看指定主机、运行诊断或停止目标 `rwd`。后续调用可以重新启动它 |
 | `remote_workspace` | 列出、注册、重载环境或移除其他工作区。默认项目不能被替换或移除 |
 | `remote_transfer` | 上传、下载文件和管理产物。`local_path` 相对于网关的 `<auth-dir>/transfers` 目录，手机本地文件需要先传到网关 |
 | `remote_forward` | 打开、列出和关闭 TCP 转发。两端只允许回环地址 |
 
-Windows 主桌面默认允许 Agent 自动选择操作方式。优先用文件接口、Chrome 后台页和控件填值。主桌面已有程序必须使用键鼠时，先用 `remote_gui_observe` 观察目标窗口，确认返回 `main_control_allowed=true` 后再用 `allow_real_input=true` 操作，无需逐次确认。用户切换到「仅后台」时应停止键鼠操作。只有目标应用运行在独立桌面中时才使用 `desktop=child`。检测到真人接管时停止操作，恢复前重新观察。完成后用 `remote_gui_lease` 传入 `action=end_use` 和 `usage_id`。参阅 [Windows 桌面和浏览器操作](windows-background.md)。
+**网页任务**先看 `provider`。Ego 和 Chrome 返回 `page_id`，用 `read` 获取新引用，完成后关闭自己的网页。`screen` 可能返回整个桌面画面，`navigation_pending=true` 表示尚未发起导航。不要在用户拒绝、接管或投递结果不明后换一种方式重放。详见[浏览器选择和权限](usage.md#自动选择浏览器)。
+
+**Mac 应用**优先传 `window_title` 和 `controls_only=true`。只读控件需要辅助功能，使用 `invoke` 和 `set_text` 还需输入监控。需要图片时另行授权录屏。[菜单栏 App](mac-app.md) 可以检查权限、暂停和继续。多个稳定字段可[批量填写](usage.md#在同一快照上批量操作)，用 `observe_after=true` 获取一次最终观察。等待异步弹窗时，macOS 会根据通知提前复查。
+
+**Windows 主桌面**默认允许 Agent 自动选择操作方式。优先用文件接口、后台网页和控件填值。主桌面已有程序必须使用键鼠时，先用 `remote_gui_observe` 观察目标窗口，确认返回 `main_control_allowed=true` 后再用 `allow_real_input=true` 操作，无需逐次确认。用户切换到「仅后台」时应停止键鼠操作。只有目标应用运行在独立桌面中时才使用 `desktop=child`。参阅 [Windows 桌面和浏览器操作](windows-background.md)。
+
+检测到本机暂停或接管时停止操作，等用户在本机恢复后重新观察。桌面任务完成后用 `remote_gui_lease` 传入 `action=end_use` 和 `usage_id`。
 
 ## 在 Windows 上运行
 

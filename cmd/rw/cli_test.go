@@ -205,8 +205,8 @@ func TestMCPInitializeInstructionsAndToolSchemas(t *testing.T) {
 		Method:  "tools/list",
 	})
 	tools := listResp.Result.(map[string]any)["tools"].([]map[string]any)
-	if len(tools) != 16 {
-		t.Fatalf("expected 16 MCP tools, got %d", len(tools))
+	if len(tools) != 17 {
+		t.Fatalf("expected 17 MCP tools, got %d", len(tools))
 	}
 
 	wantEnums := map[string]map[string][]string{

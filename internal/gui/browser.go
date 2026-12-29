@@ -3,8 +3,10 @@ package gui
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/url"
+	"os"
 	"runtime"
 	"strings"
 	"time"
@@ -13,8 +15,7 @@ import (
 	"github.com/infini-remote/infini-remote/pkg/protocol"
 )
 
-// The bridge has no browser-wide scripting, cookies, arbitrary tab IDs, or
-// fallback to desktop input. Page and element references come from the extension.
+// Chrome extension responses are distinct from the task-scoped Ego adapter.
 type BrowserReply struct {
 	ID      string          `json:"id"`
 	Data    json.RawMessage `json:"data,omitempty"`
@@ -27,29 +28,130 @@ func BrowserEndpoint(stateDir string) (string, error) {
 	return ep + "-chrome", err
 }
 
-func (m *Manager) Browser(ctx context.Context, p protocol.BrowserParams) (json.RawMessage, error) {
+func validateBrowserRequest(p protocol.BrowserParams) error {
 	bad := func(msg string) error {
 		return protocol.NewError(protocol.ErrInvalidParams, false, protocol.SideEffectNone, msg, "", nil)
 	}
-	if runtime.GOOS != "windows" {
-		return nil, protocol.CapabilityUnavailableError("gui_browser", protocol.CapabilityStatus{State: protocol.CapUnsupported, Reason: "the Chrome bridge requires a Windows target"})
-	}
 	if len(p.URL) > 8192 || len(p.Text) > 16384 || len(p.PageID) > 80 || len(p.Ref) > 80 {
-		return nil, bad("browser parameter too long")
+		return bad("browser parameter too long")
+	}
+	if p.AllowRealInput && p.Action != "open" {
+		return bad("allow_real_input is only valid for the screen fallback of open")
 	}
 	switch p.Action {
 	case "status":
 	case "open":
 		u, err := url.Parse(p.URL)
 		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil || strings.Contains(p.URL, "\\") {
-			return nil, bad("use an approved HTTP or HTTPS URL without credentials")
+			return bad("use an approved HTTP or HTTPS URL without credentials")
 		}
 	case "read", "close", "click", "fill":
 		if p.PageID == "" || ((p.Action == "click" || p.Action == "fill") && p.Ref == "") {
-			return nil, bad("pass the returned page_id and a fresh element ref for click or fill")
+			return bad("pass the returned page_id and a fresh element ref for click or fill")
 		}
 	default:
-		return nil, bad("unknown browser action")
+		return bad("unknown browser action")
+	}
+	return nil
+}
+
+var errChromeUnavailable = errors.New("no connected Chrome extension on this target")
+
+type browserCall func(context.Context, protocol.BrowserParams) (json.RawMessage, error)
+
+// Only negotiate on a fresh open or a read-only status request. A page ID is
+// permanently bound to its original provider. Neither a takeover nor an
+// uncertain delivery may be retried through a different input channel.
+func routeBrowser(ctx context.Context, p protocol.BrowserParams, ego, chrome, screen browserCall) (json.RawMessage, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := validateBrowserRequest(p); err != nil {
+		return nil, err
+	}
+	if p.Action != "open" && p.Action != "status" {
+		call := chrome
+		if strings.HasPrefix(p.PageID, "ego-") {
+			call = ego
+		}
+		data, err := call(ctx, p)
+		if errors.Is(err, errChromeUnavailable) || errors.Is(err, errEgoUnavailable) {
+			return nil, protocol.StaleGUIRefError("the original browser provider is unavailable", nil)
+		}
+		return data, err
+	}
+	if data, err := ego(ctx, p); !errors.Is(err, errEgoUnavailable) {
+		return data, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if data, err := chrome(ctx, p); !errors.Is(err, errChromeUnavailable) {
+		return data, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return screen(ctx, p)
+}
+
+// Ego and the Chrome bridge work without a desktop worker. If one is
+// present, respect its local stop state even for background operations.
+func (m *Manager) checkBrowserHold(ctx context.Context) error {
+	ep, err := platform.GUIWorkerEndpoint(m.stateDir)
+	if err != nil {
+		return err
+	}
+	probe, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	var status protocol.GUILeaseStatus
+	err = m.callWorker(probe, ep, "gui.status", protocol.GUILeaseParams{}, &status)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return wrapWorkerConnError("gui_browser", err)
+	}
+	if status.NoticeMode == "paused" || status.NoticeMode == "takeover" {
+		return localHoldError()
+	}
+	if status.UsageEndedByUser {
+		return desktopUsageEnded()
+	}
+	return nil
+}
+
+func (m *Manager) Browser(ctx context.Context, p protocol.BrowserParams) (json.RawMessage, error) {
+	return routeBrowser(ctx, p, m.ego.call, m.chromeBrowser, m.screenBrowser)
+}
+
+func (m *Manager) screenBrowser(ctx context.Context, p protocol.BrowserParams) (json.RawMessage, error) {
+	if !SupportsOnDemandWorker() {
+		return nil, protocol.CapabilityUnavailableError("gui_browser", protocol.CapabilityStatus{
+			State: protocol.CapUnsupported, Reason: "Ego, the Chrome extension and native screen control are unavailable on this target"})
+	}
+	if p.Action == "status" {
+		return json.RawMessage(`{"provider":"screen","connected":false,"requires_desktop":true}`), nil
+	}
+	snap, opened, err := m.openBrowserScreen(ctx, p.URL, p.AllowRealInput)
+	if err != nil {
+		return nil, err
+	}
+	next := "Inspect the new screen, then use GUI actions with its snapshot_id. Re-observe if the page is still loading. End desktop use when finished."
+	if !opened {
+		next = "No navigation was attempted. Check the screen and local input permission before using GUI actions to navigate."
+	}
+	return json.Marshal(protocol.BrowserScreenResult{Provider: "screen", Snapshot: snap, NavigationPending: !opened, Next: next})
+}
+
+func (m *Manager) chromeBrowser(ctx context.Context, p protocol.BrowserParams) (json.RawMessage, error) {
+	if runtime.GOOS != "windows" {
+		return nil, errChromeUnavailable
+	}
+	if p.Action != "status" {
+		if err := m.checkBrowserHold(ctx); err != nil {
+			return nil, err
+		}
 	}
 	ep, err := BrowserEndpoint(m.stateDir)
 	if err != nil {
@@ -59,6 +161,9 @@ func (m *Manager) Browser(ctx context.Context, p protocol.BrowserParams) (json.R
 	defer cancel()
 	conn, err := m.dialWorker(ctx, ep)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, errChromeUnavailable
+		}
 		return nil, protocol.CapabilityUnavailableError("gui_browser", protocol.CapabilityStatus{State: protocol.CapSessionUnavailable, Reason: "connect Infini Remote in the intended Chrome profile and allow the site locally"})
 	}
 	defer conn.Close()
@@ -67,6 +172,7 @@ func (m *Manager) Browser(ctx context.Context, p protocol.BrowserParams) (json.R
 	deadline, _ := ctx.Deadline()
 	_ = conn.SetDeadline(deadline)
 	var reply BrowserReply
+	p.AllowRealInput = false
 	if json.NewEncoder(conn).Encode(p) != nil || json.NewDecoder(io.LimitReader(conn, 1<<20)).Decode(&reply) != nil {
 		return nil, protocol.OutcomeUnknownError("Chrome disconnected; inspect the page before retrying", nil)
 	}
@@ -79,5 +185,10 @@ func (m *Manager) Browser(ctx context.Context, p protocol.BrowserParams) (json.R
 	if len(reply.Data) == 0 {
 		return nil, protocol.OutcomeUnknownError("empty Chrome reply", nil)
 	}
-	return reply.Data, nil
+	var result map[string]json.RawMessage
+	if json.Unmarshal(reply.Data, &result) != nil || result == nil {
+		return nil, protocol.OutcomeUnknownError("invalid Chrome reply", nil)
+	}
+	result["provider"] = json.RawMessage(`"chrome"`)
+	return json.Marshal(result)
 }

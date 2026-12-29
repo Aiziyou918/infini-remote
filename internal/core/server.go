@@ -230,7 +230,9 @@ func (s *Server) serveConnection(ctx context.Context, conn net.Conn) {
 
 func (s *Server) handshakeMeta(ctx context.Context) protocol.HandshakeMeta {
 	doc := buildDoctorReport(ctx, s.StateDir, s.StartedAt, false)
-	_, _, _, epoch := s.guiMgr.ProbeCapabilities(ctx)
+	// Use the same worker probe for the epoch and capabilities. A second
+	// IPC round trip could pick up a new session halfway through the handshake.
+	epoch, _ := doc.Info.Capabilities.GUIObserve.Details["session_epoch"].(string)
 	return protocol.HandshakeMeta{
 		ProtocolVersion:      protocol.ProtocolVersion,
 		RWDVersion:           doc.Info.RWDVersion,
@@ -458,13 +460,14 @@ func (s *Server) handleRPC(ctx context.Context, method string, raw json.RawMessa
 			}
 		}
 		return s.guiMgr.DesktopUse(ctx, method == "gui.use_begin", p)
-	case "gui.observe":
+	case "gui.observe", "gui.observe_controls":
 		var p protocol.GUIObserveParams
 		if len(raw) > 0 {
 			if err := decodeParams(raw, &p); err != nil {
 				return nil, err
 			}
 		}
+		p.ControlsOnly = p.ControlsOnly || method == "gui.observe_controls"
 		return s.guiMgr.Observe(ctx, p)
 	case "gui.act":
 		var p protocol.GUIActParams
@@ -472,11 +475,18 @@ func (s *Server) handleRPC(ctx context.Context, method string, raw json.RawMessa
 			return nil, err
 		}
 		return s.rpcGUIAct(ctx, p)
-	case "gui.wait":
+	case "gui.batch":
+		var p protocol.GUIBatchParams
+		if err := decodeParams(raw, &p); err != nil {
+			return nil, err
+		}
+		return s.rpcGUIBatch(ctx, p)
+	case "gui.wait", "gui.wait_controls":
 		var p protocol.GUIWaitParams
 		if err := decodeParams(raw, &p); err != nil {
 			return nil, err
 		}
+		p.ControlsOnly = p.ControlsOnly || method == "gui.wait_controls"
 		return s.guiMgr.Wait(ctx, p)
 	case "gui.lease_acquire":
 		var p protocol.GUILeaseParams

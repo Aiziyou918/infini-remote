@@ -381,6 +381,67 @@ static BOOL prepareAXRead(AXUIElementRef element, CFAbsoluteTime deadline) {
     return left > 0 && AXUIElementSetMessagingTimeout(element, fmin(left, 0.15)) == kAXErrorSuccess;
 }
 
+// WindowServer supplies only the visible IDs, owners and geometry. Titles
+// come from AX, so this path needs neither screen pixels nor Screen Recording.
+static struct ir_capture_result findAccessibleWindow(NSString *query, NSArray<NSDictionary *> *visible) {
+    NSMutableDictionary<NSNumber *, NSMutableArray *> *byOwner = [NSMutableDictionary dictionary];
+    for (NSDictionary *info in visible) {
+        NSNumber *owner = info[(__bridge NSString *)kCGWindowOwnerPID];
+        if (owner.intValue <= 0 || owner.intValue == getpid() ||
+            [info[(__bridge NSString *)kCGWindowLayer] intValue] != 0 ||
+            [info[(__bridge NSString *)kCGWindowAlpha] doubleValue] <= 0.01) continue;
+        if (!byOwner[owner]) byOwner[owner] = [NSMutableArray array];
+        [byOwner[owner] addObject:info];
+    }
+    CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + 1.25;
+    struct ir_target_window match = {0};
+    NSString *title = nil;
+    NSInteger best = 0, matches = 0;
+    for (NSNumber *owner in byOwner) {
+        if (CFAbsoluteTimeGetCurrent() >= deadline) return (struct ir_capture_result){.status = IR_CAPTURE_FAILED};
+        id app = axApplication(owner.intValue);
+        for (id object in axArray((__bridge AXUIElementRef)app, kAXWindowsAttribute)) {
+            AXUIElementRef window = (__bridge AXUIElementRef)object;
+            if (!prepareAXRead(window, deadline)) continue;
+            NSString *name = textValue(axRead(window, kAXTitleAttribute));
+            if (!name.length || [name rangeOfString:query options:NSCaseInsensitiveSearch].location == NSNotFound) continue;
+            NSInteger rank = [name caseInsensitiveCompare:query] == NSOrderedSame ? 2 : 1;
+            CGRect frame;
+            if (rank < best || !axFrame(window, &frame) || CGRectIsEmpty(frame) ||
+                [axRead(window, kAXMinimizedAttribute) boolValue]) continue;
+            for (NSDictionary *info in byOwner[owner]) {
+                CGRect bounds;
+                if (!windowFrame(info, &bounds) || !framesMatch(bounds, frame)) continue;
+                CGWindowID number = [info[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
+                if (!number) continue;
+                matches = rank == best ? matches + 1 : 1;
+                best = rank;
+                title = name;
+                bounds = CGRectIntegral(bounds);
+                match = (struct ir_target_window){number, owner.intValue, (int)bounds.origin.x,
+                    (int)bounds.origin.y, (int)bounds.size.width, (int)bounds.size.height};
+            }
+        }
+    }
+    if (CFAbsoluteTimeGetCurrent() >= deadline) return (struct ir_capture_result){.status = IR_CAPTURE_FAILED};
+    if (matches == 0) return (struct ir_capture_result){.status = IR_CAPTURE_NOT_FOUND};
+    if (matches > 1) return (struct ir_capture_result){.status = IR_CAPTURE_AMBIGUOUS};
+    return (struct ir_capture_result){.status = IR_CAPTURE_OK, .window_id = match.id, .window_pid = match.pid,
+        .window_x = match.x, .window_y = match.y, .window_width = match.width, .window_height = match.height,
+        .title = strdup(title.UTF8String)};
+}
+
+struct ir_capture_result ir_ax_find_window(const char *title) {
+    @autoreleasepool {
+        NSString *query = [NSString stringWithUTF8String:title];
+        if (!query.length) return (struct ir_capture_result){.status = IR_CAPTURE_NOT_FOUND};
+        NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+        if (windows == nil) return (struct ir_capture_result){.status = IR_CAPTURE_FAILED};
+        return findAccessibleWindow(query, windows);
+    }
+}
+
 // Never request AXValue until the role and secure subrole have been checked.
 // Actions re-read just the identity attributes, without an enumeration deadline.
 static NSDictionary *controlAttributes(AXUIElementRef element, CFAbsoluteTime deadline) {
